@@ -118,11 +118,37 @@ npm run build    # TypeScript 检查并构建到 ui/dist/，随后执行 cargo b
 
 ---
 
+## Docker 部署
+
+```bash
+docker build -t schedar:local .
+docker run --rm -p 8080:8080 -p 50051:50051 -v schedar-data:/var/lib/schedar schedar:local
+```
+
+---
+
+## 发布流程（GitHub Release）
+
+仓库已配置 GitHub Actions CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）与自动发布流水线（[`.github/workflows/release.yml`](./.github/workflows/release.yml)）：
+
+1. 更新 `Cargo.toml` 中的 `[workspace.package] version` 与 [`CHANGELOG.md`](./CHANGELOG.md) 中对应版本章节；
+2. 推送 SemVer 标签触发自动发布：
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin main --tags
+```
+
+流水线会自动校验标签与版本一致性、构建嵌入前端、交叉/原生编译 Linux 与 macOS（`amd64` / `arm64`）二进制压缩包与 `SHA256SUMS.txt`、发布 GitHub Release，并推送多架构容器镜像至 GHCR。
+
+---
+
 ## 文档索引
 
 - [文档总览 (`docs/README.md`)](./docs/README.md)
 - [仓库架构设计 (`docs/REPO_ARCHITECTURE.md`)](./docs/REPO_ARCHITECTURE.md)
 - [开发规范与代码质量要求 (`docs/DEVELOPMENT.md`)](./docs/DEVELOPMENT.md)
+- [变更日志 (`CHANGELOG.md`)](./CHANGELOG.md)
 - [RFC-0001: 核心架构与演进设计](./docs/rfcs/0001-architecture.md)
 - [RFC-0002: 领域模型、状态机与数据库 Schema](./docs/rfcs/0002-domain-and-schema.md)
 - [RFC-0003: Scheduler ↔ Worker gRPC 双向流协议](./docs/rfcs/0003-worker-grpc-protocol.md)
@@ -131,4 +157,4 @@ npm run build    # TypeScript 检查并构建到 ui/dist/，随后执行 cargo b
 
 ## License
 
-[Apache-2.0](./Cargo.toml)
+[Apache-2.0](./LICENSE)

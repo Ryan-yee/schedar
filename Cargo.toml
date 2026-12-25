@@ -14,7 +14,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 license = "Apache-2.0"
+readme = "README.md"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -85,3 +87,8 @@ aho-corasick = "1"
 base64 = "0.22"
 libc = "0.2"
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

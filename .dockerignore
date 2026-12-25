@@ -1,0 +1,9 @@
+.git
+.github
+target
+ui/node_modules
+*.db
+*.db-wal
+*.db-shm
+.env
+docs

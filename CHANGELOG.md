@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to **Schedar** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-25
+
+### Added
+- **Single-binary deployment modes**: `schedar standalone` (embedded SQLite + API + UI + local Worker), `schedar server` (control plane), `schedar worker` (remote execution agent), and `schedar migrate` (schema migration and default namespace seeding).
+- **Core scheduling engine (`schedar-scheduler`)**:
+  - Two-stage trigger loop (DB prefetch claim + in-memory `DelayQueue`).
+  - Cron (5/6-field with `chrono-tz` timezone and DST handling), one-shot (`once`), and manual (`none`) triggers.
+  - `allow` and `forbid` concurrency policies with slot-level idempotency constraints.
+  - Zero-hop push-first local stream dispatcher matching `worker_group`, `executor_type`, and `target_tags`.
+  - Lease expiry reaper, exponential retry backoff promotion, and `GoAway`/graceful drain shutdown.
+- **Dual storage backends (`schedar-storage`)**:
+  - Unified `Storage` trait with mirrored `sqlite/` and `postgres/` implementations.
+  - Compile-time embedded SQL migrations (`migrations/sqlite/`, `migrations/postgres/`).
+  - `current_attempt_id` fencing across dispatch, start, rejection rollback, completion, and lease reaping.
+- **gRPC Worker protocol & runtime (`schedar-proto`, `schedar-worker`)**:
+  - Multiplexed bidirectional streaming protocol (`schedar.worker.v1.WorkerService/Connect`) with optional Bearer Token authentication.
+  - Single-lock heartbeat slot/attempt snapshots, reconnect backoff reset, and tail-log flush ordering before `TaskCompleted`.
+  - Built-in `shell` executor (process-group isolation, timeout, two-stage `SIGTERM -> SIGKILL` cancellation) and `http` executor (custom expected status codes, full error-chain reporting, redacted output capture).
+  - Log buffer with `aho-corasick` raw + Base64 secret redaction (`***REDACTED***`), chunk batching, backpressure dropping, and per-attempt byte caps.
+- **Control plane API & CLI (`schedar-api`, `schedar-cli`)**:
+  - Axum REST API for namespaces, jobs CRUD/trigger/enable/disable, executions/cancel, workers, and attempt logs.
+  - Real-time SSE log streaming with history backfill and sequence deduplication.
+  - Automatic OpenAPI 3.1 schema (`/api/v1/openapi.json`), Prometheus metrics (`/metrics`), and `/healthz` / `/readyz` probes.
+  - `schedarctl` CLI client supporting table and `--json` outputs, plus `logs --follow`.
+- **Embedded Web UI (`ui/`)**:
+  - Migrated to **Vite + React + TypeScript**, built to `ui/dist/` and embedded via `rust-embed` with immutable cache headers for hashed assets and `404` for missing static files.
+  - Calm obsidian dark/light theme with unified sans-serif + monospace typography, bespoke Alpha-Star Timing Wheel brand icon (`/favicon.svg`), and full responsive mobile support.
+- **Documentation & quality gates**:
+  - Architecture & protocol specs (`docs/rfcs/0001..0003`), `docs/REPO_ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `README.md`.
+  - End-to-end integration test (`crates/schedar/tests/standalone_e2e.rs`), zero non-test panic primitives, `cargo fmt`, and `cargo clippy -- -D warnings`.
+- **Release & CI automation**:
+  - Multi-stage `Dockerfile` and `.dockerignore`.
+  - GitHub Actions CI (`ci.yml`) covering UI typecheck/build, Rust fmt/clippy/tests, and live PostgreSQL migration verification.
+  - Tag-driven GitHub Release pipeline (`release.yml`) for Linux/macOS (`amd64`/`arm64`) binary archives, SHA-256 checksums, auto-extracted changelog notes, and multi-arch GHCR container images.
