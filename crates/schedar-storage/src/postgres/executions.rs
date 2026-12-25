@@ -230,17 +230,21 @@ pub(super) async fn cancel_execution_tx(
     execution_id: Uuid,
     reason: CancelNotifyReason,
 ) -> StorageResult<Vec<CancelAffectedTask>> {
-    let exec_row = sqlx::query("SELECT status FROM executions WHERE id = $1 FOR UPDATE")
-        .bind(execution_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| StorageError::NotFound {
-            entity: "execution",
-            id: execution_id.to_string(),
-        })?;
+    let exec_row =
+        sqlx::query("SELECT status, cancel_requested_at FROM executions WHERE id = $1 FOR UPDATE")
+            .bind(execution_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "execution",
+                id: execution_id.to_string(),
+            })?;
     let exec_status: ExecutionStatus =
         parse_enum("executions.status", exec_row.try_get("status")?)?;
-    if exec_status.is_terminal() {
+    let already_cancel_requested = exec_row
+        .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
+        .is_some();
+    if exec_status.is_terminal() || already_cancel_requested {
         return Ok(Vec::new());
     }
 

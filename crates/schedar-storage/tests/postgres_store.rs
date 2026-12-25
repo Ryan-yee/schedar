@@ -156,6 +156,14 @@ async fn pg_schedule_fire_misfire_and_concurrency_policies() {
     let _guard = PG_TEST_LOCK.lock().await;
     let store = setup_postgres_store(&url).await;
     let ns = store.ensure_default_namespace().await.unwrap();
+    let (w1, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-pg-q",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
 
     let t0 = Utc::now();
     let t1 = t0 + Duration::seconds(60);
@@ -204,6 +212,34 @@ async fn pg_schedule_fire_misfire_and_concurrency_policies() {
         skipped,
         FireScheduleResult::SkippedConcurrency { .. }
     ));
+    let forbid_claimed = store
+        .claim_ready_tasks_for_worker(
+            w1.id,
+            "sched-1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            5,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbid_claimed.len(), 1);
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: forbid_claimed[0].task_instance.id,
+            attempt_id: forbid_claimed[0].attempt.id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
 
     // 2. Ignore misfire
     let mut ignore_req = sample_job(ns.id, "pg-ignore");
@@ -228,15 +264,6 @@ async fn pg_schedule_fire_misfire_and_concurrency_policies() {
     queue_req.concurrency_policy = ConcurrencyPolicy::Queue;
     queue_req.next_fire_at = Some(t0);
     let queue_job = store.create_job(queue_req).await.unwrap();
-    let (w1, _) = store
-        .upsert_worker_register(sample_worker(
-            "w-pg-q",
-            "default",
-            vec!["linux".to_string()],
-        ))
-        .await
-        .unwrap();
-
     let q_fired = store
         .fire_job_schedule(FireScheduleRequest {
             job_id: queue_job.id,
