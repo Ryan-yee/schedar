@@ -1,4 +1,5 @@
-export type ViewId = 'overview' | 'jobs' | 'executions' | 'workers';
+export type ViewId = 'overview' | 'jobs' | 'executions' | 'workers' | 'security';
+export type Role = 'viewer' | 'operator' | 'admin';
 
 export type ScheduleKind = 'cron' | 'once' | 'none';
 export type MisfirePolicy = 'ignore' | 'fire_once' | 'fire_all';
@@ -79,6 +80,7 @@ export interface Job {
   concurrency_policy: ConcurrencyPolicy;
   executor_type: ExecutorType;
   executor_config: Record<string, unknown>;
+  secret_refs?: string[];
   dispatch_mode: DispatchMode;
   shard_total: number;
   target_group: string;
@@ -106,6 +108,7 @@ export interface JobPayload {
   concurrency_policy: ConcurrencyPolicy;
   executor_type: ExecutorType;
   executor_config: Record<string, unknown>;
+  secret_refs?: string[];
   dispatch_mode: DispatchMode;
   shard_total: number;
   target_group: string;
@@ -203,3 +206,49 @@ export interface ToastItem {
 export type SseStateMode = 'idle' | 'connecting' | 'live' | 'error';
 
 export type ConnectionState = 'connecting' | 'ok' | 'err';
+
+export interface AuthMeResponse {
+  actor: string;
+  role: Role;
+  auth_enabled: boolean;
+  secrets_enabled: boolean;
+}
+
+export interface SecretMetadata {
+  id: string;
+  namespace_id: string;
+  name: string;
+  description: string;
+  key_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApiKey {
+  id: string;
+  name: string;
+  key_prefix: string;
+  role: Role;
+  enabled: boolean;
+  created_by: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface CreateApiKeyResponse {
+  api_key: ApiKey;
+  token: string;
+}
+
+export interface AuditLog {
+  id: string;
+  namespace_id: string | null;
+  actor: string;
+  role: Role;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  detail_json: Record<string, unknown>;
+  created_at: string;
+}

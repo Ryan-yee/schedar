@@ -59,7 +59,39 @@ schedar worker \
   --token "$SCHEDAR_WORKER_TOKEN"
 ```
 
-All flags support equivalent environment variables (`SCHEDAR_DATABASE_URL`, `SCHEDAR_HTTP_ADDR`, `SCHEDAR_GRPC_ADDR`, `SCHEDAR_ADVERTISE_ADDR`, `SCHEDAR_SCHEDULER_ID`, `SCHEDAR_WORKER_TOKEN`, `SCHEDAR_SERVER`, `SCHEDAR_WORKER_KEY`, `SCHEDAR_WORKER_GROUP`, `SCHEDAR_WORKER_TAGS`, `SCHEDAR_MAX_SLOTS`, `SCHEDAR_WORKER_EXECUTORS`, `SCHEDAR_SHUTDOWN_GRACE_MS`, and `RUST_LOG`).
+All flags support equivalent environment variables (`SCHEDAR_DATABASE_URL`, `SCHEDAR_HTTP_ADDR`, `SCHEDAR_GRPC_ADDR`, `SCHEDAR_ADVERTISE_ADDR`, `SCHEDAR_SCHEDULER_ID`, `SCHEDAR_WORKER_TOKEN`, `SCHEDAR_SECRET_MASTER_KEY`, `SCHEDAR_ADMIN_TOKEN`, `SCHEDAR_AUTH_ENABLED`, `SCHEDAR_GRPC_TLS_CERT`, `SCHEDAR_GRPC_TLS_KEY`, `SCHEDAR_GRPC_CLIENT_CA`, `SCHEDAR_SERVER`, `SCHEDAR_WORKER_KEY`, `SCHEDAR_WORKER_GROUP`, `SCHEDAR_WORKER_TAGS`, `SCHEDAR_MAX_SLOTS`, `SCHEDAR_WORKER_EXECUTORS`, `SCHEDAR_SHUTDOWN_GRACE_MS`, `SCHEDAR_TLS_CA`, `SCHEDAR_TLS_CERT`, `SCHEDAR_TLS_KEY`, `SCHEDAR_TLS_DOMAIN`, and `RUST_LOG`).
+
+---
+
+## Security & Governance
+
+### Envelope-Encrypted Secrets
+Provide a 32-byte master key encoded as 64-char hex or Base64 via `--secret-master-key` (`SCHEDAR_SECRET_MASTER_KEY`). Secrets are encrypted per namespace using AES-256-GCM envelope encryption with per-secret DEKs bound to `{namespace_id}:{name}` AAD. The dispatcher decrypts referenced `secret_refs` in memory at dispatch time, injects them into worker execution environments, and redacts raw and Base64 values from logs.
+
+### Control-Plane Auth, RBAC & Audit Logs
+Authentication is disabled by default for zero-config local evaluation. Enable it by setting `--admin-token` (`SCHEDAR_ADMIN_TOKEN`) or `--auth-enabled`:
+- `viewer`: read jobs, executions, logs, workers, namespaces, and secret metadata.
+- `operator`: `viewer` permissions plus manual job trigger and execution cancel.
+- `admin`: full access including job/namespace/secret CRUD, API key management, and audit logs.
+
+Use `/api/v1/api-keys` to mint SHA-256-hashed `sk_schedar_...` API keys for automation and the Web UI. All mutating actions are persisted in `audit_logs` (`GET /api/v1/audit-logs`).
+
+### Worker gRPC TLS & mTLS
+Enable TLS or mutual TLS between `schedar server` and `schedar worker`:
+```bash
+schedar server \
+  --grpc-tls-cert /etc/schedar/server.crt \
+  --grpc-tls-key /etc/schedar/server.key \
+  --grpc-client-ca /etc/schedar/ca.crt \
+  --secret-master-key "$SCHEDAR_SECRET_MASTER_KEY" \
+  --admin-token "$SCHEDAR_ADMIN_TOKEN"
+
+schedar worker \
+  --server https://10.0.0.10:50051 \
+  --tls-ca /etc/schedar/ca.crt \
+  --tls-cert /etc/schedar/worker.crt \
+  --tls-key /etc/schedar/worker.key
+```
 
 ---
 

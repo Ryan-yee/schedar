@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `run_event_listener_loop` in `schedar-scheduler` waking local dispatchers and forwarding cross-node `CancelTask` frames (`user_canceled`, `concurrency_replaced`).
   - Stale worker offline sweeper (`Storage::mark_stale_workers_offline`) wired into the reaper loop to transition silent `online`/`draining` workers to `offline` and clear `used_slots`.
   - PostgreSQL storage integration test suite (`crates/schedar-storage/tests/postgres_store.rs`) enabled in GitHub Actions CI.
+- **Security, secrets & governance**:
+  - AES-256-GCM envelope-encrypted `secrets` table (`migrations/*/0002_security_and_governance.sql`), `MasterKey` parser/zeroizer in `schedar-core`, Secret CRUD API/UI/`schedarctl secrets`, and dispatcher decryption into `DispatchTask.resolved_secrets` with worker log redaction.
+  - Optional control-plane authentication (`--admin-token` / `--auth-enabled`), SHA-256-hashed `sk_schedar_...` API keys, and `viewer`/`operator`/`admin` RBAC extractors across `/api/v1/*`.
+  - Immutable `audit_logs` recording mutating control-plane operations (`GET /api/v1/audit-logs`).
+  - Server and worker gRPC TLS / mTLS support powered by `rustls` (`ring`) and `tokio-rustls` (`--grpc-tls-cert`/`--grpc-tls-key`/`--grpc-client-ca`, `--tls-ca`/`--tls-cert`/`--tls-key`/`--tls-domain`).
 - **API & embedded UI support**:
   - Validation for `misfire_grace_ms`, `max_misfire_catchup`, `shard_total`, and rejection of unimplemented `map_reduce` dispatch mode.
   - Updated `JobModal`, `JobsView`, and `ExecutionDrawer` for misfire policy, `replace`/`queue` concurrency, and `shard`/`broadcast` dispatch visibility.

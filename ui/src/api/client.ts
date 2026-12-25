@@ -1,4 +1,8 @@
 import type {
+  ApiKey,
+  AuditLog,
+  AuthMeResponse,
+  CreateApiKeyResponse,
   Execution,
   ExecutionDetail,
   Job,
@@ -6,11 +10,25 @@ import type {
   ListResponse,
   LogChunk,
   Namespace,
+  Role,
+  SecretMetadata,
   StatsResponse,
   Worker,
 } from '../types/api';
 
-class ApiError extends Error {
+const TOKEN_KEY = 'schedar_api_token';
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setStoredToken(token: string) {
+  const trimmed = token.trim();
+  if (trimmed) localStorage.setItem(TOKEN_KEY, trimmed);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
   status: number;
 
   constructor(message: string, status: number) {
@@ -25,6 +43,10 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   const headers = new Headers(options.headers);
   if (options.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+  const token = getStoredToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const res = await fetch(url, { ...options, headers });
@@ -49,6 +71,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export const api = {
+  authMe: () => apiRequest<AuthMeResponse>('api/v1/auth/me'),
   stats: () => apiRequest<StatsResponse>('api/v1/stats'),
   namespaces: () => apiRequest<ListResponse<Namespace>>('api/v1/namespaces'),
   listJobs: (namespace: string) =>
@@ -89,9 +112,37 @@ export const api = {
       `api/v1/attempts/${encodeURIComponent(id)}/logs?after_seq=${encodeURIComponent(afterSeq)}&limit=${encodeURIComponent(limit)}`
     ),
   listWorkers: () => apiRequest<ListResponse<Worker>>('api/v1/workers'),
+  listSecrets: (namespace: string) =>
+    apiRequest<ListResponse<SecretMetadata>>(
+      `api/v1/secrets?namespace=${encodeURIComponent(namespace)}`
+    ),
+  upsertSecret: (payload: { namespace: string; name: string; value: string; description: string }) =>
+    apiRequest<SecretMetadata>('api/v1/secrets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteSecret: (namespace: string, name: string) =>
+    apiRequest<void>(
+      `api/v1/secrets/${encodeURIComponent(name)}?namespace=${encodeURIComponent(namespace)}`,
+      { method: 'DELETE' }
+    ),
+  listApiKeys: () => apiRequest<ListResponse<ApiKey>>('api/v1/api-keys'),
+  createApiKey: (payload: { name: string; role: Role }) =>
+    apiRequest<CreateApiKeyResponse>('api/v1/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeApiKey: (id: string) =>
+    apiRequest<void>(`api/v1/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listAuditLogs: (namespace: string, limit = 100) =>
+    apiRequest<ListResponse<AuditLog>>(
+      `api/v1/audit-logs?namespace=${encodeURIComponent(namespace)}&limit=${encodeURIComponent(limit)}`
+    ),
 };
 
 export function openAttemptLogStream(attemptId: string, afterSeq: number): EventSource {
-  const url = `./api/v1/attempts/${encodeURIComponent(attemptId)}/logs/stream?after_seq=${encodeURIComponent(afterSeq)}`;
+  const token = getStoredToken();
+  const authParam = token ? `&token=${encodeURIComponent(token)}` : '';
+  const url = `./api/v1/attempts/${encodeURIComponent(attemptId)}/logs/stream?after_seq=${encodeURIComponent(afterSeq)}${authParam}`;
   return new EventSource(url);
 }

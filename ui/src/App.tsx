@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api } from './api/client';
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { api, ApiError, getStoredToken, setStoredToken } from './api/client';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ExecutionDrawer } from './components/ExecutionDrawer';
 import { ExecutionsView } from './components/ExecutionsView';
@@ -9,11 +9,13 @@ import { IconClose } from './components/Icons';
 import { JobModal } from './components/JobModal';
 import { JobsView } from './components/JobsView';
 import { OverviewView } from './components/OverviewView';
+import { SecurityView } from './components/SecurityView';
 import { ToastContainer } from './components/ToastContainer';
 import { WorkersView } from './components/WorkersView';
 import { useTheme } from './hooks/useTheme';
 import { useToasts } from './hooks/useToasts';
 import type {
+  AuthMeResponse,
   ConnectionState,
   Execution,
   Job,
@@ -33,6 +35,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   jobs: 'Jobs',
   executions: 'Executions',
   workers: 'Workers',
+  security: 'Security',
 };
 
 function parseHashView(): ViewId {
@@ -51,6 +54,9 @@ export function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [tokenInput, setTokenInput] = useState(() => getStoredToken());
 
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
@@ -89,13 +95,16 @@ export function App() {
   const loadAllData = useCallback(
     async (silent = false) => {
       try {
-        const [nsRes, statsRes, jobsRes, execsRes, workersRes] = await Promise.all([
+        const [meRes, nsRes, statsRes, jobsRes, execsRes, workersRes] = await Promise.all([
+          api.authMe(),
           api.namespaces(),
           api.stats(),
           api.listJobs(namespace),
           api.listExecutions(namespace, 100),
           api.listWorkers(),
         ]);
+        setAuthMe(meRes);
+        setAuthModalOpen(false);
         setNamespaces(Array.isArray(nsRes?.items) ? nsRes.items : []);
         setStats(statsRes);
         setJobs(Array.isArray(jobsRes?.items) ? jobsRes.items : []);
@@ -105,6 +114,12 @@ export function App() {
         setLastUpdated(new Date());
         setBannerError(null);
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setConnectionState('err');
+          setAuthModalOpen(true);
+          setBannerError('Authentication required. Provide a valid Bearer token or API key.');
+          return;
+        }
         setConnectionState('err');
         if (!silent) {
           setBannerError(`Failed to reach Schedar API: ${(err as Error).message}`);
@@ -296,6 +311,10 @@ export function App() {
           ) : null}
 
           {view === 'workers' ? <WorkersView workers={workers} /> : null}
+
+          {view === 'security' ? (
+            <SecurityView namespace={namespace} authMe={authMe} toast={toast} />
+          ) : null}
         </main>
 
         <Footer connectionState={connectionState} lastUpdated={lastUpdated} />
@@ -335,6 +354,42 @@ export function App() {
       />
 
       <ToastContainer toasts={toasts} onDismiss={dismiss} />
+
+      {authModalOpen ? (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+          <div className="modal" style={{ maxWidth: 420 }}>
+            <div className="modal-header">
+              <h2 id="auth-modal-title">Sign In</h2>
+            </div>
+            <form
+              onSubmit={(ev: FormEvent) => {
+                ev.preventDefault();
+                setStoredToken(tokenInput);
+                void loadAllData(false);
+              }}
+            >
+              <div className="modal-body">
+                <label className="field">
+                  <span>API Key or Admin Token</span>
+                  <input
+                    type="password"
+                    className="mono"
+                    autoFocus
+                    placeholder="sk_schedar_..."
+                    value={tokenInput}
+                    onChange={(ev) => setTokenInput(ev.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button type="submit" className="btn btn-primary">
+                  Connect
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
     </>
   );
 }

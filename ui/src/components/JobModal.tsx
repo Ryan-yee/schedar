@@ -57,6 +57,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
   const [shardTotal, setShardTotal] = useState('1');
   const [targetGroup, setTargetGroup] = useState('default');
   const [targetTags, setTargetTags] = useState('');
+  const [secretRefs, setSecretRefs] = useState('');
   const [rawMode, setRawMode] = useState(false);
   const [rawConfig, setRawConfig] = useState('{}');
 
@@ -126,6 +127,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
     setShardTotal(String(Math.max(1, job?.shard_total ?? 1)));
     setTargetGroup(job?.target_group ?? 'default');
     setTargetTags(job ? job.target_tags.join(', ') : '');
+    setSecretRefs(job?.secret_refs ? job.secret_refs.join(', ') : '');
     setTimeoutMs(String(job?.timeout_ms ?? 300000));
     setMaxAttempts(String(job?.max_attempts ?? 1));
     setRetryBackoffMs(String(job?.retry_backoff_ms ?? 10000));
@@ -246,6 +248,10 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
         concurrency_policy: concurrency,
         executor_type: executorType,
         executor_config: executorConfig,
+        secret_refs: secretRefs
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
         dispatch_mode: dispatchMode,
         shard_total: dispatchMode === 'shard' ? Math.max(1, Number.parseInt(shardTotal, 10) || 1) : 1,
         target_group: targetGroup.trim() || 'default',
@@ -521,6 +527,17 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                 />
               </label>
             </div>
+
+            <label className="field">
+              <span>Secret Refs (comma-separated names)</span>
+              <input
+                type="text"
+                className="mono"
+                value={secretRefs}
+                placeholder="DB_PASSWORD, API_TOKEN"
+                onChange={(ev) => setSecretRefs(ev.target.value)}
+              />
+            </label>
 
             {rawMode ? (
               <label className="field">
