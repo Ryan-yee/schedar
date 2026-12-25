@@ -61,6 +61,59 @@ pub enum Commands {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// Manage alert channels and delivery history.
+    Alerts {
+        #[command(subcommand)]
+        command: AlertsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlertsCommand {
+    /// List alert channels in a namespace.
+    List {
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Create an alert notification channel.
+    Create {
+        /// Channel name.
+        name: String,
+        /// Channel template kind (`webhook`, `feishu`, `slack`, `dingtalk`).
+        #[arg(long)]
+        kind: String,
+        /// Destination webhook URL.
+        #[arg(long)]
+        url: String,
+        /// Comma-separated events (`execution_failed,execution_timed_out,retry_exhausted`).
+        #[arg(long, default_value = "execution_failed,execution_timed_out,retry_exhausted")]
+        events: String,
+        /// Optional signing secret.
+        #[arg(long)]
+        secret: Option<String>,
+        /// Maximum delivery attempts.
+        #[arg(long, default_value_t = 3)]
+        max_retries: i32,
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Delete an alert channel by ID.
+    Delete {
+        /// Alert channel UUID.
+        id: Uuid,
+    },
+    /// Send a test alert notification through a channel.
+    Test {
+        /// Alert channel UUID.
+        id: Uuid,
+    },
+    /// List recent alert delivery attempts.
+    Deliveries {
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -228,6 +281,50 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 if !json {
                     println!("Deleted secret `{name}` from namespace `{namespace}`.");
                 }
+            }
+        },
+        Commands::Alerts { command } => match command {
+            AlertsCommand::List { namespace } => {
+                let channels = client.list_alert_channels(&namespace).await?;
+                output::print_alert_channels(&channels, &namespace, json)?;
+            }
+            AlertsCommand::Create {
+                name,
+                kind,
+                url,
+                events,
+                secret,
+                max_retries,
+                namespace,
+            } => {
+                let event_list: Vec<String> = events
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let mut config = serde_json::json!({ "url": url });
+                if let Some(sec) = secret.filter(|s| !s.trim().is_empty()) {
+                    config["secret"] = serde_json::Value::String(sec);
+                }
+                let ch = client
+                    .create_alert_channel(&namespace, &name, &kind, &event_list, config, max_retries)
+                    .await?;
+                output::print_alert_channel(&ch, json)?;
+            }
+            AlertsCommand::Delete { id } => {
+                client.delete_alert_channel(id).await?;
+                if !json {
+                    println!("Deleted alert channel `{id}`.");
+                }
+            }
+            AlertsCommand::Test { id } => {
+                let res = client.test_alert_channel(id).await?;
+                output::print_alert_test_result(&res, json)?;
+            }
+            AlertsCommand::Deliveries { namespace, limit } => {
+                let deliveries = client.list_alert_deliveries(&namespace, limit).await?;
+                output::print_alert_deliveries(&deliveries, &namespace, json)?;
             }
         },
     }

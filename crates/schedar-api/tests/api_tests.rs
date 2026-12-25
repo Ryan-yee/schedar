@@ -665,3 +665,103 @@ async fn auth_rbac_secrets_api_keys_and_audit_logs() {
     assert!(items.iter().any(|l| l["action"] == "job.trigger"));
     assert!(items.iter().any(|l| l["action"] == "api_key.create"));
 }
+
+#[tokio::test]
+async fn alert_channel_crud_redacts_secret_and_enforces_rbac() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_namespace().await.unwrap();
+    let storage = Arc::new(store);
+    let bridge = Arc::new(TestBridge::default());
+    let auth = AuthConfig::new(true, Some("admin-tok".to_string()));
+    let app = build_router(AppState::new(storage, bridge).with_auth(auth));
+
+    // Unauthenticated rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/alerts/channels")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Create channel as admin.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/alerts/channels")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "namespace":"default",
+                        "name":"ops-feishu",
+                        "kind":"feishu",
+                        "enabled":true,
+                        "events":["execution_failed","retry_exhausted"],
+                        "config_json":{"url":"https://open.feishu.cn/open-apis/bot/v2/hook/abc","secret":"real-secret"},
+                        "max_retries":4
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["config_json"]["secret"], "***");
+
+    // Update omitting secret preserves existing secret and returns redacted placeholder.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/alerts/channels/{id}"))
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name":"ops-feishu-renamed",
+                        "config_json":{"url":"https://open.feishu.cn/open-apis/bot/v2/hook/xyz","secret":"***"}
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = read_json(resp).await;
+    assert_eq!(updated["name"], "ops-feishu-renamed");
+    assert_eq!(updated["config_json"]["secret"], "***");
+
+    // List & delete.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/alerts/channels?namespace=default")
+                .header("authorization", "Bearer admin-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = read_json(resp).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+    let resp = app
+        .oneshot(
+            Request::delete(format!("/api/v1/alerts/channels/{id}"))
+                .header("authorization", "Bearer admin-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}

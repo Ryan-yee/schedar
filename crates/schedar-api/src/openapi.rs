@@ -3,12 +3,13 @@
 use utoipa::OpenApi;
 
 use crate::dto::{
-    ApiKeyListResponse, AuditLogListResponse, AuthMeResponse, CancelExecutionResponse,
-    CreateApiKeyRequest, CreateApiKeyResponse, CreateJobRequest, CreateNamespaceRequest,
-    ExecutionDetailResponse, ExecutionListResponse, ExecutionsLast24h, HealthResponse,
-    JobListResponse, LogChunkDto, LogDoneEvent, LogListResponse, NamespaceListResponse,
-    SecretListResponse, StatsResponse, TriggerJobRequest, UpdateJobRequest, UpsertSecretRequest,
-    WorkerListResponse,
+    AlertChannelListResponse, AlertDeliveryListResponse, ApiKeyListResponse, AuditLogListResponse,
+    AuthMeResponse, CancelExecutionResponse, CreateAlertChannelRequest, CreateApiKeyRequest,
+    CreateApiKeyResponse, CreateJobRequest, CreateNamespaceRequest, ExecutionDetailResponse,
+    ExecutionListResponse, ExecutionsLast24h, HealthResponse, JobListResponse, LogChunkDto,
+    LogDoneEvent, LogListResponse, NamespaceListResponse, SecretListResponse, StatsResponse,
+    TestAlertChannelResponse, TriggerJobRequest, UpdateAlertChannelRequest, UpdateJobRequest,
+    UpsertSecretRequest, WorkerListResponse,
 };
 use crate::error::ErrorResponse;
 use crate::handlers;
@@ -47,6 +48,12 @@ use crate::handlers;
         handlers::create_api_key,
         handlers::revoke_api_key,
         handlers::list_audit_logs,
+        handlers::list_alert_channels,
+        handlers::create_alert_channel,
+        handlers::update_alert_channel,
+        handlers::delete_alert_channel,
+        handlers::test_alert_channel,
+        handlers::list_alert_deliveries,
     ),
     components(
         schemas(
@@ -74,7 +81,17 @@ use crate::handlers;
             CreateApiKeyResponse,
             ApiKeyListResponse,
             AuditLogListResponse,
+            AlertChannelListResponse,
+            AlertDeliveryListResponse,
+            CreateAlertChannelRequest,
+            UpdateAlertChannelRequest,
+            TestAlertChannelResponse,
             schedar_core::Namespace,
+            schedar_core::AlertChannel,
+            schedar_core::AlertChannelKind,
+            schedar_core::AlertEventKind,
+            schedar_core::AlertDelivery,
+            schedar_core::AlertDeliveryStatus,
             schedar_core::Role,
             schedar_core::SecretMetadata,
             schedar_core::ApiKey,
@@ -107,6 +124,7 @@ use crate::handlers;
         (name = "logs", description = "Task attempt log history and SSE streaming"),
         (name = "workers", description = "Registered worker agents"),
         (name = "security", description = "Authentication, secrets, API keys, and audit logs"),
+        (name = "alerts", description = "Execution event alert channels and delivery history"),
     )
 )]
 pub struct ApiDoc;

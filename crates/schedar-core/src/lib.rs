@@ -1,5 +1,6 @@
 //! Core domain models, state machines, retry backoff, and schedule calculations for Schedar.
 
+pub mod alerts;
 pub mod constants;
 pub mod crypto;
 pub mod error;
@@ -8,6 +9,9 @@ pub mod retry;
 pub mod schedule;
 pub mod state;
 
+pub use alerts::{
+    prepare_alert_request, redact_alert_channel_config, AlertEventPayload, PreparedAlertRequest,
+};
 pub use constants::*;
 pub use crypto::{
     constant_time_eq, decrypt_secret, encrypt_secret, generate_api_key, hash_token, secret_aad,

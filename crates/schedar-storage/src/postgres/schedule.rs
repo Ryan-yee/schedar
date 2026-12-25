@@ -2,11 +2,13 @@
 
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, Job, TargetKind, TaskInstance,
-    TaskInstanceStatus, TaskRole, TriggerKind, LEASE_TTL_SECS,
+    AlertEventKind, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, Job, TargetKind,
+    TaskInstance, TaskInstanceStatus, TaskRole, TriggerKind, LEASE_TTL_SECS,
 };
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::executions::cancel_execution_tx;
 use super::rows::{row_to_execution, row_to_job, row_to_task_instance, row_to_worker};
@@ -228,6 +230,20 @@ async fn insert_job_execution_and_tasks(
         .bind(NO_ELIGIBLE_WORKERS_MSG)
         .bind(exec_id)
         .execute(&mut **tx)
+        .await?;
+
+        enqueue_alerts_tx(
+            tx,
+            job.namespace_id,
+            AlertEventKind::ExecutionFailed,
+            exec_id,
+            tasks.first().map(|t| t.id),
+            job.id,
+            ExecutionStatus::Failed.as_str(),
+            None,
+            None,
+            Some(NO_ELIGIBLE_WORKERS_MSG),
+        )
         .await?;
     }
 

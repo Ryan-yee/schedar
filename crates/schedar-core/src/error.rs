@@ -27,4 +27,7 @@ pub enum CoreError {
 
     #[error("crypto error: {0}")]
     Crypto(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }

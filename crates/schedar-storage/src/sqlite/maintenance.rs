@@ -1,9 +1,13 @@
 //! SQLite lease reaper, retry promoter, scheduler node metadata, and cluster stats.
 
 use chrono::Utc;
-use schedar_core::{compute_retry_ready_at, ClusterStats, SchedulerNode, TaskInstanceStatus};
+use schedar_core::{
+    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TaskInstanceStatus,
+};
 use sqlx::Row;
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_scheduler_node, row_to_task_instance};
@@ -146,6 +150,35 @@ pub(super) async fn reap_expired_leases(
         .bind(ti.id.to_string())
         .execute(&mut *tx)
         .await?;
+
+        if new_status == TaskInstanceStatus::Failed
+            && ti.max_attempts > 1
+            && ti.attempt_count >= ti.max_attempts
+        {
+            if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
+                "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
+            )
+            .bind(ti.execution_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+                enqueue_alerts_tx(
+                    &mut tx,
+                    ti.namespace_id,
+                    AlertEventKind::RetryExhausted,
+                    ti.execution_id,
+                    Some(ti.id),
+                    job_id,
+                    new_status.as_str(),
+                    Some(ti.attempt_count),
+                    Some(ti.max_attempts),
+                    Some("worker heartbeat lease expired"),
+                    now_ms,
+                )
+                .await?;
+            }
+        }
 
         let execution_status = recompute_execution_status_tx(
             &mut tx,

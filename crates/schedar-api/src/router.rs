@@ -48,7 +48,18 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::list_api_keys).post(handlers::create_api_key),
         )
         .route("/api-keys/:id", delete(handlers::revoke_api_key))
-        .route("/audit-logs", get(handlers::list_audit_logs));
+        .route("/audit-logs", get(handlers::list_audit_logs))
+        .route(
+            "/alerts/channels",
+            get(handlers::list_alert_channels).post(handlers::create_alert_channel),
+        )
+        .route(
+            "/alerts/channels/:id",
+            axum::routing::put(handlers::update_alert_channel)
+                .delete(handlers::delete_alert_channel),
+        )
+        .route("/alerts/channels/:id/test", post(handlers::test_alert_channel))
+        .route("/alerts/deliveries", get(handlers::list_alert_deliveries));
 
     Router::new()
         .route("/healthz", get(handlers::healthz))

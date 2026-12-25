@@ -5,8 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode,
-    SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker, WorkerStatus,
+    AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker,
+    WorkerStatus,
 };
 use uuid::Uuid;
 
@@ -14,11 +15,12 @@ use crate::error::{StorageError, StorageResult};
 use crate::postgres::PostgresStore;
 use crate::sqlite::SqliteStore;
 use crate::traits::{
-    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    AlertDeliveryFilter, AuditLogFilter, CancelAffectedTask, ClaimedAlertDelivery, ClaimedJob,
+    CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
     CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
     ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
     PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent,
-    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 
 /// Concrete storage backend selected from a database URL scheme.
@@ -325,5 +327,54 @@ impl Storage for StorageBackend {
 
     async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
         delegate!(self, s => s.list_audit_logs(filter).await)
+    }
+
+    async fn create_alert_channel(&self, req: CreateAlertChannel) -> StorageResult<AlertChannel> {
+        delegate!(self, s => s.create_alert_channel(req).await)
+    }
+
+    async fn get_alert_channel(&self, channel_id: Uuid) -> StorageResult<Option<AlertChannel>> {
+        delegate!(self, s => s.get_alert_channel(channel_id).await)
+    }
+
+    async fn list_alert_channels(
+        &self,
+        namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<AlertChannel>> {
+        delegate!(self, s => s.list_alert_channels(namespace_id).await)
+    }
+
+    async fn update_alert_channel(
+        &self,
+        channel_id: Uuid,
+        req: UpdateAlertChannel,
+    ) -> StorageResult<AlertChannel> {
+        delegate!(self, s => s.update_alert_channel(channel_id, req).await)
+    }
+
+    async fn delete_alert_channel(&self, channel_id: Uuid) -> StorageResult<bool> {
+        delegate!(self, s => s.delete_alert_channel(channel_id).await)
+    }
+
+    async fn list_alert_deliveries(
+        &self,
+        filter: AlertDeliveryFilter,
+    ) -> StorageResult<Vec<AlertDelivery>> {
+        delegate!(self, s => s.list_alert_deliveries(filter).await)
+    }
+
+    async fn claim_due_alert_deliveries(
+        &self,
+        limit: i64,
+        lease_secs: i64,
+    ) -> StorageResult<Vec<ClaimedAlertDelivery>> {
+        delegate!(self, s => s.claim_due_alert_deliveries(limit, lease_secs).await)
+    }
+
+    async fn complete_alert_delivery(
+        &self,
+        req: CompleteAlertDeliveryRequest,
+    ) -> StorageResult<bool> {
+        delegate!(self, s => s.complete_alert_delivery(req).await)
     }
 }

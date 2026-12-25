@@ -34,7 +34,7 @@ async fn setup_postgres_store(url: &str) -> PostgresStore {
     let store = PostgresStore::connect(url).await.unwrap();
     store.migrate().await.unwrap();
     sqlx::query(
-        "TRUNCATE TABLE audit_logs, api_keys, secrets, task_log_chunks, task_attempts, task_instances, executions, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
+        "TRUNCATE TABLE alert_deliveries, alert_channels, audit_logs, api_keys, secrets, task_log_chunks, task_attempts, task_instances, executions, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
     )
     .execute(store.pool())
     .await

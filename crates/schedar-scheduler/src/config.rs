@@ -28,6 +28,7 @@ pub struct SchedulerConfig {
     pub lease_ttl_secs: i64,
     pub scheduler_heartbeat_interval: Duration,
     pub go_away_reconnect_delay_ms: u32,
+    pub alert_poll_interval: Duration,
 }
 
 impl Default for SchedulerConfig {
@@ -51,6 +52,7 @@ impl Default for SchedulerConfig {
             lease_ttl_secs: LEASE_TTL_SECS,
             scheduler_heartbeat_interval: Duration::from_secs(10),
             go_away_reconnect_delay_ms: 1_000,
+            alert_poll_interval: Duration::from_secs(1),
         }
     }
 }

@@ -1,5 +1,6 @@
 //! SQLite backend implementing `Storage` for Schedar v0.1.
 
+mod alerts;
 mod dispatch;
 mod executions;
 mod jobs;
@@ -18,8 +19,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode,
-    SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker, WorkerStatus,
+    AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker,
+    WorkerStatus,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -29,11 +31,12 @@ use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{
-    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    AlertDeliveryFilter, AuditLogFilter, CancelAffectedTask, ClaimedAlertDelivery, ClaimedJob,
+    CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
     CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
     ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, UpdateJob,
-    UpsertSchedulerNodeRequest, UpsertSecret,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage,
+    UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 
 #[derive(Clone)]
@@ -381,5 +384,54 @@ impl Storage for SqliteStore {
 
     async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
         security::list_audit_logs(self, filter).await
+    }
+
+    async fn create_alert_channel(&self, req: CreateAlertChannel) -> StorageResult<AlertChannel> {
+        alerts::create_alert_channel(self, req).await
+    }
+
+    async fn get_alert_channel(&self, channel_id: Uuid) -> StorageResult<Option<AlertChannel>> {
+        alerts::get_alert_channel(self, channel_id).await
+    }
+
+    async fn list_alert_channels(
+        &self,
+        namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<AlertChannel>> {
+        alerts::list_alert_channels(self, namespace_id).await
+    }
+
+    async fn update_alert_channel(
+        &self,
+        channel_id: Uuid,
+        req: UpdateAlertChannel,
+    ) -> StorageResult<AlertChannel> {
+        alerts::update_alert_channel(self, channel_id, req).await
+    }
+
+    async fn delete_alert_channel(&self, channel_id: Uuid) -> StorageResult<bool> {
+        alerts::delete_alert_channel(self, channel_id).await
+    }
+
+    async fn list_alert_deliveries(
+        &self,
+        filter: AlertDeliveryFilter,
+    ) -> StorageResult<Vec<AlertDelivery>> {
+        alerts::list_alert_deliveries(self, filter).await
+    }
+
+    async fn claim_due_alert_deliveries(
+        &self,
+        limit: i64,
+        lease_secs: i64,
+    ) -> StorageResult<Vec<ClaimedAlertDelivery>> {
+        alerts::claim_due_alert_deliveries(self, limit, lease_secs).await
+    }
+
+    async fn complete_alert_delivery(
+        &self,
+        req: CompleteAlertDeliveryRequest,
+    ) -> StorageResult<bool> {
+        alerts::complete_alert_delivery(self, req).await
     }
 }

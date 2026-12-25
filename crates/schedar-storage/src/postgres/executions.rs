@@ -1,9 +1,11 @@
 //! PostgreSQL execution queries, status recomputation, queue promotion, and cancellation operations.
 
 use chrono::{DateTime, Utc};
-use schedar_core::{ConcurrencyPolicy, Execution, ExecutionStatus, TargetKind};
+use schedar_core::{AlertEventKind, ConcurrencyPolicy, Execution, ExecutionStatus, TargetKind};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::events::notify_cancel_tasks_tx;
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
@@ -18,7 +20,7 @@ pub(super) async fn recompute_execution_status_tx(
     error_message: Option<&str>,
 ) -> StorageResult<ExecutionStatus> {
     let exec_row = sqlx::query(
-        "SELECT target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = $1 FOR UPDATE",
+        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = $1 FOR UPDATE",
     )
     .bind(execution_id)
     .fetch_optional(&mut **tx)
@@ -28,6 +30,7 @@ pub(super) async fn recompute_execution_status_tx(
         id: execution_id.to_string(),
     })?;
 
+    let namespace_id: Uuid = exec_row.try_get("namespace_id")?;
     let target_kind: TargetKind =
         parse_enum("executions.target_kind", exec_row.try_get("target_kind")?)?;
     let target_id: Uuid = exec_row.try_get("target_id")?;
@@ -75,10 +78,33 @@ pub(super) async fn recompute_execution_status_tx(
         )
         .bind(new_status.as_str())
         .bind(finished_at)
-        .bind(next_err)
+        .bind(&next_err)
         .bind(execution_id)
         .execute(&mut **tx)
         .await?;
+
+        if target_kind == TargetKind::Job {
+            let alert_event = match new_status {
+                ExecutionStatus::Failed => Some(AlertEventKind::ExecutionFailed),
+                ExecutionStatus::TimedOut => Some(AlertEventKind::ExecutionTimedOut),
+                _ => None,
+            };
+            if let Some(ev) = alert_event {
+                enqueue_alerts_tx(
+                    tx,
+                    namespace_id,
+                    ev,
+                    execution_id,
+                    None,
+                    target_id,
+                    new_status.as_str(),
+                    None,
+                    None,
+                    next_err.as_deref(),
+                )
+                .await?;
+            }
+        }
 
         if new_status.is_terminal() && target_kind == TargetKind::Job {
             promote_next_queued_execution_tx(tx, target_id).await?;

@@ -1,9 +1,11 @@
 //! PostgreSQL task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::ExecutorType;
+use schedar_core::{AlertEventKind, ExecutorType, TaskInstanceStatus};
 use sqlx::Row;
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::events::notify_task_ready_tx;
 use super::executions::recompute_execution_status_tx;
@@ -363,6 +365,36 @@ pub(super) async fn complete_task_attempt(
     .bind(req.attempt_id)
     .execute(&mut *tx)
     .await?;
+
+    if task.max_attempts > 1
+        && task.attempt_count >= task.max_attempts
+        && matches!(
+            task_status,
+            TaskInstanceStatus::Failed | TaskInstanceStatus::TimedOut
+        )
+    {
+        if let Some(job_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT target_id FROM executions WHERE id = $1 AND target_kind = 'job'",
+        )
+        .bind(task.execution_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            enqueue_alerts_tx(
+                &mut tx,
+                task.namespace_id,
+                AlertEventKind::RetryExhausted,
+                task.execution_id,
+                Some(task.id),
+                job_id,
+                task_status.as_str(),
+                Some(task.attempt_count),
+                Some(task.max_attempts),
+                req.error_message.as_deref(),
+            )
+            .await?;
+        }
+    }
 
     let execution_status =
         recompute_execution_status_tx(&mut tx, task.execution_id, req.error_message.as_deref())

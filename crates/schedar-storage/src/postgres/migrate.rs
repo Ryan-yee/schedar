@@ -15,6 +15,11 @@ const POSTGRES_MIGRATIONS: &[(i64, &str, &str)] = &[
         "security_and_governance",
         include_str!("../../../../migrations/postgres/0002_security_and_governance.sql"),
     ),
+    (
+        3,
+        "alerts_and_observability",
+        include_str!("../../../../migrations/postgres/0003_alerts_and_observability.sql"),
+    ),
 ];
 
 pub(super) async fn migrate(store: &PostgresStore) -> StorageResult<()> {

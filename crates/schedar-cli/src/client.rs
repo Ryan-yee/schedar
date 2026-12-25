@@ -4,7 +4,9 @@ use std::io::Write;
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, StatusCode};
-use schedar_core::{Execution, Job, SecretMetadata, TaskAttempt, TaskInstance, Worker};
+use schedar_core::{
+    AlertChannel, AlertDelivery, Execution, Job, SecretMetadata, TaskAttempt, TaskInstance, Worker,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,6 +39,13 @@ pub struct LogChunkItem {
 #[derive(Debug, Clone, Deserialize)]
 struct LogDonePayload {
     status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestAlertResultDto {
+    pub delivered: bool,
+    pub http_status: Option<i32>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +212,61 @@ impl SchedarClient {
             url_encode_minimal(namespace)
         );
         self.request_empty(Method::DELETE, &path).await
+    }
+
+    pub async fn list_alert_channels(&self, namespace: &str) -> Result<Vec<AlertChannel>> {
+        let path = format!(
+            "/api/v1/alerts/channels?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<AlertChannel> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_alert_channel(
+        &self,
+        namespace: &str,
+        name: &str,
+        kind: &str,
+        events: &[String],
+        config_json: serde_json::Value,
+        max_retries: i32,
+    ) -> Result<AlertChannel> {
+        let body = serde_json::json!({
+            "namespace": namespace,
+            "name": name,
+            "kind": kind,
+            "enabled": true,
+            "events": events,
+            "config_json": config_json,
+            "max_retries": max_retries,
+        });
+        self.request_json(Method::POST, "/api/v1/alerts/channels", Some(&body))
+            .await
+    }
+
+    pub async fn delete_alert_channel(&self, id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/alerts/channels/{id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
+    pub async fn test_alert_channel(&self, id: Uuid) -> Result<TestAlertResultDto> {
+        let path = format!("/api/v1/alerts/channels/{id}/test");
+        self.request_json(Method::POST, &path, None).await
+    }
+
+    pub async fn list_alert_deliveries(
+        &self,
+        namespace: &str,
+        limit: i64,
+    ) -> Result<Vec<AlertDelivery>> {
+        let path = format!(
+            "/api/v1/alerts/deliveries?namespace={}&limit={}",
+            url_encode_minimal(namespace),
+            limit
+        );
+        let env: ListEnvelope<AlertDelivery> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
     }
 
     pub async fn list_attempt_logs(

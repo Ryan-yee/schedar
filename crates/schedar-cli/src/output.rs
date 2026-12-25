@@ -3,10 +3,12 @@
 use std::io;
 
 use anyhow::Result;
-use schedar_core::{Execution, Job, ScheduleKind, SecretMetadata, Worker};
+use schedar_core::{
+    AlertChannel, AlertDelivery, Execution, Job, ScheduleKind, SecretMetadata, Worker,
+};
 use serde::Serialize;
 
-use crate::client::{ExecutionDetailDto, LogChunkItem, SchedarClient};
+use crate::client::{ExecutionDetailDto, LogChunkItem, SchedarClient, TestAlertResultDto};
 
 pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -217,5 +219,98 @@ pub fn print_secret_meta(secret: &SecretMetadata, json: bool) -> Result<()> {
         return print_json(secret);
     }
     println!("Stored secret `{}` (v{})", secret.name, secret.key_version);
+    Ok(())
+}
+
+pub fn print_alert_channels(channels: &[AlertChannel], namespace: &str, json: bool) -> Result<()> {
+    if json {
+        return print_json(&channels);
+    }
+    if channels.is_empty() {
+        println!("No alert channels in namespace `{namespace}`.");
+        return Ok(());
+    }
+    println!(
+        "{:<38} {:<20} {:<10} {:<8} {:<8} EVENTS",
+        "ID", "NAME", "KIND", "ENABLED", "RETRIES"
+    );
+    for ch in channels {
+        let events = ch
+            .events
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{:<38} {:<20} {:<10} {:<8} {:<8} {}",
+            ch.id, ch.name, ch.kind, ch.enabled, ch.max_retries, events
+        );
+    }
+    Ok(())
+}
+
+pub fn print_alert_channel(channel: &AlertChannel, json: bool) -> Result<()> {
+    if json {
+        return print_json(channel);
+    }
+    println!(
+        "Created alert channel `{}` ({}, id={})",
+        channel.name, channel.kind, channel.id
+    );
+    Ok(())
+}
+
+pub fn print_alert_test_result(res: &TestAlertResultDto, json: bool) -> Result<()> {
+    if json {
+        return print_json(res);
+    }
+    if res.delivered {
+        println!(
+            "Test alert delivered (HTTP {}).",
+            res.http_status
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into())
+        );
+    } else {
+        println!(
+            "Test alert failed (HTTP {}): {}",
+            res.http_status
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into()),
+            res.error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
+pub fn print_alert_deliveries(
+    deliveries: &[AlertDelivery],
+    namespace: &str,
+    json: bool,
+) -> Result<()> {
+    if json {
+        return print_json(&deliveries);
+    }
+    if deliveries.is_empty() {
+        println!("No alert deliveries in namespace `{namespace}`.");
+        return Ok(());
+    }
+    println!(
+        "{:<38} {:<20} {:<12} {:<8} {:<6} ERROR",
+        "ID", "EVENT", "STATUS", "ATTEMPT", "HTTP"
+    );
+    for d in deliveries {
+        println!(
+            "{:<38} {:<20} {:<12} {:<8} {:<6} {}",
+            d.id,
+            d.event_kind,
+            d.status,
+            format!("{}/{}", d.attempt_count, d.max_attempts),
+            d.last_http_status
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into()),
+            d.last_error.as_deref().unwrap_or("-")
+        );
+    }
     Ok(())
 }

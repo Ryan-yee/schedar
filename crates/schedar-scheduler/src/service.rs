@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use crate::alerts::{dispatch_due_alerts, run_alert_dispatcher_loop, AlertDispatcherConfig};
 pub use crate::config::SchedulerConfig;
 use crate::dispatcher::{run_dispatcher_loop, DispatcherConfig};
 pub use crate::error::SchedulerError;
@@ -222,6 +223,15 @@ impl SchedulerService {
             loop_token.clone(),
         ));
 
+        let alerts_handle = tokio::spawn(run_alert_dispatcher_loop(
+            Arc::clone(&self.storage),
+            AlertDispatcherConfig {
+                poll_interval: self.config.alert_poll_interval,
+                ..AlertDispatcherConfig::default()
+            },
+            loop_token.clone(),
+        ));
+
         shutdown.cancelled().await;
         tracing::info!(scheduler_id = %self.config.scheduler_id, "scheduler shutting down");
 
@@ -259,6 +269,7 @@ impl SchedulerService {
                 reaper_handle,
                 heartbeat_handle,
                 events_handle,
+                alerts_handle,
             );
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), join_all).await;

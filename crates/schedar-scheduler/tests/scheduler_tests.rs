@@ -757,3 +757,111 @@ async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn alert_dispatcher_delivers_webhook_and_records_success() {
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = Arc::new(StdMutex::new(String::new()));
+    let received_clone = Arc::clone(&received);
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            *received_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    store
+        .create_alert_channel(schedar_storage::CreateAlertChannel {
+            namespace_id: ns.id,
+            name: "test-hook".to_string(),
+            kind: schedar_core::AlertChannelKind::Webhook,
+            enabled: true,
+            events: vec![schedar_core::AlertEventKind::ExecutionFailed],
+            config_json: serde_json::json!({
+                "url": format!("http://{addr}/hook"),
+                "secret": "hook-secret"
+            }),
+            max_retries: 2,
+        })
+        .await
+        .unwrap();
+
+    // Trigger broadcast job with 0 eligible workers -> immediate ExecutionFailed outbox row.
+    let job = store
+        .create_job(CreateJob {
+            namespace_id: ns.id,
+            name: "bc-fail".to_string(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".to_string(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo hi" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Broadcast,
+            shard_total: 1,
+            target_group: "empty".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+
+    store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let cfg = schedar_scheduler::alerts::AlertDispatcherConfig::default();
+    let delivered = schedar_scheduler::alerts::dispatch_due_alerts(&store, &client, &cfg).await;
+    assert_eq!(delivered, 1);
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    let raw = received.lock().unwrap().clone();
+    assert!(raw.to_ascii_lowercase().contains("x-schedar-signature-256: sha256="), "raw: {raw}");
+    assert!(raw.contains("bc-fail"), "raw: {raw}");
+
+    let deliveries = store
+        .list_alert_deliveries(schedar_storage::AlertDeliveryFilter {
+            namespace_id: Some(ns.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(
+        deliveries[0].status,
+        schedar_core::AlertDeliveryStatus::Succeeded
+    );
+    assert_eq!(deliveries[0].last_http_status, Some(200));
+}

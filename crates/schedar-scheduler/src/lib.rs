@@ -1,5 +1,6 @@
 //! Schedar v0.1 scheduler engine: trigger engine, dispatcher, reaper, hub, and gRPC server.
 
+pub mod alerts;
 pub mod config;
 pub mod dispatcher;
 pub mod error;

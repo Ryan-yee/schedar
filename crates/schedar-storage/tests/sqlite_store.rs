@@ -1,14 +1,16 @@
 use chrono::{Duration, Utc};
 use schedar_core::{
-    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DispatchMode,
-    EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role,
-    ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
+    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, AlertChannelKind,
+    AlertDeliveryStatus, AlertEventKind, ConcurrencyPolicy, DispatchMode, EnvelopeCiphertext,
+    ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role, ScheduleKind,
+    TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
 };
 use schedar_storage::{
-    AuditLogFilter, CompleteTaskRequest, CreateApiKey, CreateJob, CreateNamespace,
-    FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    RegisterWorkerRequest, RevokeReason, SqliteStore, Storage, StorageBackend, StorageError,
-    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    AlertDeliveryFilter, AuditLogFilter, CompleteAlertDeliveryRequest, CompleteTaskRequest,
+    CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, FireScheduleRequest,
+    FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk, RegisterWorkerRequest, RevokeReason,
+    SqliteStore, Storage, StorageBackend, StorageError, UpdateJob, UpsertSchedulerNodeRequest,
+    UpsertSecret,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1298,4 +1300,179 @@ async fn secrets_api_keys_and_audit_logs_lifecycle() {
         .unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].actor, "bootstrap-admin");
+}
+
+#[tokio::test]
+async fn alert_channels_outbox_enqueue_and_retry_backoff() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let ch = store
+        .create_alert_channel(CreateAlertChannel {
+            namespace_id: ns.id,
+            name: "ops-webhook".to_string(),
+            kind: AlertChannelKind::Webhook,
+            enabled: true,
+            events: vec![AlertEventKind::ExecutionFailed, AlertEventKind::RetryExhausted],
+            config_json: json!({ "url": "http://127.0.0.1:9999/hook", "secret": "s3cr3t" }),
+            max_retries: 2,
+        })
+        .await
+        .unwrap();
+
+    let mut job_req = sample_job(ns.id, "alert-job");
+    job_req.max_attempts = 2;
+    let job = store.create_job(job_req).await.unwrap();
+    let (_exec, tasks) = store
+        .trigger_job_manual(job.id, json!({}), None)
+        .await
+        .unwrap();
+
+    let (w, _) = store
+        .upsert_worker_register(RegisterWorkerRequest {
+            worker_key: "w-alert".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec!["linux".to_string()],
+            executors: vec![ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.2.0".to_string(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+
+    // Attempt 1 fails -> retry_wait (no alert yet).
+    let c1 = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: tasks[0].id,
+            attempt_id: c1[0].attempt.id,
+            status: TaskAttemptStatus::Failed,
+            exit_code: Some(1),
+            error_code: Some("ERR".to_string()),
+            error_message: Some("first fail".to_string()),
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: Some(Utc::now() - Duration::seconds(1)),
+        })
+        .await
+        .unwrap();
+    assert!(store
+        .list_alert_deliveries(AlertDeliveryFilter {
+            namespace_id: Some(ns.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Promote and fail attempt 2 -> RetryExhausted + ExecutionFailed outbox entries.
+    store.promote_due_retries(10).await.unwrap();
+    let c2 = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: tasks[0].id,
+            attempt_id: c2[0].attempt.id,
+            status: TaskAttemptStatus::Failed,
+            exit_code: Some(2),
+            error_code: Some("ERR".to_string()),
+            error_message: Some("final fail".to_string()),
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    let claimed = store.claim_due_alert_deliveries(10, 60).await.unwrap();
+    assert_eq!(claimed.len(), 2);
+    assert!(claimed
+        .iter()
+        .any(|c| c.delivery.event_kind == AlertEventKind::RetryExhausted));
+    assert!(claimed
+        .iter()
+        .any(|c| c.delivery.event_kind == AlertEventKind::ExecutionFailed));
+
+    // Fail delivery once -> back to pending; fail twice -> terminal failed.
+    let d_id = claimed[0].delivery.id;
+    store
+        .complete_alert_delivery(CompleteAlertDeliveryRequest {
+            delivery_id: d_id,
+            succeeded: false,
+            http_status: Some(500),
+            error_message: Some("boom".to_string()),
+        })
+        .await
+        .unwrap();
+    let d2_id = claimed[1].delivery.id;
+    store
+        .complete_alert_delivery(CompleteAlertDeliveryRequest {
+            delivery_id: d2_id,
+            succeeded: true,
+            http_status: Some(200),
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    let deliveries = store
+        .list_alert_deliveries(AlertDeliveryFilter {
+            channel_id: Some(ch.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let retried = deliveries.iter().find(|d| d.id == d_id).unwrap();
+    assert_eq!(retried.status, AlertDeliveryStatus::Pending);
+    assert_eq!(retried.attempt_count, 1);
+
+    store
+        .complete_alert_delivery(CompleteAlertDeliveryRequest {
+            delivery_id: d_id,
+            succeeded: false,
+            http_status: Some(502),
+            error_message: Some("still down".to_string()),
+        })
+        .await
+        .unwrap();
+    let deliveries = store
+        .list_alert_deliveries(AlertDeliveryFilter {
+            channel_id: Some(ch.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let exhausted = deliveries.iter().find(|d| d.id == d_id).unwrap();
+    assert_eq!(exhausted.status, AlertDeliveryStatus::Failed);
+    assert_eq!(exhausted.attempt_count, 2);
 }

@@ -3,9 +3,13 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use schedar_core::{compute_retry_ready_at, ClusterStats, SchedulerNode, TaskInstanceStatus};
+use schedar_core::{
+    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TaskInstanceStatus,
+};
 use sqlx::Row;
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::events::notify_task_ready_tx;
 use super::executions::recompute_execution_status_tx;
@@ -118,6 +122,33 @@ pub(super) async fn reap_expired_leases(
         .bind(ti.id)
         .execute(&mut *tx)
         .await?;
+
+        if new_status == TaskInstanceStatus::Failed
+            && ti.max_attempts > 1
+            && ti.attempt_count >= ti.max_attempts
+        {
+            if let Some(job_id) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT target_id FROM executions WHERE id = $1 AND target_kind = 'job'",
+            )
+            .bind(ti.execution_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                enqueue_alerts_tx(
+                    &mut tx,
+                    ti.namespace_id,
+                    AlertEventKind::RetryExhausted,
+                    ti.execution_id,
+                    Some(ti.id),
+                    job_id,
+                    new_status.as_str(),
+                    Some(ti.attempt_count),
+                    Some(ti.max_attempts),
+                    Some("worker heartbeat lease expired"),
+                )
+                .await?;
+            }
+        }
 
         let execution_status = recompute_execution_status_tx(
             &mut tx,

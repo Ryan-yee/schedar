@@ -505,6 +505,71 @@ pub struct AuditLog {
     pub created_at: DateTime<Utc>,
 }
 
+string_enum! {
+    /// Supported outbound alert notification channel templates.
+    pub enum AlertChannelKind {
+        Webhook => "webhook",
+        Feishu => "feishu",
+        Slack => "slack",
+        Dingtalk => "dingtalk",
+    }
+}
+
+string_enum! {
+    /// Execution lifecycle events that can trigger alert notifications.
+    pub enum AlertEventKind {
+        ExecutionFailed => "execution_failed",
+        ExecutionTimedOut => "execution_timed_out",
+        RetryExhausted => "retry_exhausted",
+    }
+}
+
+string_enum! {
+    /// Outbox delivery lifecycle state for an alert notification.
+    pub enum AlertDeliveryStatus {
+        Pending => "pending",
+        Delivering => "delivering",
+        Succeeded => "succeeded",
+        Failed => "failed",
+    }
+}
+
+/// Configured alert notification destination scoped to a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlertChannel {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub kind: AlertChannelKind,
+    pub enabled: bool,
+    pub events: Vec<AlertEventKind>,
+    pub config_json: serde_json::Value,
+    pub max_retries: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted transactional outbox entry tracking delivery of a single alert notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlertDelivery {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub namespace_id: Uuid,
+    pub event_kind: AlertEventKind,
+    pub execution_id: Uuid,
+    pub task_instance_id: Option<Uuid>,
+    pub payload_json: serde_json::Value,
+    pub status: AlertDeliveryStatus,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: DateTime<Utc>,
+    pub last_http_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
