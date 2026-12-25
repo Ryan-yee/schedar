@@ -9,6 +9,8 @@
 | [RFC-0001: 核心架构与演进设计](./rfcs/0001-architecture.md) | Draft / 待评审 | 系统定位、整体架构、两级触发与本地流派发、租约/Fencing、HA 故障矩阵、安全与可观测性、Rust Workspace 规划 | `v0.1` – `v0.3` |
 | [RFC-0002: 领域模型、状态机与数据库 Schema](./rfcs/0002-domain-and-schema.md) | Draft / 待评审 | 核心实体 ER、三层状态机、Broadcast/Shard/MapReduce/DAG 展开规则、PostgreSQL 完整 DDL、SQLite 适配、热路径 SQL、归档策略 | `v0.1` – `v0.3` |
 | [RFC-0003: Scheduler ↔ Worker gRPC 双向流协议](./rfcs/0003-worker-grpc-protocol.md) | Draft / 待评审 | 单流多路复用协议、连接生命周期、完整 `worker.proto` 定义、槽位拒绝语义、两阶段取消、日志背压/脱敏/截断、重连与任务领养 | `v0.1` – `v0.3` |
+| [开发规范与代码质量要求 (DEVELOPMENT.md)](./DEVELOPMENT.md) | Active | Workspace 分层 DAG、SOLID 原则落地、Rust 质量与零 Panic 约束、Tokio 并发规范、分布式红线、安全、测试分层与门禁 | 全版本 |
+| [仓库架构设计 (REPO_ARCHITECTURE.md)](./REPO_ARCHITECTURE.md) | Active | Monorepo 顶层布局、8-Crate 依赖拓扑与依赖预算、模块映射、核心运行链路、静态嵌入交付与 v0.1–v0.3 演进落点 | 全版本 |
 
 ## 核心设计不变量（Core Invariants）
 

@@ -1,0 +1,55 @@
+//! Axum router assembly for REST API, SSE logs, OpenAPI, Prometheus, and embedded Web UI.
+
+use axum::routing::{get, post};
+use axum::Router;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::handlers;
+use crate::state::AppState;
+use crate::ui;
+
+/// Builds the complete Schedar HTTP router.
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/openapi.json", get(handlers::openapi_json))
+        .route("/stats", get(handlers::get_stats))
+        .route(
+            "/namespaces",
+            get(handlers::list_namespaces).post(handlers::create_namespace),
+        )
+        .route("/jobs", get(handlers::list_jobs).post(handlers::create_job))
+        .route(
+            "/jobs/:id",
+            get(handlers::get_job)
+                .put(handlers::update_job)
+                .delete(handlers::delete_job),
+        )
+        .route("/jobs/:id/enable", post(handlers::enable_job))
+        .route("/jobs/:id/disable", post(handlers::disable_job))
+        .route("/jobs/:id/trigger", post(handlers::trigger_job))
+        .route("/executions", get(handlers::list_executions))
+        .route("/executions/:id", get(handlers::get_execution))
+        .route("/executions/:id/cancel", post(handlers::cancel_execution))
+        .route("/attempts/:id/logs", get(handlers::list_attempt_logs))
+        .route(
+            "/attempts/:id/logs/stream",
+            get(handlers::stream_attempt_logs),
+        )
+        .route("/workers", get(handlers::list_workers));
+
+    Router::new()
+        .route("/healthz", get(handlers::healthz))
+        .route("/readyz", get(handlers::readyz))
+        .route("/metrics", get(handlers::metrics))
+        .nest("/api/v1", api)
+        .fallback(ui::static_handler)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

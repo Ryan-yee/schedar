@@ -109,7 +109,9 @@ pub fn compute_initial_next_fire_at(
         ScheduleKind::Once => {
             let _ = parse_timezone(tz_name)?;
             let ts = run_at.ok_or_else(|| {
-                CoreError::InvalidSchedule("`run_at` is required when schedule_kind is `once`".into())
+                CoreError::InvalidSchedule(
+                    "`run_at` is required when schedule_kind is `once`".into(),
+                )
             })?;
             Ok(Some(ts))
         }

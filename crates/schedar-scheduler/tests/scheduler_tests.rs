@@ -1,0 +1,519 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use schedar_core::{
+    new_id, ClusterStats, Execution, ExecutorType, Job, LogStream, Namespace, SchedulerNode,
+    TaskAttempt, TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk, TaskRole,
+    Worker, WorkerStatus,
+};
+use schedar_proto::v1;
+use schedar_scheduler::dispatcher::build_dispatch_message;
+use schedar_scheduler::{
+    validate_bearer_token, ControlHub, LocalWorkerRegistry, PushError, SchedulerConfig,
+    SchedulerService,
+};
+use schedar_storage::{
+    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
+    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
+    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
+    RegisterWorkerRequest, RevokeAttempt, Storage, StorageError, StorageResult, UpdateJob,
+    UpsertSchedulerNodeRequest,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tonic::metadata::{MetadataMap, MetadataValue};
+use uuid::Uuid;
+
+fn make_worker(worker_key: &str, max_slots: i32, used_slots: i32, status: WorkerStatus) -> Worker {
+    let now = Utc::now();
+    Worker {
+        id: new_id(),
+        worker_key: worker_key.to_string(),
+        worker_group: "default".to_string(),
+        hostname: "host-1".to_string(),
+        ip_addr: "127.0.0.1".to_string(),
+        tags: vec!["linux".to_string()],
+        executors: vec![ExecutorType::Shell, ExecutorType::Http],
+        capabilities: vec!["exec:shell".to_string()],
+        version: "0.1.0".to_string(),
+        max_slots,
+        used_slots,
+        status,
+        connected_scheduler: Some("sched-1".to_string()),
+        last_heartbeat_at: now,
+        metrics_json: serde_json::json!({}),
+        registered_at: now,
+        updated_at: now,
+    }
+}
+
+/// Minimal no-op `Storage` mock for testing `SchedulerService` lifecycle and `handle()`.
+struct MockStorage;
+
+#[async_trait]
+impl Storage for MockStorage {
+    async fn migrate(&self) -> StorageResult<()> {
+        Ok(())
+    }
+    async fn ensure_default_namespace(&self) -> StorageResult<Namespace> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn list_namespaces(&self) -> StorageResult<Vec<Namespace>> {
+        Ok(vec![])
+    }
+    async fn create_namespace(&self, _: CreateNamespace) -> StorageResult<Namespace> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_namespace_by_name(&self, _: &str) -> StorageResult<Option<Namespace>> {
+        Ok(None)
+    }
+    async fn create_job(&self, _: CreateJob) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_job(&self, _: Uuid) -> StorageResult<Option<Job>> {
+        Ok(None)
+    }
+    async fn list_jobs(&self, _: JobFilter) -> StorageResult<Vec<Job>> {
+        Ok(vec![])
+    }
+    async fn update_job(&self, _: Uuid, _: UpdateJob) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn delete_job(&self, _: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+    async fn set_job_enabled(
+        &self,
+        _: Uuid,
+        _: bool,
+        _: Option<chrono::DateTime<Utc>>,
+    ) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn claim_due_jobs(
+        &self,
+        _: &str,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> StorageResult<Vec<ClaimedJob>> {
+        Ok(vec![])
+    }
+    async fn fire_job_schedule(&self, _: FireScheduleRequest) -> StorageResult<FireScheduleResult> {
+        Ok(FireScheduleResult::NotDueOrDisabled)
+    }
+    async fn trigger_job_manual(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+        _: Option<String>,
+    ) -> StorageResult<(Execution, TaskInstance)> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
+        Ok(None)
+    }
+    async fn list_executions(&self, _: ExecutionFilter) -> StorageResult<Vec<Execution>> {
+        Ok(vec![])
+    }
+    async fn get_execution_detail(&self, _: Uuid) -> StorageResult<Option<ExecutionDetail>> {
+        Ok(None)
+    }
+    async fn request_cancel_execution(&self, _: Uuid) -> StorageResult<Vec<CancelAffectedTask>> {
+        Ok(vec![])
+    }
+    async fn claim_ready_tasks_for_worker(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &str,
+        _: &[ExecutorType],
+        _: &[String],
+        _: i64,
+        _: i64,
+    ) -> StorageResult<Vec<DispatchedTaskRecord>> {
+        Ok(vec![])
+    }
+    async fn reject_dispatched_task(&self, _: Uuid, _: Uuid) -> StorageResult<bool> {
+        Ok(true)
+    }
+    async fn mark_task_started(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: chrono::DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        Ok(true)
+    }
+    async fn complete_task_attempt(
+        &self,
+        _: CompleteTaskRequest,
+    ) -> StorageResult<Option<CompleteTaskResult>> {
+        Ok(None)
+    }
+    async fn upsert_worker_register(
+        &self,
+        req: RegisterWorkerRequest,
+    ) -> StorageResult<(Worker, Vec<Uuid>)> {
+        Ok((
+            make_worker(
+                &req.worker_key,
+                req.max_slots,
+                req.used_slots,
+                WorkerStatus::Online,
+            ),
+            vec![],
+        ))
+    }
+    async fn heartbeat_worker(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: i32,
+        _: i32,
+        _: serde_json::Value,
+        _: &[Uuid],
+        _: i64,
+    ) -> StorageResult<Vec<RevokeAttempt>> {
+        Ok(vec![])
+    }
+    async fn set_worker_status(&self, _: Uuid, _: WorkerStatus) -> StorageResult<Option<Worker>> {
+        Ok(None)
+    }
+    async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
+        Ok(vec![])
+    }
+    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+        Ok(vec![])
+    }
+    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
+        Ok(vec![])
+    }
+    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
+        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
+    }
+    async fn list_log_chunks(
+        &self,
+        _: Uuid,
+        _: Option<i64>,
+        _: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>> {
+        Ok(vec![])
+    }
+    async fn upsert_scheduler_node(
+        &self,
+        req: UpsertSchedulerNodeRequest,
+    ) -> StorageResult<SchedulerNode> {
+        let now = Utc::now();
+        Ok(SchedulerNode {
+            id: req.id,
+            advertise_addr: req.advertise_addr,
+            status: req.status,
+            version: req.version,
+            started_at: now,
+            last_heartbeat_at: now,
+        })
+    }
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        Ok(ClusterStats::default())
+    }
+}
+
+#[tokio::test]
+async fn registry_slot_accounting_and_reconciliation() {
+    let registry = LocalWorkerRegistry::new();
+    let worker = make_worker("w-1", 4, 0, WorkerStatus::Online);
+    let conn_id = new_id();
+    let (tx, mut rx) = mpsc::channel(16);
+
+    registry.register(conn_id, &worker, tx).await;
+    assert_eq!(registry.connected_count().await, 1);
+    assert_eq!(registry.get(worker.id).await.unwrap().available_slots(), 4);
+
+    // Reserve 2 slots anonymously, then release 1.
+    assert_eq!(registry.reserve_slots(worker.id, 2).await, 2);
+    assert_eq!(registry.get(worker.id).await.unwrap().available_slots(), 2);
+    registry.release_slot(worker.id).await;
+    assert_eq!(registry.get(worker.id).await.unwrap().available_slots(), 3);
+
+    // Commit remaining reservation to a concrete attempt ID.
+    let attempt_1 = new_id();
+    registry.commit_reserved_attempt(worker.id, attempt_1).await;
+    let snap = registry.get(worker.id).await.unwrap();
+    assert_eq!(snap.reserved_slots, 0);
+    assert_eq!(snap.pending_attempts, 1);
+    assert_eq!(snap.available_slots(), 3);
+
+    // Heartbeat reports attempt_1 as active with used_slots = 1; must NOT double-count!
+    registry
+        .update_heartbeat(worker.id, 1, 4, &[attempt_1])
+        .await;
+    let snap = registry.get(worker.id).await.unwrap();
+    assert_eq!(snap.pending_attempts, 0);
+    assert_eq!(snap.used_slots, 1);
+    assert_eq!(snap.available_slots(), 3);
+
+    // Release attempt_1 after heartbeat decrements used_slots immediately.
+    registry.release_attempt(worker.id, attempt_1).await;
+    assert_eq!(registry.get(worker.id).await.unwrap().available_slots(), 4);
+
+    // Draining worker is excluded from dispatch candidates.
+    registry.set_draining(worker.id, true).await;
+    assert!(registry.list_dispatch_candidates().await.is_empty());
+
+    // Stale disconnect with wrong conn_id must not remove active connection.
+    assert!(!registry.unregister(worker.id, new_id()).await);
+    assert_eq!(registry.connected_count().await, 1);
+
+    // send_go_away_all delivers GoAway frame.
+    let sent = registry.send_go_away_all("restart", 750).await;
+    assert_eq!(sent, 1);
+    let msg = rx.recv().await.unwrap().unwrap();
+    match msg.payload.unwrap() {
+        v1::scheduler_message::Payload::GoAway(ga) => {
+            assert_eq!(ga.reason, "restart");
+            assert_eq!(ga.reconnect_delay_ms, 750);
+        }
+        other => panic!("expected GoAway, got {other:?}"),
+    }
+
+    // Matching conn_id removes worker cleanly.
+    assert!(registry.unregister(worker.id, conn_id).await);
+    assert_eq!(registry.connected_count().await, 0);
+    assert!(matches!(
+        registry
+            .push_to_worker(
+                worker.id,
+                v1::SchedulerMessage {
+                    message_id: "m".into(),
+                    timestamp_ms: 0,
+                    payload: None,
+                },
+            )
+            .await,
+        Err(PushError::NotConnected(_))
+    ));
+}
+
+#[tokio::test]
+async fn control_hub_pubsub_and_cancel() {
+    let workers = LocalWorkerRegistry::new();
+    let worker = make_worker("w-hub", 2, 0, WorkerStatus::Online);
+    let (tx, mut rx) = mpsc::channel(8);
+    workers.register(new_id(), &worker, tx).await;
+
+    let hub = ControlHub::new(workers);
+    let attempt_id = new_id();
+    let task_id = new_id();
+
+    let mut log_rx = hub.subscribe_logs(attempt_id).await;
+    let mut done_rx = hub.subscribe_task_done(attempt_id).await;
+
+    let chunk = TaskLogChunk {
+        attempt_id,
+        seq: 1,
+        stream: LogStream::Stdout,
+        data: b"hello schedar\n".to_vec(),
+        ts: Utc::now(),
+    };
+    hub.publish_log_chunks(attempt_id, std::slice::from_ref(&chunk))
+        .await;
+    let received = log_rx.recv().await.unwrap();
+    assert_eq!(received, chunk);
+
+    hub.publish_task_done(attempt_id, TaskAttemptStatus::Succeeded)
+        .await;
+    assert_eq!(done_rx.recv().await.unwrap(), TaskAttemptStatus::Succeeded);
+
+    // Dropping receivers allows cleanup_idle_channels to reclaim entries.
+    drop(log_rx);
+    drop(done_rx);
+    hub.log_hub().cleanup_idle_channels().await;
+
+    // Task ready notify stores a permit for single dispatcher consumer.
+    hub.notify_task_ready();
+    tokio::time::timeout(Duration::from_millis(50), hub.notify_ready().notified())
+        .await
+        .expect("notify_task_ready should wake notifier");
+
+    // notify_cancel sends CancelTask to local worker stream.
+    hub.notify_cancel(
+        worker.id,
+        task_id,
+        attempt_id,
+        v1::CancelReason::UserCanceled,
+    )
+    .await
+    .unwrap();
+    let msg = rx.recv().await.unwrap().unwrap();
+    match msg.payload.unwrap() {
+        v1::scheduler_message::Payload::CancelTask(cancel) => {
+            assert_eq!(cancel.attempt_id, attempt_id.to_string());
+            assert_eq!(cancel.task_instance_id, task_id.to_string());
+            assert_eq!(cancel.reason, v1::CancelReason::UserCanceled as i32);
+        }
+        other => panic!("expected CancelTask, got {other:?}"),
+    }
+}
+
+#[test]
+fn bearer_token_auth_validation() {
+    let empty_meta = MetadataMap::new();
+    // No token configured -> always allow.
+    assert!(validate_bearer_token(&empty_meta, None).is_ok());
+    assert!(validate_bearer_token(&empty_meta, Some("")).is_ok());
+
+    // Token configured, missing header -> unauthenticated.
+    assert!(validate_bearer_token(&empty_meta, Some("secret-123")).is_err());
+
+    let mut wrong_scheme = MetadataMap::new();
+    wrong_scheme.insert(
+        "authorization",
+        MetadataValue::from_static("Basic secret-123"),
+    );
+    assert!(validate_bearer_token(&wrong_scheme, Some("secret-123")).is_err());
+
+    let mut wrong_token = MetadataMap::new();
+    wrong_token.insert(
+        "authorization",
+        MetadataValue::from_static("Bearer wrong-tok"),
+    );
+    assert!(validate_bearer_token(&wrong_token, Some("secret-123")).is_err());
+
+    let mut valid_meta = MetadataMap::new();
+    valid_meta.insert(
+        "authorization",
+        MetadataValue::from_static("Bearer secret-123"),
+    );
+    assert!(validate_bearer_token(&valid_meta, Some("secret-123")).is_ok());
+
+    let mut valid_lower = MetadataMap::new();
+    valid_lower.insert(
+        "authorization",
+        MetadataValue::from_static("bearer secret-123"),
+    );
+    assert!(validate_bearer_token(&valid_lower, Some("secret-123")).is_ok());
+}
+
+#[test]
+fn build_dispatch_message_maps_all_fields() {
+    let now = Utc::now();
+    let ti_id = new_id();
+    let exec_id = new_id();
+    let ns_id = new_id();
+    let attempt_id = new_id();
+
+    let record = DispatchedTaskRecord {
+        task_instance: TaskInstance {
+            id: ti_id,
+            execution_id: exec_id,
+            namespace_id: ns_id,
+            node_key: "main".to_string(),
+            parent_task_id: None,
+            spawn_batch_id: None,
+            task_role: TaskRole::Normal,
+            shard_index: 0,
+            shard_total: 1,
+            pinned_worker_id: None,
+            executor_type: ExecutorType::Shell,
+            executor_config: serde_json::json!({"command": "echo hi"}),
+            params_json: serde_json::json!({"env": "test"}),
+            secret_refs: vec![],
+            target_group: "default".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 45_000,
+            status: TaskInstanceStatus::Dispatched,
+            attempt_count: 1,
+            max_attempts: 3,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 60_000,
+            current_attempt_id: Some(attempt_id),
+            leased_worker_id: Some(new_id()),
+            lease_expires_at: Some(now),
+            ready_at: now,
+            cancel_requested_at: None,
+            output_json: None,
+            error_code: None,
+            error_message: None,
+            started_at: None,
+            finished_at: None,
+            created_at: now,
+            updated_at: now,
+        },
+        attempt: TaskAttempt {
+            id: attempt_id,
+            task_instance_id: ti_id,
+            execution_id: exec_id,
+            attempt_no: 1,
+            worker_id: Some(new_id()),
+            scheduler_id: "sched-1".to_string(),
+            status: TaskAttemptStatus::Dispatched,
+            exit_code: None,
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            log_uri: None,
+            log_bytes: 0,
+            log_truncated: false,
+            lease_expires_at: Some(now),
+            dispatched_at: now,
+            started_at: None,
+            finished_at: None,
+        },
+        namespace_name: "default".to_string(),
+        traceparent: Some("00-abc-def-01".to_string()),
+        idempotency_key: format!("{ti_id}:1"),
+    };
+
+    let msg = build_dispatch_message(record);
+    match msg.payload.unwrap() {
+        v1::scheduler_message::Payload::DispatchTask(dt) => {
+            assert_eq!(dt.task_instance_id, ti_id.to_string());
+            assert_eq!(dt.execution_id, exec_id.to_string());
+            assert_eq!(dt.attempt_id, attempt_id.to_string());
+            assert_eq!(dt.attempt_no, 1);
+            assert_eq!(dt.namespace, "default");
+            assert_eq!(dt.node_key, "main");
+            assert_eq!(dt.task_role, v1::TaskRole::Normal as i32);
+            assert_eq!(dt.executor_type, v1::ExecutorType::Shell as i32);
+            assert_eq!(dt.timeout_ms, 45_000);
+            assert_eq!(dt.traceparent, "00-abc-def-01");
+            assert_eq!(dt.idempotency_key, format!("{ti_id}:1"));
+            assert!(dt.executor_config_json.contains("echo hi"));
+            assert!(dt.params_json.contains("test"));
+        }
+        other => panic!("expected DispatchTask, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn scheduler_service_starts_and_shuts_down_cleanly() {
+    let storage: Arc<dyn Storage> = Arc::new(MockStorage);
+    let cfg = SchedulerConfig {
+        trigger_poll_interval: Duration::from_millis(50),
+        dispatch_poll_interval: Duration::from_millis(50),
+        reaper_interval: Duration::from_millis(50),
+        scheduler_heartbeat_interval: Duration::from_millis(200),
+        ..Default::default()
+    };
+
+    let service = SchedulerService::new(storage, cfg);
+    let handle = service.handle();
+    let _grpc = service.grpc_service();
+    assert!(!handle.is_ready());
+
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(service.run(shutdown.clone()));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(handle.is_ready());
+
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    assert!(!handle.is_ready());
+}

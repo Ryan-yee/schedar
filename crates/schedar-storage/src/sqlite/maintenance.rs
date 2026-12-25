@@ -1,0 +1,259 @@
+//! SQLite lease reaper, retry promoter, scheduler node metadata, and cluster stats.
+
+use chrono::Utc;
+use schedar_core::{compute_retry_ready_at, ClusterStats, SchedulerNode, TaskInstanceStatus};
+use sqlx::Row;
+
+use super::executions::recompute_execution_status_tx;
+use super::rows::{row_to_scheduler_node, row_to_task_instance};
+use super::SqliteStore;
+use crate::common::parse_uuid;
+use crate::error::StorageResult;
+use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
+
+pub(super) async fn reap_expired_leases(
+    store: &SqliteStore,
+    limit: i64,
+) -> StorageResult<Vec<ReapExpiredResult>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let mut tx = store.begin_immediate().await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM task_instances
+        WHERE status IN ('dispatched', 'running')
+          AND lease_expires_at < ?
+        ORDER BY lease_expires_at ASC
+        LIMIT ?
+        "#,
+    )
+    .bind(now_ms)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ti = row_to_task_instance(&row)?;
+        if let Some(attempt_id) = ti.current_attempt_id {
+            sqlx::query(
+                r#"
+                UPDATE task_attempts
+                SET status = 'lost',
+                    error_code = 'LEASE_EXPIRED',
+                    error_message = 'worker heartbeat lease expired',
+                    finished_at = ?
+                WHERE id = ? AND status IN ('dispatched', 'running')
+                "#,
+            )
+            .bind(now_ms)
+            .bind(attempt_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let (new_status, new_ready_at, finished_at) = if ti.cancel_requested_at.is_some() {
+            (TaskInstanceStatus::Canceled, ti.ready_at, Some(now_ms))
+        } else if ti.attempt_count < ti.max_attempts {
+            let retry_at = compute_retry_ready_at(
+                now,
+                ti.attempt_count,
+                ti.retry_backoff_ms,
+                ti.retry_backoff_factor,
+                ti.retry_max_backoff_ms,
+            );
+            (TaskInstanceStatus::RetryWait, retry_at, None)
+        } else {
+            (TaskInstanceStatus::Failed, ti.ready_at, Some(now_ms))
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE task_instances
+            SET status = ?,
+                current_attempt_id = NULL,
+                leased_worker_id = NULL,
+                lease_expires_at = NULL,
+                ready_at = ?,
+                finished_at = ?,
+                error_code = 'LEASE_EXPIRED',
+                error_message = 'worker heartbeat lease expired',
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(new_status.as_str())
+        .bind(new_ready_at.timestamp_millis())
+        .bind(finished_at)
+        .bind(now_ms)
+        .bind(ti.id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        let execution_status = recompute_execution_status_tx(
+            &mut tx,
+            ti.execution_id,
+            now_ms,
+            Some("worker heartbeat lease expired"),
+        )
+        .await?;
+
+        results.push(ReapExpiredResult {
+            task_instance_id: ti.id,
+            execution_id: ti.execution_id,
+            task_status: new_status,
+            execution_status,
+        });
+    }
+
+    tx.commit().await?;
+    Ok(results)
+}
+
+pub(super) async fn promote_due_retries(
+    store: &SqliteStore,
+    limit: i64,
+) -> StorageResult<Vec<PromotedRetry>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let mut tx = store.begin_immediate().await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, target_group FROM task_instances
+        WHERE status = 'retry_wait'
+          AND ready_at <= ?
+          AND cancel_requested_at IS NULL
+        ORDER BY ready_at ASC
+        LIMIT ?
+        "#,
+    )
+    .bind(now_ms)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut promoted = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        let target_group: String = row.try_get("target_group")?;
+        sqlx::query("UPDATE task_instances SET status = 'ready', updated_at = ? WHERE id = ?")
+            .bind(now_ms)
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await?;
+        promoted.push(PromotedRetry {
+            task_instance_id: parse_uuid("task_instances.id", &id_str)?,
+            target_group,
+        });
+    }
+
+    tx.commit().await?;
+    Ok(promoted)
+}
+
+pub(super) async fn upsert_scheduler_node(
+    store: &SqliteStore,
+    req: UpsertSchedulerNodeRequest,
+) -> StorageResult<SchedulerNode> {
+    let now_ms = Utc::now().timestamp_millis();
+    sqlx::query(
+        r#"
+        INSERT INTO scheduler_nodes (id, advertise_addr, status, version, started_at, last_heartbeat_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET
+            advertise_addr = excluded.advertise_addr,
+            status = excluded.status,
+            version = excluded.version,
+            last_heartbeat_at = excluded.last_heartbeat_at
+        "#,
+    )
+    .bind(&req.id)
+    .bind(&req.advertise_addr)
+    .bind(req.status.as_str())
+    .bind(&req.version)
+    .bind(now_ms)
+    .bind(now_ms)
+    .execute(store.write_pool())
+    .await?;
+
+    let row = sqlx::query("SELECT * FROM scheduler_nodes WHERE id = ?")
+        .bind(&req.id)
+        .fetch_one(store.write_pool())
+        .await?;
+    row_to_scheduler_node(&row)
+}
+
+pub(super) async fn get_cluster_stats(store: &SqliteStore) -> StorageResult<ClusterStats> {
+    let total_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(store.read_pool())
+        .await?;
+    let enabled_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE enabled = 1")
+        .fetch_one(store.read_pool())
+        .await?;
+    let pending_executions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM executions WHERE status = 'pending'")
+            .fetch_one(store.read_pool())
+            .await?;
+    let running_executions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM executions WHERE status IN ('running', 'canceling')",
+    )
+    .fetch_one(store.read_pool())
+    .await?;
+    let ready_tasks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_instances WHERE status = 'ready'")
+            .fetch_one(store.read_pool())
+            .await?;
+    let running_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_instances WHERE status IN ('dispatched', 'running')",
+    )
+    .fetch_one(store.read_pool())
+    .await?;
+    let retry_wait_tasks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM task_instances WHERE status = 'retry_wait'")
+            .fetch_one(store.read_pool())
+            .await?;
+    let online_workers: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM workers WHERE status = 'online'")
+            .fetch_one(store.read_pool())
+            .await?;
+    let draining_workers: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM workers WHERE status = 'draining'")
+            .fetch_one(store.read_pool())
+            .await?;
+    let total_worker_slots: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(max_slots), 0) FROM workers WHERE status IN ('online', 'draining')",
+    )
+    .fetch_one(store.read_pool())
+    .await?;
+    let used_worker_slots: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(used_slots), 0) FROM workers WHERE status IN ('online', 'draining')",
+    )
+    .fetch_one(store.read_pool())
+    .await?;
+    let online_schedulers: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM scheduler_nodes WHERE status = 'online'")
+            .fetch_one(store.read_pool())
+            .await?;
+
+    Ok(ClusterStats {
+        total_jobs,
+        enabled_jobs,
+        pending_executions,
+        running_executions,
+        ready_tasks,
+        running_tasks,
+        retry_wait_tasks,
+        online_workers,
+        draining_workers,
+        total_worker_slots,
+        used_worker_slots,
+        online_schedulers,
+    })
+}

@@ -1,0 +1,281 @@
+//! HTTP & SSE client for the Schedar Control Plane REST API.
+
+use std::io::Write;
+
+use anyhow::{bail, Context, Result};
+use reqwest::{Client, Method, StatusCode};
+use schedar_core::{Execution, Job, TaskAttempt, TaskInstance, Worker};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListEnvelope<T> {
+    pub items: Vec<T>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecutionDetailDto {
+    pub execution: Execution,
+    pub tasks: Vec<TaskInstance>,
+    pub attempts: Vec<TaskAttempt>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CancelResponseDto {
+    pub execution: Execution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogChunkItem {
+    pub seq: i64,
+    pub stream: String,
+    pub ts: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LogDonePayload {
+    status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchedarClient {
+    base_url: String,
+    http: Client,
+}
+
+impl SchedarClient {
+    pub fn new(server: impl Into<String>) -> Result<Self> {
+        let base_url = server.into().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            bail!("server URL must not be empty");
+        }
+        let http = Client::builder()
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self { base_url, http })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    async fn request_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T> {
+        let mut req = self.http.request(method, self.url(path));
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("request failed: {path}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if let Ok(err_val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(msg) = err_val.get("error").and_then(|v| v.as_str()) {
+                    bail!("API error ({status}): {msg}");
+                }
+            }
+            bail!("API error ({status}): {text}");
+        }
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to decode JSON response from {path}: {text}"))
+    }
+
+    pub async fn list_jobs(&self, namespace: &str) -> Result<Vec<Job>> {
+        let path = format!("/api/v1/jobs?namespace={}", url_encode_minimal(namespace));
+        let env: ListEnvelope<Job> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn trigger_job(&self, job_id: Uuid, params: serde_json::Value) -> Result<Execution> {
+        let path = format!("/api/v1/jobs/{job_id}/trigger");
+        let body = serde_json::json!({ "params": params });
+        self.request_json(Method::POST, &path, Some(&body)).await
+    }
+
+    pub async fn list_executions(&self, namespace: &str, limit: i64) -> Result<Vec<Execution>> {
+        let path = format!(
+            "/api/v1/executions?namespace={}&limit={}",
+            url_encode_minimal(namespace),
+            limit
+        );
+        let env: ListEnvelope<Execution> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn get_execution(&self, execution_id: Uuid) -> Result<ExecutionDetailDto> {
+        let path = format!("/api/v1/executions/{execution_id}");
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn cancel_execution(&self, execution_id: Uuid) -> Result<Execution> {
+        let path = format!("/api/v1/executions/{execution_id}/cancel");
+        let resp: CancelResponseDto = self.request_json(Method::POST, &path, None).await?;
+        Ok(resp.execution)
+    }
+
+    pub async fn list_workers(&self) -> Result<Vec<Worker>> {
+        let env: ListEnvelope<Worker> = self
+            .request_json(Method::GET, "/api/v1/workers", None)
+            .await?;
+        Ok(env.items)
+    }
+
+    pub async fn list_attempt_logs(
+        &self,
+        attempt_id: Uuid,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<LogChunkItem>> {
+        let path =
+            format!("/api/v1/attempts/{attempt_id}/logs?after_seq={after_seq}&limit={limit}");
+        let env: ListEnvelope<LogChunkItem> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    /// Streams attempt logs over SSE (`GET /api/v1/attempts/:id/logs/stream`), invoking
+    /// `on_chunk` for each `event: log` and returning the terminal status from `event: done`.
+    pub async fn stream_attempt_logs<F>(
+        &self,
+        attempt_id: Uuid,
+        after_seq: i64,
+        mut on_chunk: F,
+    ) -> Result<Option<String>>
+    where
+        F: FnMut(LogChunkItem),
+    {
+        let path = format!("/api/v1/attempts/{attempt_id}/logs/stream?after_seq={after_seq}");
+        let resp = self
+            .http
+            .get(self.url(&path))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .with_context(|| format!("failed to connect SSE stream: {path}"))?;
+
+        if resp.status() != StatusCode::OK {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("SSE stream error ({status}): {text}");
+        }
+
+        let mut resp = resp;
+        let mut buffer = String::new();
+        let mut current_event: Option<String> = None;
+        let mut data_lines: Vec<String> = Vec::new();
+
+        while let Some(bytes) = resp.chunk().await.context("error reading SSE stream")? {
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(nl_pos) = buffer.find('\n') {
+                let mut line = buffer[..nl_pos].to_string();
+                buffer.drain(..=nl_pos);
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+
+                if line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let event_name = current_event.take().unwrap_or_else(|| "message".into());
+                        let data = data_lines.join("\n");
+                        data_lines.clear();
+                        match event_name.as_str() {
+                            "log" => {
+                                if let Ok(item) = serde_json::from_str::<LogChunkItem>(&data) {
+                                    on_chunk(item);
+                                }
+                            }
+                            "done" => {
+                                let status = serde_json::from_str::<LogDonePayload>(&data)
+                                    .ok()
+                                    .map(|p| p.status);
+                                return Ok(status);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        current_event = None;
+                    }
+                    continue;
+                }
+
+                if line.starts_with(':') {
+                    continue;
+                }
+
+                if let Some(val) = line.strip_prefix("event:") {
+                    current_event = Some(val.trim().to_string());
+                } else if let Some(val) = line.strip_prefix("data:") {
+                    data_lines.push(val.trim_start().to_string());
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Convenience helper printing formatted log lines to a writer.
+    pub fn write_log_chunk<W: Write>(writer: &mut W, item: &LogChunkItem) -> Result<()> {
+        let needs_nl = !item.text.ends_with('\n');
+        write!(writer, "[{}][{}] {}", item.seq, item.stream, item.text)?;
+        if needs_nl {
+            writeln!(writer)?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+}
+
+/// Minimal RFC 3986 query-value encoder to avoid adding an extra crate dependency.
+pub(crate) fn url_encode_minimal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(hex_upper(byte >> 4));
+                out.push(hex_upper(byte & 0x0f));
+            }
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => '0',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_encoding_handles_reserved_chars() {
+        assert_eq!(url_encode_minimal("default"), "default");
+        assert_eq!(url_encode_minimal("prod team/a&b"), "prod%20team%2Fa%26b");
+    }
+
+    #[test]
+    fn rejects_empty_server_url() {
+        assert!(SchedarClient::new("").is_err());
+    }
+}

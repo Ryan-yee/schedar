@@ -38,8 +38,12 @@ pub fn compute_retry_ready_at(
     backoff_factor: f64,
     max_backoff_ms: i64,
 ) -> DateTime<Utc> {
-    let delay_ms =
-        compute_retry_backoff_ms(attempt_count, base_backoff_ms, backoff_factor, max_backoff_ms);
+    let delay_ms = compute_retry_backoff_ms(
+        attempt_count,
+        base_backoff_ms,
+        backoff_factor,
+        max_backoff_ms,
+    );
     now + Duration::milliseconds(delay_ms)
 }
 

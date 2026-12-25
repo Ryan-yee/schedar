@@ -1,0 +1,318 @@
+//! REST & SSE request/response DTOs matching the embedded Web UI contract.
+
+use chrono::{DateTime, Utc};
+use schedar_core::{
+    ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job, LogStream,
+    MisfirePolicy, Namespace, ScheduleKind, TaskAttempt, TaskInstance, Worker,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+/// Generic `{ items: [...] }` list envelope used by collection endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListResponse<T> {
+    pub items: Vec<T>,
+}
+
+impl<T> ListResponse<T> {
+    pub fn new(items: Vec<T>) -> Self {
+        Self { items }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExecutionsLast24h {
+    pub succeeded: i64,
+    pub failed: i64,
+    pub canceled: i64,
+}
+
+/// Dashboard statistics returned by `GET /api/v1/stats`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatsResponse {
+    pub namespaces: i64,
+    pub jobs_total: i64,
+    pub jobs_enabled: i64,
+    pub workers_online: i64,
+    pub executions_running: i64,
+    pub executions_last_24h: ExecutionsLast24h,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateNamespaceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct NamespaceQuery {
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct ListExecutionsQuery {
+    pub namespace: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub status: Option<ExecutionStatus>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct LogsQuery {
+    #[serde(default)]
+    pub after_seq: i64,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct LogStreamQuery {
+    #[serde(default)]
+    pub after_seq: i64,
+}
+
+fn default_namespace() -> String {
+    schedar_core::DEFAULT_NAMESPACE.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timezone() -> String {
+    "UTC".to_string()
+}
+
+fn default_misfire_policy() -> MisfirePolicy {
+    MisfirePolicy::FireOnce
+}
+
+fn default_misfire_grace_ms() -> i32 {
+    60_000
+}
+
+fn default_max_misfire_catchup() -> i32 {
+    100
+}
+
+fn default_concurrency_policy() -> ConcurrencyPolicy {
+    ConcurrencyPolicy::Allow
+}
+
+fn default_empty_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn default_dispatch_mode() -> DispatchMode {
+    DispatchMode::Normal
+}
+
+fn default_shard_total() -> i32 {
+    1
+}
+
+fn default_worker_group() -> String {
+    schedar_core::DEFAULT_WORKER_GROUP.to_string()
+}
+
+fn default_timeout_ms() -> i64 {
+    300_000
+}
+
+fn default_max_attempts() -> i32 {
+    1
+}
+
+fn default_retry_backoff_ms() -> i64 {
+    10_000
+}
+
+fn default_retry_backoff_factor() -> f64 {
+    2.0
+}
+
+fn default_retry_max_backoff_ms() -> i64 {
+    300_000
+}
+
+/// Deserializes a JSON field distinguishing omitted (`None`) from explicit `null` (`Some(None)`).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateJobRequest {
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    pub schedule_kind: ScheduleKind,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub run_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_misfire_policy")]
+    pub misfire_policy: MisfirePolicy,
+    #[serde(default = "default_misfire_grace_ms")]
+    pub misfire_grace_ms: i32,
+    #[serde(default = "default_max_misfire_catchup")]
+    pub max_misfire_catchup: i32,
+    #[serde(default = "default_concurrency_policy")]
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    pub executor_type: ExecutorType,
+    #[serde(default = "default_empty_object")]
+    pub executor_config: serde_json::Value,
+    #[serde(default = "default_empty_object")]
+    pub default_params: serde_json::Value,
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
+    #[serde(default = "default_dispatch_mode")]
+    pub dispatch_mode: DispatchMode,
+    #[serde(default = "default_shard_total")]
+    pub shard_total: i32,
+    #[serde(default = "default_worker_group")]
+    pub target_group: String,
+    #[serde(default)]
+    pub target_tags: Vec<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: i64,
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: i32,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: i64,
+    #[serde(default = "default_retry_backoff_factor")]
+    pub retry_backoff_factor: f64,
+    #[serde(default = "default_retry_max_backoff_ms")]
+    pub retry_max_backoff_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateJobRequest {
+    // Accepted for Web UI compatibility (full payload PUT), ignored for updates.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+
+    #[serde(default)]
+    pub schedule_kind: Option<ScheduleKind>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub cron_expr: Option<Option<String>>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub run_at: Option<Option<DateTime<Utc>>>,
+    #[serde(default)]
+    pub misfire_policy: Option<MisfirePolicy>,
+    #[serde(default)]
+    pub misfire_grace_ms: Option<i32>,
+    #[serde(default)]
+    pub max_misfire_catchup: Option<i32>,
+    #[serde(default)]
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+
+    #[serde(default)]
+    pub executor_type: Option<ExecutorType>,
+    #[serde(default)]
+    pub executor_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub default_params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub secret_refs: Option<Vec<String>>,
+    #[serde(default)]
+    pub dispatch_mode: Option<DispatchMode>,
+    #[serde(default)]
+    pub shard_total: Option<i32>,
+    #[serde(default)]
+    pub target_group: Option<String>,
+    #[serde(default)]
+    pub target_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub max_attempts: Option<i32>,
+    #[serde(default)]
+    pub retry_backoff_ms: Option<i64>,
+    #[serde(default)]
+    pub retry_backoff_factor: Option<f64>,
+    #[serde(default)]
+    pub retry_max_backoff_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct TriggerJobRequest {
+    #[serde(default = "default_empty_object")]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExecutionDetailResponse {
+    pub execution: Execution,
+    pub tasks: Vec<TaskInstance>,
+    pub attempts: Vec<TaskAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CancelExecutionResponse {
+    pub execution: Execution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LogChunkDto {
+    pub seq: i64,
+    pub stream: LogStream,
+    pub ts: DateTime<Utc>,
+    pub text: String,
+}
+
+impl From<schedar_core::TaskLogChunk> for LogChunkDto {
+    fn from(chunk: schedar_core::TaskLogChunk) -> Self {
+        Self {
+            seq: chunk.seq,
+            stream: chunk.stream,
+            ts: chunk.ts,
+            text: String::from_utf8_lossy(&chunk.data).into_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LogDoneEvent {
+    pub status: String,
+}
+
+// Re-export OpenAPI schema types under clean aliases for clarity in docs.
+pub type NamespaceListResponse = ListResponse<Namespace>;
+pub type JobListResponse = ListResponse<Job>;
+pub type ExecutionListResponse = ListResponse<Execution>;
+pub type WorkerListResponse = ListResponse<Worker>;
+pub type LogListResponse = ListResponse<LogChunkDto>;

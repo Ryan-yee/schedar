@@ -1,0 +1,375 @@
+//! PostgreSQL task claiming, start marking, rejection rollback, and fenced completion.
+
+use chrono::{DateTime, Utc};
+use schedar_core::ExecutorType;
+use sqlx::Row;
+use uuid::Uuid;
+
+use super::executions::recompute_execution_status_tx;
+use super::rows::{row_to_task_attempt, row_to_task_instance};
+use super::PostgresStore;
+use crate::common::{next_task_status_on_complete, validate_terminal_attempt_status};
+use crate::error::StorageResult;
+use crate::traits::{CompleteTaskRequest, CompleteTaskResult, DispatchedTaskRecord};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn claim_ready_tasks_for_worker(
+    store: &PostgresStore,
+    worker_id: Uuid,
+    scheduler_id: &str,
+    worker_group: &str,
+    executors: &[ExecutorType],
+    tags: &[String],
+    limit: i64,
+    dispatch_ack_timeout_secs: i64,
+) -> StorageResult<Vec<DispatchedTaskRecord>> {
+    if limit <= 0 || executors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let executor_strs: Vec<&str> = executors.iter().map(ExecutorType::as_str).collect();
+    let mut tx = store.pool().begin().await?;
+
+    // RFC-0002 section 5.3 local-worker-aware dispatch claim with FOR UPDATE SKIP LOCKED
+    let picked_rows = sqlx::query(
+        r#"
+        SELECT id
+        FROM task_instances
+        WHERE status = 'ready'
+          AND cancel_requested_at IS NULL
+          AND ready_at <= NOW()
+          AND target_group = $1
+          AND executor_type = ANY($2::text[])
+          AND target_tags <@ $3::text[]
+          AND (pinned_worker_id IS NULL OR pinned_worker_id = $4)
+        ORDER BY priority DESC, ready_at ASC
+        LIMIT $5
+        FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .bind(worker_group)
+    .bind(&executor_strs)
+    .bind(tags)
+    .bind(worker_id)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut results = Vec::with_capacity(picked_rows.len());
+    for picked in picked_rows {
+        let task_id: Uuid = picked.try_get("id")?;
+        let attempt_id = Uuid::now_v7();
+
+        let max_attempt_no: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(attempt_no), 0) FROM task_attempts WHERE task_instance_id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let attempt_no = max_attempt_no + 1;
+
+        let task_row = sqlx::query(
+            r#"
+            UPDATE task_instances
+            SET status             = 'dispatched',
+                attempt_count      = attempt_count + 1,
+                current_attempt_id = $1,
+                leased_worker_id   = $2,
+                lease_expires_at   = NOW() + make_interval(secs => $3),
+                updated_at         = NOW()
+            WHERE id = $4
+            RETURNING *
+            "#,
+        )
+        .bind(attempt_id)
+        .bind(worker_id)
+        .bind(dispatch_ack_timeout_secs as f64)
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let task_instance = row_to_task_instance(&task_row)?;
+        let attempt_row = sqlx::query(
+            r#"
+            INSERT INTO task_attempts (
+                id, task_instance_id, execution_id, attempt_no, worker_id,
+                scheduler_id, status, lease_expires_at, dispatched_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'dispatched', $7, NOW())
+            RETURNING *
+            "#,
+        )
+        .bind(attempt_id)
+        .bind(task_id)
+        .bind(task_instance.execution_id)
+        .bind(attempt_no)
+        .bind(worker_id)
+        .bind(scheduler_id)
+        .bind(task_instance.lease_expires_at)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let meta_row = sqlx::query(
+            r#"
+            SELECT n.name AS namespace_name, e.traceparent AS traceparent
+            FROM executions e
+            JOIN namespaces n ON n.id = e.namespace_id
+            WHERE e.id = $1
+            "#,
+        )
+        .bind(task_instance.execution_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let attempt = row_to_task_attempt(&attempt_row)?;
+        let namespace_name: String = meta_row.try_get("namespace_name")?;
+        let traceparent: Option<String> = meta_row.try_get("traceparent")?;
+        let idempotency_key = format!("{}:{}:{}", task_instance.execution_id, task_id, attempt_no);
+
+        results.push(DispatchedTaskRecord {
+            task_instance,
+            attempt,
+            namespace_name,
+            traceparent,
+            idempotency_key,
+        });
+    }
+
+    tx.commit().await?;
+    Ok(results)
+}
+
+pub(super) async fn reject_dispatched_task(
+    store: &PostgresStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+) -> StorageResult<bool> {
+    let mut tx = store.pool().begin().await?;
+    let Some(row) = sqlx::query(
+        r#"
+        SELECT execution_id, cancel_requested_at
+        FROM task_instances
+        WHERE id = $1 AND current_attempt_id = $2 AND status = 'dispatched'
+        FOR UPDATE
+        "#,
+    )
+    .bind(task_instance_id)
+    .bind(attempt_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    let execution_id: Uuid = row.try_get("execution_id")?;
+    let cancel_requested = row
+        .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
+        .is_some();
+
+    sqlx::query(
+        r#"
+        UPDATE task_attempts
+        SET status = 'canceled',
+            error_code = 'DISPATCH_REJECTED',
+            error_message = 'worker rejected task dispatch',
+            finished_at = NOW()
+        WHERE id = $1 AND task_instance_id = $2 AND status = 'dispatched'
+        "#,
+    )
+    .bind(attempt_id)
+    .bind(task_instance_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if cancel_requested {
+        sqlx::query(
+            r#"
+            UPDATE task_instances
+            SET status = 'canceled',
+                attempt_count = GREATEST(attempt_count - 1, 0),
+                current_attempt_id = NULL,
+                leased_worker_id = NULL,
+                lease_expires_at = NULL,
+                finished_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $1 AND current_attempt_id = $2
+            "#,
+        )
+        .bind(task_instance_id)
+        .bind(attempt_id)
+        .execute(&mut *tx)
+        .await?;
+        recompute_execution_status_tx(&mut tx, execution_id, None).await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE task_instances
+            SET status = 'ready',
+                attempt_count = GREATEST(attempt_count - 1, 0),
+                current_attempt_id = NULL,
+                leased_worker_id = NULL,
+                lease_expires_at = NULL,
+                updated_at = NOW()
+            WHERE id = $1 AND current_attempt_id = $2
+            "#,
+        )
+        .bind(task_instance_id)
+        .bind(attempt_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub(super) async fn mark_task_started(
+    store: &PostgresStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+    started_at: DateTime<Utc>,
+) -> StorageResult<bool> {
+    let mut tx = store.pool().begin().await?;
+    let Some(row) = sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET status = 'running',
+            started_at = COALESCE(started_at, $1),
+            updated_at = NOW()
+        WHERE id = $2
+          AND current_attempt_id = $3
+          AND status IN ('dispatched', 'running')
+        RETURNING execution_id
+        "#,
+    )
+    .bind(started_at)
+    .bind(task_instance_id)
+    .bind(attempt_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    let execution_id: Uuid = row.try_get("execution_id")?;
+
+    sqlx::query(
+        r#"
+        UPDATE task_attempts
+        SET status = 'running',
+            started_at = COALESCE(started_at, $1)
+        WHERE id = $2 AND task_instance_id = $3 AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(started_at)
+    .bind(attempt_id)
+    .bind(task_instance_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE executions
+        SET status = 'running',
+            started_at = COALESCE(started_at, $1),
+            updated_at = NOW()
+        WHERE id = $2 AND status = 'pending'
+        "#,
+    )
+    .bind(started_at)
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub(super) async fn complete_task_attempt(
+    store: &PostgresStore,
+    req: CompleteTaskRequest,
+) -> StorageResult<Option<CompleteTaskResult>> {
+    validate_terminal_attempt_status(req.status)?;
+    let mut tx = store.pool().begin().await?;
+
+    let Some(row) = sqlx::query(
+        r#"
+        SELECT * FROM task_instances
+        WHERE id = $1 AND current_attempt_id = $2 AND status IN ('dispatched', 'running')
+        FOR UPDATE
+        "#,
+    )
+    .bind(req.task_instance_id)
+    .bind(req.attempt_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    let task = row_to_task_instance(&row)?;
+    let (task_status, ready_at, task_finished_at) =
+        next_task_status_on_complete(&task, req.status, req.finished_at, req.retry_ready_at);
+
+    sqlx::query(
+        r#"
+        UPDATE task_attempts
+        SET status = $1, exit_code = $2, error_code = $3, error_message = $4,
+            output_json = $5, metrics_json = $6, finished_at = $7
+        WHERE id = $8 AND task_instance_id = $9
+        "#,
+    )
+    .bind(req.status.as_str())
+    .bind(req.exit_code)
+    .bind(&req.error_code)
+    .bind(&req.error_message)
+    .bind(&req.output_json)
+    .bind(&req.metrics_json)
+    .bind(req.finished_at)
+    .bind(req.attempt_id)
+    .bind(req.task_instance_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // RFC-0002 section 5.6 Fenced Task Result Commit
+    sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET status             = $1,
+            output_json        = $2,
+            error_code         = $3,
+            error_message      = $4,
+            current_attempt_id = NULL,
+            leased_worker_id   = NULL,
+            lease_expires_at   = NULL,
+            ready_at           = $5,
+            finished_at        = $6,
+            updated_at         = NOW()
+        WHERE id = $7 AND current_attempt_id = $8 AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(task_status.as_str())
+    .bind(&req.output_json)
+    .bind(&req.error_code)
+    .bind(&req.error_message)
+    .bind(ready_at)
+    .bind(task_finished_at)
+    .bind(req.task_instance_id)
+    .bind(req.attempt_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let execution_status =
+        recompute_execution_status_tx(&mut tx, task.execution_id, req.error_message.as_deref())
+            .await?;
+
+    tx.commit().await?;
+    Ok(Some(CompleteTaskResult {
+        task_instance_id: req.task_instance_id,
+        execution_id: task.execution_id,
+        task_status,
+        execution_status,
+    }))
+}

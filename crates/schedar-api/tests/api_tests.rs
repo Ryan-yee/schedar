@@ -1,0 +1,332 @@
+mod common;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::Utc;
+use http_body_util::BodyExt;
+use schedar_api::{build_router, AppState};
+use schedar_core::{new_id, LogStream, TaskAttemptStatus, TaskLogChunk};
+use schedar_storage::{NewLogChunk, Storage};
+use tower::ServiceExt;
+
+use common::{MockStorage, TestBridge};
+
+async fn read_json(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn health_metrics_openapi_and_embedded_ui() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage, bridge));
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["status"], "ok");
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["status"], "ready");
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("schedar_jobs_total"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = read_json(resp).await;
+    assert_eq!(doc["info"]["title"], "Schedar Control Plane API");
+    assert!(doc["paths"]["/api/v1/jobs"].is_object());
+
+    // Embedded Web UI index.html and app.js
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/app.js").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("javascript"));
+
+    // Unknown API path returns JSON 404 (not SPA HTML)
+    let resp = app
+        .oneshot(
+            Request::get("/api/v1/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(read_json(resp).await["code"], "not_found");
+}
+
+#[tokio::test]
+async fn job_crud_trigger_cancel_and_stats() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage.clone(), bridge.clone()));
+
+    let payload = serde_json::json!({
+        "namespace": "default",
+        "name": "heartbeat-job",
+        "description": "prints ok",
+        "enabled": true,
+        "schedule_kind": "cron",
+        "cron_expr": "*/5 * * * *",
+        "timezone": "Asia/Shanghai",
+        "concurrency_policy": "allow",
+        "executor_type": "shell",
+        "executor_config": { "command": "echo", "args": ["ok"] },
+        "target_group": "default",
+        "target_tags": ["linux"],
+        "timeout_ms": 30000,
+        "max_attempts": 2,
+        "retry_backoff_ms": 5000
+    });
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let job_id = created["id"].as_str().unwrap().to_string();
+    assert!(created["next_fire_at"].is_string());
+
+    // List jobs
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/jobs?namespace=default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["items"].as_array().unwrap().len(), 1);
+
+    // Disable & re-enable
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/disable"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["enabled"], false);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/enable"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let enabled_job = read_json(resp).await;
+    assert_eq!(enabled_job["enabled"], true);
+    assert!(enabled_job["next_fire_at"].is_string());
+
+    // Trigger job manually
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/trigger"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"params":{"env":"dev"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let exec = read_json(resp).await;
+    let exec_id = exec["id"].as_str().unwrap().to_string();
+    assert_eq!(*bridge.ready_notifies.lock().unwrap(), 1);
+
+    // Stats endpoint matches UI contract
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let stats = read_json(resp).await;
+    assert_eq!(stats["namespaces"], 1);
+    assert_eq!(stats["jobs_total"], 1);
+    assert_eq!(stats["jobs_enabled"], 1);
+    assert_eq!(stats["executions_running"], 1);
+    assert!(stats["executions_last_24h"]["succeeded"].is_number());
+
+    // Cancel execution triggers bridge dispatch_cancel
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/executions/{exec_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["execution"]["status"], "canceling");
+    assert_eq!(bridge.cancels.lock().unwrap().len(), 1);
+
+    // Delete job
+    let resp = app
+        .oneshot(
+            Request::delete(format!("/api/v1/jobs/{job_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn sse_log_stream_flushes_history_dedups_and_closes_on_done() {
+    let storage = Arc::new(MockStorage::default());
+    let bridge = Arc::new(TestBridge::default());
+    let attempt_id = new_id();
+    let now = Utc::now();
+
+    storage
+        .append_log_chunks(
+            attempt_id,
+            &[
+                NewLogChunk {
+                    seq: 1,
+                    stream: LogStream::Stdout,
+                    data: b"line 1\n".to_vec(),
+                    ts: now,
+                },
+                NewLogChunk {
+                    seq: 2,
+                    stream: LogStream::Stderr,
+                    data: b"line 2\n".to_vec(),
+                    ts: now,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let log_tx = bridge.log_sender(attempt_id);
+    let done_tx = bridge.done_sender(attempt_id);
+
+    let app = build_router(AppState::new(storage, bridge));
+    let resp = app
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/attempts/{attempt_id}/logs/stream?after_seq=0"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Emit duplicate seq 2 (must be deduped), live seq 3, then done.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = log_tx.send(TaskLogChunk {
+            attempt_id,
+            seq: 2,
+            stream: LogStream::Stderr,
+            data: b"line 2 dup\n".to_vec(),
+            ts: now,
+        });
+        let _ = log_tx.send(TaskLogChunk {
+            attempt_id,
+            seq: 3,
+            stream: LogStream::Stdout,
+            data: b"line 3\n".to_vec(),
+            ts: now,
+        });
+        let _ = done_tx.send(TaskAttemptStatus::Succeeded);
+    });
+
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("event: log"));
+    assert!(body.contains("line 1"));
+    assert!(body.contains("line 2"));
+    assert!(!body.contains("line 2 dup"));
+    assert!(body.contains("line 3"));
+    assert!(body.contains("event: done"));
+    assert!(body.contains(r#""status":"succeeded""#));
+}

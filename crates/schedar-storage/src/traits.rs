@@ -3,44 +3,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ClusterStats, ConcurrencyPolicy, CoreError, DispatchMode, Execution, ExecutionStatus,
-    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, ScheduleKind, SchedulerNode,
-    TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk,
-    Worker, WorkerStatus,
+    ClusterStats, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job,
+    LogStream, MisfirePolicy, Namespace, ScheduleKind, SchedulerNode, TargetKind, TaskAttempt,
+    TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use uuid::Uuid;
 
-/// Unified storage error type shared by SQLite and PostgreSQL implementations.
-#[derive(Debug, Error)]
-pub enum StorageError {
-    #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-
-    #[error("migration error: {0}")]
-    Migration(#[from] sqlx::migrate::MigrateError),
-
-    #[error("serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
-
-    #[error("domain validation error: {0}")]
-    Core(#[from] CoreError),
-
-    #[error("not found: {entity} `{id}`")]
-    NotFound { entity: &'static str, id: String },
-
-    #[error("conflict: {0}")]
-    Conflict(String),
-
-    #[error("invalid argument: {0}")]
-    InvalidArgument(String),
-
-    #[error("internal storage error: {0}")]
-    Internal(String),
-}
-
-pub type StorageResult<T> = Result<T, StorageError>;
+pub use crate::error::{StorageError, StorageResult};
 
 // ============================================================================
 // Request / Filter / Result DTOs
@@ -152,6 +122,8 @@ pub struct FireScheduleRequest {
     pub traceparent: Option<String>,
 }
 
+// Boxing the `Fired` payload would change the public enum API consumed by downstream crates.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FireScheduleResult {
     Fired {
@@ -338,8 +310,10 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Atomically fires a scheduled job slot with `concurrency_policy` enforcement (`allow`/`forbid`),
     /// idempotent schedule slot insertion, initial `TaskInstance` creation, and `next_fire_at` advance.
-    async fn fire_job_schedule(&self, req: FireScheduleRequest)
-        -> StorageResult<FireScheduleResult>;
+    async fn fire_job_schedule(
+        &self,
+        req: FireScheduleRequest,
+    ) -> StorageResult<FireScheduleResult>;
 
     /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`.
     async fn trigger_job_manual(

@@ -1,0 +1,274 @@
+//! Concrete storage backend selector and URL-based factory.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use schedar_core::{
+    ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskInstance,
+    TaskLogChunk, Worker, WorkerStatus,
+};
+use uuid::Uuid;
+
+use crate::error::{StorageError, StorageResult};
+use crate::postgres::PostgresStore;
+use crate::sqlite::SqliteStore;
+use crate::traits::{
+    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
+    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
+    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
+    RegisterWorkerRequest, RevokeAttempt, Storage, UpdateJob, UpsertSchedulerNodeRequest,
+};
+
+/// Concrete storage backend selected from a database URL scheme.
+#[derive(Clone)]
+pub enum StorageBackend {
+    Sqlite(SqliteStore),
+    Postgres(PostgresStore),
+}
+
+impl StorageBackend {
+    /// Connects to either a `sqlite://` / `sqlite:` or `postgres://` / `postgresql://` URL.
+    pub async fn connect(database_url: &str) -> StorageResult<Self> {
+        let lower = database_url.trim().to_ascii_lowercase();
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+            Ok(Self::Postgres(PostgresStore::connect(database_url).await?))
+        } else if lower.starts_with("sqlite:") || lower == ":memory:" {
+            Ok(Self::Sqlite(SqliteStore::connect(database_url).await?))
+        } else {
+            Err(StorageError::InvalidArgument(format!(
+                "unsupported database URL scheme: `{database_url}` (expected sqlite: or postgres://)"
+            )))
+        }
+    }
+
+    pub fn into_arc(self) -> Arc<dyn Storage> {
+        match self {
+            Self::Sqlite(store) => Arc::new(store),
+            Self::Postgres(store) => Arc::new(store),
+        }
+    }
+}
+
+/// Connects to the database backend matching `database_url` and returns a concrete handle.
+pub async fn connect(database_url: &str) -> StorageResult<StorageBackend> {
+    StorageBackend::connect(database_url).await
+}
+
+macro_rules! delegate {
+    ($self:expr, $store:ident => $body:expr) => {
+        match $self {
+            StorageBackend::Sqlite($store) => $body,
+            StorageBackend::Postgres($store) => $body,
+        }
+    };
+}
+
+#[async_trait]
+impl Storage for StorageBackend {
+    async fn migrate(&self) -> StorageResult<()> {
+        delegate!(self, s => s.migrate().await)
+    }
+
+    async fn ensure_default_namespace(&self) -> StorageResult<Namespace> {
+        delegate!(self, s => s.ensure_default_namespace().await)
+    }
+
+    async fn list_namespaces(&self) -> StorageResult<Vec<Namespace>> {
+        delegate!(self, s => s.list_namespaces().await)
+    }
+
+    async fn create_namespace(&self, req: CreateNamespace) -> StorageResult<Namespace> {
+        delegate!(self, s => s.create_namespace(req).await)
+    }
+
+    async fn get_namespace_by_name(&self, name: &str) -> StorageResult<Option<Namespace>> {
+        delegate!(self, s => s.get_namespace_by_name(name).await)
+    }
+
+    async fn create_job(&self, req: CreateJob) -> StorageResult<Job> {
+        delegate!(self, s => s.create_job(req).await)
+    }
+
+    async fn get_job(&self, job_id: Uuid) -> StorageResult<Option<Job>> {
+        delegate!(self, s => s.get_job(job_id).await)
+    }
+
+    async fn list_jobs(&self, filter: JobFilter) -> StorageResult<Vec<Job>> {
+        delegate!(self, s => s.list_jobs(filter).await)
+    }
+
+    async fn update_job(&self, job_id: Uuid, req: UpdateJob) -> StorageResult<Job> {
+        delegate!(self, s => s.update_job(job_id, req).await)
+    }
+
+    async fn delete_job(&self, job_id: Uuid) -> StorageResult<bool> {
+        delegate!(self, s => s.delete_job(job_id).await)
+    }
+
+    async fn set_job_enabled(
+        &self,
+        job_id: Uuid,
+        enabled: bool,
+        next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Job> {
+        delegate!(self, s => s.set_job_enabled(job_id, enabled, next_fire_at).await)
+    }
+
+    async fn claim_due_jobs(
+        &self,
+        scheduler_id: &str,
+        prefetch_window_secs: i64,
+        claim_ttl_secs: i64,
+        limit: i64,
+    ) -> StorageResult<Vec<ClaimedJob>> {
+        delegate!(self, s => s.claim_due_jobs(scheduler_id, prefetch_window_secs, claim_ttl_secs, limit).await)
+    }
+
+    async fn fire_job_schedule(
+        &self,
+        req: FireScheduleRequest,
+    ) -> StorageResult<FireScheduleResult> {
+        delegate!(self, s => s.fire_job_schedule(req).await)
+    }
+
+    async fn trigger_job_manual(
+        &self,
+        job_id: Uuid,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, TaskInstance)> {
+        delegate!(self, s => s.trigger_job_manual(job_id, params_json, traceparent).await)
+    }
+
+    async fn get_execution(&self, execution_id: Uuid) -> StorageResult<Option<Execution>> {
+        delegate!(self, s => s.get_execution(execution_id).await)
+    }
+
+    async fn list_executions(&self, filter: ExecutionFilter) -> StorageResult<Vec<Execution>> {
+        delegate!(self, s => s.list_executions(filter).await)
+    }
+
+    async fn get_execution_detail(
+        &self,
+        execution_id: Uuid,
+    ) -> StorageResult<Option<ExecutionDetail>> {
+        delegate!(self, s => s.get_execution_detail(execution_id).await)
+    }
+
+    async fn request_cancel_execution(
+        &self,
+        execution_id: Uuid,
+    ) -> StorageResult<Vec<CancelAffectedTask>> {
+        delegate!(self, s => s.request_cancel_execution(execution_id).await)
+    }
+
+    async fn claim_ready_tasks_for_worker(
+        &self,
+        worker_id: Uuid,
+        scheduler_id: &str,
+        worker_group: &str,
+        executors: &[ExecutorType],
+        tags: &[String],
+        limit: i64,
+        dispatch_ack_timeout_secs: i64,
+    ) -> StorageResult<Vec<DispatchedTaskRecord>> {
+        delegate!(self, s => s.claim_ready_tasks_for_worker(
+            worker_id, scheduler_id, worker_group, executors, tags, limit, dispatch_ack_timeout_secs
+        ).await)
+    }
+
+    async fn reject_dispatched_task(
+        &self,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+    ) -> StorageResult<bool> {
+        delegate!(self, s => s.reject_dispatched_task(task_instance_id, attempt_id).await)
+    }
+
+    async fn mark_task_started(
+        &self,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+        started_at: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        delegate!(self, s => s.mark_task_started(task_instance_id, attempt_id, started_at).await)
+    }
+
+    async fn complete_task_attempt(
+        &self,
+        req: CompleteTaskRequest,
+    ) -> StorageResult<Option<CompleteTaskResult>> {
+        delegate!(self, s => s.complete_task_attempt(req).await)
+    }
+
+    async fn upsert_worker_register(
+        &self,
+        req: RegisterWorkerRequest,
+    ) -> StorageResult<(Worker, Vec<Uuid>)> {
+        delegate!(self, s => s.upsert_worker_register(req).await)
+    }
+
+    async fn heartbeat_worker(
+        &self,
+        worker_id: Uuid,
+        scheduler_id: &str,
+        used_slots: i32,
+        max_slots: i32,
+        metrics_json: serde_json::Value,
+        active_attempt_ids: &[Uuid],
+        lease_ttl_secs: i64,
+    ) -> StorageResult<Vec<RevokeAttempt>> {
+        delegate!(self, s => s.heartbeat_worker(
+            worker_id, scheduler_id, used_slots, max_slots, metrics_json, active_attempt_ids, lease_ttl_secs
+        ).await)
+    }
+
+    async fn set_worker_status(
+        &self,
+        worker_id: Uuid,
+        status: WorkerStatus,
+    ) -> StorageResult<Option<Worker>> {
+        delegate!(self, s => s.set_worker_status(worker_id, status).await)
+    }
+
+    async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
+        delegate!(self, s => s.list_workers().await)
+    }
+
+    async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+        delegate!(self, s => s.reap_expired_leases(limit).await)
+    }
+
+    async fn promote_due_retries(&self, limit: i64) -> StorageResult<Vec<PromotedRetry>> {
+        delegate!(self, s => s.promote_due_retries(limit).await)
+    }
+
+    async fn append_log_chunks(
+        &self,
+        attempt_id: Uuid,
+        chunks: &[NewLogChunk],
+    ) -> StorageResult<i64> {
+        delegate!(self, s => s.append_log_chunks(attempt_id, chunks).await)
+    }
+
+    async fn list_log_chunks(
+        &self,
+        attempt_id: Uuid,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>> {
+        delegate!(self, s => s.list_log_chunks(attempt_id, after_seq, limit).await)
+    }
+
+    async fn upsert_scheduler_node(
+        &self,
+        req: UpsertSchedulerNodeRequest,
+    ) -> StorageResult<SchedulerNode> {
+        delegate!(self, s => s.upsert_scheduler_node(req).await)
+    }
+
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        delegate!(self, s => s.get_cluster_stats().await)
+    }
+}

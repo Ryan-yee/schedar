@@ -1,0 +1,164 @@
+//! Push-first zero-hop dispatcher for locally connected gRPC workers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use schedar_core::new_id;
+use schedar_proto::v1;
+use schedar_storage::{DispatchedTaskRecord, Storage};
+use tokio_util::sync::CancellationToken;
+
+use crate::hub::ControlHub;
+
+/// Configuration subset used by the Dispatcher.
+#[derive(Debug, Clone)]
+pub struct DispatcherConfig {
+    pub scheduler_id: String,
+    pub poll_interval: Duration,
+    pub dispatch_ack_timeout_secs: i64,
+}
+
+/// Runs the push-first dispatcher loop until `shutdown` is cancelled.
+pub async fn run_dispatcher_loop(
+    storage: Arc<dyn Storage>,
+    hub: ControlHub,
+    config: DispatcherConfig,
+    shutdown: CancellationToken,
+) {
+    let notify = hub.notify_ready();
+    let mut ticker = tokio::time::interval(config.poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    tracing::info!(
+        scheduler_id = %config.scheduler_id,
+        poll_interval_ms = config.poll_interval.as_millis() as u64,
+        "dispatcher started"
+    );
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::info!("dispatcher shutting down");
+                break;
+            }
+            _ = notify.notified() => {
+                dispatch_round(&*storage, &hub, &config).await;
+            }
+            _ = ticker.tick() => {
+                dispatch_round(&*storage, &hub, &config).await;
+            }
+        }
+    }
+}
+
+async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &DispatcherConfig) {
+    let workers = hub.workers();
+    let candidates = workers.list_dispatch_candidates().await;
+    if candidates.is_empty() {
+        return;
+    }
+
+    for candidate in candidates {
+        let reserved = workers
+            .reserve_slots(candidate.worker_id, candidate.available_slots)
+            .await;
+        if reserved == 0 {
+            continue;
+        }
+
+        let claimed = match storage
+            .claim_ready_tasks_for_worker(
+                candidate.worker_id,
+                &config.scheduler_id,
+                &candidate.worker_group,
+                &candidate.executors,
+                &candidate.tags,
+                reserved as i64,
+                config.dispatch_ack_timeout_secs,
+            )
+            .await
+        {
+            Ok(records) => records,
+            Err(err) => {
+                workers.release_slots(candidate.worker_id, reserved).await;
+                tracing::warn!(
+                    worker_id = %candidate.worker_id,
+                    error = %err,
+                    "failed to claim ready tasks for worker"
+                );
+                continue;
+            }
+        };
+
+        let unused = reserved.saturating_sub(claimed.len() as u32);
+        if unused > 0 {
+            workers.release_slots(candidate.worker_id, unused).await;
+        }
+
+        for record in claimed {
+            let ti_id = record.task_instance.id;
+            let attempt_id = record.attempt.id;
+
+            workers
+                .commit_reserved_attempt(candidate.worker_id, attempt_id)
+                .await;
+
+            let msg = build_dispatch_message(record);
+            if let Err(err) = workers.push_to_worker(candidate.worker_id, msg).await {
+                tracing::warn!(
+                    worker_id = %candidate.worker_id,
+                    task_instance_id = %ti_id,
+                    attempt_id = %attempt_id,
+                    error = %err,
+                    "failed to push DispatchTask to local worker; rolling back task to ready"
+                );
+                workers
+                    .release_attempt(candidate.worker_id, attempt_id)
+                    .await;
+                if let Err(db_err) = storage.reject_dispatched_task(ti_id, attempt_id).await {
+                    tracing::error!(
+                        task_instance_id = %ti_id,
+                        attempt_id = %attempt_id,
+                        error = %db_err,
+                        "failed to roll back undelivered task"
+                    );
+                } else {
+                    hub.notify_task_ready();
+                }
+            }
+        }
+    }
+}
+
+/// Converts a claimed storage record into a `schedar.worker.v1.DispatchTask` envelope.
+pub fn build_dispatch_message(record: DispatchedTaskRecord) -> v1::SchedulerMessage {
+    let ti = record.task_instance;
+    let attempt = record.attempt;
+
+    let dispatch = v1::DispatchTask {
+        task_instance_id: ti.id.to_string(),
+        execution_id: ti.execution_id.to_string(),
+        attempt_id: attempt.id.to_string(),
+        attempt_no: attempt.attempt_no.max(1) as u32,
+        namespace: record.namespace_name,
+        node_key: ti.node_key,
+        task_role: v1::TaskRole::from(ti.task_role) as i32,
+        shard_index: ti.shard_index.max(0) as u32,
+        shard_total: ti.shard_total.max(1) as u32,
+        executor_type: v1::ExecutorType::from(ti.executor_type) as i32,
+        executor_config_json: serde_json::to_string(&ti.executor_config)
+            .unwrap_or_else(|_| "{}".to_string()),
+        params_json: serde_json::to_string(&ti.params_json).unwrap_or_else(|_| "{}".to_string()),
+        resolved_secrets: Default::default(),
+        timeout_ms: ti.timeout_ms,
+        traceparent: record.traceparent.unwrap_or_default(),
+        idempotency_key: record.idempotency_key,
+    };
+
+    v1::SchedulerMessage {
+        message_id: new_id().to_string(),
+        timestamp_ms: Utc::now().timestamp_millis(),
+        payload: Some(v1::scheduler_message::Payload::DispatchTask(dispatch)),
+    }
+}

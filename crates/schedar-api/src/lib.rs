@@ -1,1 +1,17 @@
-//! HTTP REST API / OpenAPI / SSE / Web UI stub (implemented in Wave 2).
+//! Schedar HTTP REST API, OpenAPI spec, Prometheus metrics, SSE live logs, and embedded Web UI.
+
+pub mod bridge;
+pub mod dto;
+pub mod error;
+pub mod handlers;
+pub mod openapi;
+pub mod router;
+pub mod state;
+pub mod ui;
+
+pub use bridge::{NoopBridge, SchedulerBridge};
+pub use dto::*;
+pub use error::{ApiError, ApiResult, ErrorResponse};
+pub use openapi::ApiDoc;
+pub use router::build_router;
+pub use state::{init_prometheus_handle, AppState};
