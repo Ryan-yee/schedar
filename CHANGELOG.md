@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Migrated to **Vite + React + TypeScript**, built to `ui/dist/` and embedded via `rust-embed` with immutable cache headers for hashed assets and `404` for missing static files.
   - Calm obsidian dark/light theme with unified sans-serif + monospace typography, bespoke Alpha-Star Timing Wheel brand icon (`/favicon.svg`), and full responsive mobile support.
 - **Documentation & quality gates**:
-  - Architecture & protocol specs (`docs/rfcs/0001..0003`), `docs/REPO_ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `README.md`.
+  - English open-source documentation (`README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/protocol.md`, and `docs/deployment.md`).
   - End-to-end integration test (`crates/schedar/tests/standalone_e2e.rs`), zero non-test panic primitives, `cargo fmt`, and `cargo clippy -- -D warnings`.
 - **Release & CI automation**:
   - Multi-stage `Dockerfile` and `.dockerignore`.

@@ -1,0 +1,74 @@
+# Architecture Overview
+
+Schedar is a Rust distributed job scheduler designed around a single deployable binary that scales from an embedded SQLite instance to a separated control-plane and worker topology backed by PostgreSQL.
+
+---
+
+## System Topology
+
+```mermaid
+flowchart LR
+    UI["Embedded Web UI / schedarctl / API clients"] -->|HTTP + SSE| API["schedar-api (Axum)"]
+    API -->|SchedulerBridge trait| SCHED["schedar-scheduler"]
+    API --> STORE["schedar-storage (SQLite / PostgreSQL)"]
+    SCHED --> STORE
+    SCHED <-->|"gRPC WorkerService/Connect"| WORKER["schedar-worker"]
+    CORE["schedar-core (pure domain & state machine)"] -.-> API
+    CORE -.-> SCHED
+    CORE -.-> STORE
+    CORE -.-> WORKER
+    CORE -.-> CLI["schedar-cli"]
+    PROTO["schedar-proto (protobuf types)"] -.-> SCHED
+    PROTO -.-> WORKER
+    CLI -->|HTTP + SSE| API
+```
+
+The `schedar` binary acts as the composition root:
+- **`standalone`**: Starts storage, scheduler, gRPC server, HTTP/UI server, and an embedded local worker inside one process.
+- **`server`**: Starts the control plane (storage, scheduler, gRPC server, HTTP/UI server) without an embedded worker.
+- **`worker`**: Connects to a remote `server` gRPC endpoint and executes dispatched tasks.
+- **`migrate`**: Applies embedded SQL migrations and ensures the `default` namespace exists.
+
+---
+
+## Core Design Invariants
+
+1. **Three-layer execution model**: Every run progresses through `Execution -> TaskInstance -> TaskAttempt`. Retries create new attempts under the same task instance instead of mutating previous execution records.
+2. **Attempt fencing**: Database transitions for dispatch, start, rejection rollback, completion, and lease reaping validate `current_attempt_id`. A stale or revoked worker cannot overwrite state owned by a newer attempt.
+3. **Database-backed truth with push-first latency**: Durable state lives in SQLite or PostgreSQL, while in-memory hubs (`ControlHub`, `LogHub`) provide low-latency dispatch, cancellation, and live log streaming.
+4. **Storage parity**: `schedar-storage` defines one `Storage` trait with mirrored `sqlite/` and `postgres/` implementations and independent migration trees embedded at compile time.
+5. **Memory-only secrets**: Resolved secrets travel in dispatch payloads for in-memory executor use only and are redacted from worker logs before leaving the worker process.
+6. **Zero-hop local dispatch**: Each scheduler node dispatches directly over the bidirectional gRPC stream held by connected workers without an external message broker.
+
+---
+
+## Core Subsystems
+
+### Two-Stage Trigger Engine
+A background trigger loop queries due jobs inside a short prefetch window (`prefetch_window = 5s`), acquires a short-term claim lease (`claim_ttl = 15s`), and schedules exact wakeups in an in-memory `DelayQueue`. Cron evaluation uses `chrono-tz` to respect timezone rules and DST transitions. Concurrency policies (`allow` / `forbid`) and slot-level idempotency constraints prevent duplicate firings.
+
+### Local-Stream Dispatcher
+When a task instance is ready, the dispatcher matches connected workers by:
+- Exact `worker_group`
+- `executor_type` supported by the worker
+- Optional `pinned_worker_id`
+- `target_tags` subset of the worker's advertised tags
+
+If a worker accepts via `DispatchAck`, the task moves to `dispatched` and starts executing. If the worker rejects (for example, `NO_AVAILABLE_SLOTS` or `DRAINING`) or fails to acknowledge within `dispatch_ack_timeout`, the attempt is rolled back cleanly so another worker can pick it up.
+
+### Lease Reaper & Retry Promotion
+Workers report active attempts in periodic heartbeats (`heartbeat_interval = 10s`). A background reaper monitors `dispatched` and `running` attempts whose lease expires (`lease_ttl = 30s`), revokes stale attempts, and promotes eligible tasks for retry using exponential backoff.
+
+### Log Streaming Pipeline
+Workers buffer `stdout`, `stderr`, and `system` output, apply `aho-corasick` raw and Base64 redaction (`***REDACTED***`), batch chunks up to size/flush thresholds, drop excess chunks under backpressure, and enforce per-attempt byte caps. Tail logs are flushed before `TaskCompleted` is sent. On the control plane, SSE endpoints backfill persisted history and stream live chunks from `LogHub` with sequence deduplication.
+
+### Graceful Shutdown
+On termination signals (`SIGINT` / `SIGTERM`), the scheduler sends `GoAway` frames to connected workers so they reconnect cleanly with jitter, stops claiming new work, and drains active HTTP/gRPC tasks. Workers stop accepting new tasks, wait for in-flight tasks within the configured grace period, and cancel remaining processes using two-stage `SIGTERM -> SIGKILL`.
+
+---
+
+## Roadmap
+
+- **`v0.1` (Current)**: Single-binary `standalone` and split `server`/`worker` modes, SQLite and PostgreSQL storage, cron/once/manual scheduling, `shell` and `http` executors, REST/SSE API, `schedarctl`, and embedded React UI.
+- **`v0.2` (Planned)**: DAG workflows, MapReduce dynamic subtasks (`SpawnSubtasks`), additional executors (`grpc`, `docker`, `k8s_job`, `sdk`), and expanded RBAC/multi-tenant controls.
+- **`v0.3` (Planned)**: Distributed scheduler HA enhancements, cross-node dispatch routing, and richer observability/audit tooling.

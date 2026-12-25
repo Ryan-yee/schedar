@@ -1,4 +1,4 @@
-//! Default timing, protocol, and logging constants matching `docs/README.md` and RFC-0003.
+//! Default timing, protocol, and logging constants matching `docs/protocol.md`.
 
 /// Trigger prefetch window in seconds.
 pub const PREFETCH_WINDOW_SECS: i64 = 5;
