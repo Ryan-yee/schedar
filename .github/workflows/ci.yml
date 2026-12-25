@@ -63,7 +63,7 @@ jobs:
         run: cargo test --workspace --locked
 
   postgres-migration:
-    name: PostgreSQL Migration Smoke
+    name: PostgreSQL (Migrate & Integration Tests)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -95,3 +95,8 @@ jobs:
         run: |
           cargo run --locked --bin schedar -- migrate \
             --database-url postgres://schedar:schedar@127.0.0.1:5432/schedar
+
+      - name: Run PostgreSQL storage integration tests
+        env:
+          SCHEDAR_TEST_POSTGRES_URL: postgres://schedar:schedar@127.0.0.1:5432/schedar
+        run: cargo test --locked -p schedar-storage --test postgres_store -- --nocapture

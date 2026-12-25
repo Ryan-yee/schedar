@@ -6,8 +6,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use http_body_util::BodyExt;
-use schedar_api::{build_router, AppState};
-use schedar_core::{new_id, LogStream, TaskAttemptStatus, TaskLogChunk};
+use schedar_api::{build_router, AppState, AuthConfig};
+use schedar_core::{new_id, LogStream, MasterKey, TaskAttemptStatus, TaskLogChunk};
 use schedar_storage::{NewLogChunk, Storage};
 use tower::ServiceExt;
 
@@ -391,4 +391,522 @@ async fn sse_log_stream_flushes_history_dedups_and_closes_on_done() {
     assert!(body.contains("line 3"));
     assert!(body.contains("event: done"));
     assert!(body.contains(r#""status":"succeeded""#));
+}
+
+#[tokio::test]
+async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage, bridge));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "shard-queue-job",
+                        "schedule_kind": "cron",
+                        "cron_expr": "*/5 * * * *",
+                        "misfire_policy": "fire_all",
+                        "misfire_grace_ms": 30000,
+                        "max_misfire_catchup": 5,
+                        "concurrency_policy": "queue",
+                        "dispatch_mode": "shard",
+                        "shard_total": 4,
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    assert_eq!(created["misfire_policy"], "fire_all");
+    assert_eq!(created["misfire_grace_ms"], 30000);
+    assert_eq!(created["max_misfire_catchup"], 5);
+    assert_eq!(created["concurrency_policy"], "queue");
+    assert_eq!(created["dispatch_mode"], "shard");
+    assert_eq!(created["shard_total"], 4);
+
+    // Accept map_reduce dispatch_mode.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "mr-job",
+                        "schedule_kind": "none",
+                        "dispatch_mode": "map_reduce",
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Reject negative misfire_grace_ms.
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "bad-grace-job",
+                        "schedule_kind": "none",
+                        "misfire_grace_ms": -1,
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn auth_rbac_secrets_api_keys_and_audit_logs() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let master_key = Arc::new(MasterKey::generate().unwrap());
+
+    let app = build_router(
+        AppState::new(storage, bridge)
+            .with_auth(AuthConfig::new(true, Some("admin-bootstrap".to_string())))
+            .with_secret_master_key(Some(master_key)),
+    );
+
+    // 1. Probes remain public; API routes require Bearer token.
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/jobs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Bootstrap admin creates viewer and operator API keys.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"viewer-key","role":"viewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let viewer_token = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"op-key","role":"operator"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let op_token = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    // 3. Admin creates secret (response must never leak plaintext value) and job.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/secrets")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"DB_PASS","value":"super-secret-xyz","description":"db"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let secret_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!secret_text.contains("super-secret-xyz"));
+    assert!(secret_text.contains("DB_PASS"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "sec-job",
+                        "schedule_kind": "none",
+                        "secret_refs": ["DB_PASS"],
+                        "executor_type": "shell",
+                        "executor_config": { "script": "echo ok" }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let job_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    // 4. Viewer can read jobs and auth/me, but cannot trigger or create jobs.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/me")
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["role"], "viewer");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/trigger"))
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/audit-logs")
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Operator can trigger jobs, but cannot create jobs or read audit logs.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/trigger"))
+                .header("authorization", format!("Bearer {op_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("authorization", format!("Bearer {op_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"denied","schedule_kind":"none","executor_type":"shell","executor_config":{"script":"echo"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 6. Admin can inspect audit logs covering all mutations.
+    let resp = app
+        .oneshot(
+            Request::get("/api/v1/audit-logs")
+                .header("authorization", "Bearer admin-bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let logs = read_json(resp).await;
+    let items = logs["items"].as_array().unwrap();
+    assert!(items.iter().any(|l| l["action"] == "secret.upsert"));
+    assert!(items.iter().any(|l| l["action"] == "job.create"));
+    assert!(items.iter().any(|l| l["action"] == "job.trigger"));
+    assert!(items.iter().any(|l| l["action"] == "api_key.create"));
+}
+
+#[tokio::test]
+async fn alert_channel_crud_redacts_secret_and_enforces_rbac() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_namespace().await.unwrap();
+    let storage = Arc::new(store);
+    let bridge = Arc::new(TestBridge::default());
+    let auth = AuthConfig::new(true, Some("admin-tok".to_string()));
+    let app = build_router(AppState::new(storage, bridge).with_auth(auth));
+
+    // Unauthenticated rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/alerts/channels")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Create channel as admin.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/alerts/channels")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "namespace":"default",
+                        "name":"ops-feishu",
+                        "kind":"feishu",
+                        "enabled":true,
+                        "events":["execution_failed","retry_exhausted"],
+                        "config_json":{"url":"https://open.feishu.cn/open-apis/bot/v2/hook/abc","secret":"real-secret"},
+                        "max_retries":4
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["config_json"]["secret"], "***");
+
+    // Update omitting secret preserves existing secret and returns redacted placeholder.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/alerts/channels/{id}"))
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name":"ops-feishu-renamed",
+                        "config_json":{"url":"https://open.feishu.cn/open-apis/bot/v2/hook/xyz","secret":"***"}
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = read_json(resp).await;
+    assert_eq!(updated["name"], "ops-feishu-renamed");
+    assert_eq!(updated["config_json"]["secret"], "***");
+
+    // List & delete.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/alerts/channels?namespace=default")
+                .header("authorization", "Bearer admin-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = read_json(resp).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+    let resp = app
+        .oneshot(
+            Request::delete(format!("/api/v1/alerts/channels/{id}"))
+                .header("authorization", "Bearer admin-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn log_api_reads_back_archived_logs_after_db_purge() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let archive =
+        Arc::new(schedar_storage::LocalFileArchiveStore::new(dir.path().to_path_buf()).unwrap());
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "arch-job".to_string(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".to_string(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo hi" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    let (exec, _tasks) = store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-arch".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.2.0".to_string(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let att_id = claimed[0].attempt.id;
+    store
+        .append_log_chunks(
+            att_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"archived hello\n".to_vec(),
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(schedar_storage::CompleteTaskRequest {
+            task_instance_id: claimed[0].task_instance.id,
+            attempt_id: att_id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now() - chrono::Duration::seconds(7200),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Archive and purge DB chunks.
+    let chunks = store.list_log_chunks(att_id, None, 100).await.unwrap();
+    let encoded = schedar_storage::encode_log_chunks_ndjson(&chunks).unwrap();
+    let uri = schedar_storage::LogArchiveStore::put_object(
+        archive.as_ref(),
+        &format!("logs/{}/{att_id}.ndjson", exec.id),
+        encoded,
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .mark_attempt_logs_archived(att_id, &uri)
+        .await
+        .unwrap());
+    assert!(store
+        .list_log_chunks(att_id, None, 100)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // API serves archived log transparently.
+    let storage = Arc::new(store);
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage, bridge).with_log_archive(Some(archive)));
+    let resp = app
+        .oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], "archived hello\n");
 }

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::config::{detect_hostname, WorkerConfig};
 use crate::error::WorkerError;
+use crate::executors::PendingSpawnsMap;
 
 pub(crate) const BACKOFF_INITIAL_MS: u64 = 200;
 pub(crate) const BACKOFF_MAX_MS: u64 = 10_000;
@@ -63,6 +64,7 @@ pub struct WorkerAgent {
     pub(crate) config: WorkerConfig,
     pub(crate) hostname: String,
     pub(crate) active_tasks: Arc<Mutex<HashMap<String, ActiveTask>>>,
+    pub(crate) pending_spawns: PendingSpawnsMap,
     pub(crate) draining: Arc<AtomicBool>,
     pub(crate) worker_id: Arc<Mutex<Option<String>>>,
     pub(crate) tasks_changed: Arc<Notify>,
@@ -76,6 +78,7 @@ impl WorkerAgent {
             config,
             hostname: detect_hostname(),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            pending_spawns: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(AtomicBool::new(false)),
             worker_id: Arc::new(Mutex::new(None)),
             tasks_changed: Arc::new(Notify::new()),

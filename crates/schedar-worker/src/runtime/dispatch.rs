@@ -3,13 +3,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use schedar_core::{ExecutorType, PROTOCOL_VERSION};
+use schedar_core::{ExecutorType, TaskRole, PROTOCOL_VERSION};
 use schedar_proto::v1;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::executors::{execute_task, ExecutorContext};
+use crate::executors::{execute_task, ExecutionResult, ExecutorContext, SpawnSubtasksClient};
 use crate::log_buffer::{AttemptLogHandle, LogBufferConfig, SecretRedactor};
+use crate::markers::extract_subtasks_from_output;
 
 use super::{lock_unpoisoned, wrap_worker_message, ActiveTask, WorkerAgent};
 
@@ -101,8 +102,15 @@ impl WorkerAgent {
         let control_tx_task = control_tx.clone();
         let log_tx_task = log_tx.clone();
         let active_tasks = self.active_tasks.clone();
+        let pending_spawns = self.pending_spawns.clone();
         let tasks_changed = self.tasks_changed.clone();
         let max_log_bytes = self.config.max_log_bytes_per_attempt;
+
+        let task_role_enum = v1::TaskRole::try_from(task.task_role)
+            .ok()
+            .and_then(|r| TaskRole::try_from(r).ok())
+            .unwrap_or(TaskRole::Normal);
+        let task_role_str = task_role_enum.as_str().to_string();
 
         tokio::spawn(async move {
             let started_at_ms = Utc::now().timestamp_millis();
@@ -126,6 +134,13 @@ impl WorkerAgent {
                 log_tx_task,
             );
 
+            let spawn_client = SpawnSubtasksClient::new(
+                task_instance_id.clone(),
+                attempt_id.clone(),
+                control_tx_task.clone(),
+                pending_spawns,
+            );
+
             let ctx = ExecutorContext {
                 task_instance_id: task.task_instance_id,
                 execution_id: task.execution_id,
@@ -133,6 +148,7 @@ impl WorkerAgent {
                 attempt_no: task.attempt_no,
                 namespace: task.namespace,
                 node_key: task.node_key,
+                task_role: task_role_str,
                 shard_index: task.shard_index,
                 shard_total: task.shard_total,
                 idempotency_key: task.idempotency_key,
@@ -143,10 +159,43 @@ impl WorkerAgent {
                 traceparent: task.traceparent,
                 cancel_token,
                 cancel_grace_period_ms,
+                spawn_client: Some(spawn_client.clone()),
                 log_handle: log_handle.clone(),
             };
 
-            let result = execute_task(executor_type, ctx).await;
+            let mut result = execute_task(executor_type, ctx).await;
+
+            // Allow HTTP/gRPC/Shell map_root tasks to spawn subtasks declaratively via output JSON.
+            if task_role_enum == TaskRole::MapRoot
+                && result.status == v1::TaskTerminalStatus::Succeeded
+                && !spawn_client.has_spawned()
+            {
+                if let Some((opt_batch, specs)) = extract_subtasks_from_output(&result.output_json)
+                {
+                    let batch_id = opt_batch
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("output-{attempt_id}"));
+                    match spawn_client.spawn(batch_id, specs).await {
+                        Ok(ack) if ack.accepted => {}
+                        Ok(ack) => {
+                            result = ExecutionResult::failed(
+                                result.exit_code,
+                                "SPAWN_SUBTASKS_FAILED",
+                                format!("SpawnSubtasks rejected: {}", ack.error_message),
+                                result.output_json,
+                            );
+                        }
+                        Err(err) => {
+                            result = ExecutionResult::failed(
+                                result.exit_code,
+                                "SPAWN_SUBTASKS_FAILED",
+                                format!("SpawnSubtasks failed: {err}"),
+                                result.output_json,
+                            );
+                        }
+                    }
+                }
+            }
             let duration_ms = started_instant.elapsed().as_millis() as i64;
             let log_metrics = log_handle.metrics();
             let finished_at_ms = Utc::now().timestamp_millis();

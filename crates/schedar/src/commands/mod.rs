@@ -8,11 +8,11 @@ mod worker;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
-use schedar_api::{build_router, AppState, SchedulerBridge};
-use schedar_core::ExecutorType;
+use anyhow::{bail, Context as _, Result};
+use schedar_api::{build_router, AppState, AuthConfig, SchedulerBridge};
+use schedar_core::{ExecutorType, MasterKey};
 use schedar_scheduler::{SchedulerConfig, SchedulerService};
-use schedar_storage::Storage;
+use schedar_storage::{build_log_archive_store, LogArchiveConfig, Storage};
 use schedar_worker::{run_worker, WorkerConfig};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,7 @@ use tonic::transport::Server as TonicServer;
 use crate::bridge::SchedulerHandleBridge;
 use crate::cli::{normalize_optional_token, Commands};
 use crate::net::{normalize_loopback_addr, shutdown_signal, TcpListenerStream};
+use crate::tls::{build_tls_acceptor, spawn_tls_incoming, GrpcTlsConfig};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -40,6 +41,12 @@ pub(crate) struct ControlPlaneConfig {
     pub advertise_addr: Option<String>,
     pub scheduler_id: Option<String>,
     pub worker_token: Option<String>,
+    pub secret_master_key: Option<String>,
+    pub admin_token: Option<String>,
+    pub auth_enabled: bool,
+    pub grpc_tls: Option<GrpcTlsConfig>,
+    pub log_archive: Option<LogArchiveConfig>,
+    pub log_archive_after_secs: u64,
     pub embedded_worker: Option<EmbeddedWorkerConfig>,
 }
 
@@ -99,27 +106,64 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     let worker_token = normalize_optional_token(cfg.worker_token);
     sched_cfg.worker_token = worker_token.clone();
 
+    let secret_master_key = match normalize_optional_token(cfg.secret_master_key) {
+        Some(raw) => Some(Arc::new(
+            MasterKey::parse(&raw).context("invalid --secret-master-key")?,
+        )),
+        None => None,
+    };
+    sched_cfg.secret_master_key = secret_master_key.clone();
+
+    let log_archive = match cfg.log_archive {
+        Some(ref archive_cfg) => Some(
+            build_log_archive_store(archive_cfg)
+                .context("failed to initialize log archive store")?,
+        ),
+        None => None,
+    };
+    sched_cfg.log_archive = log_archive.clone();
+    sched_cfg.log_archive_after = Duration::from_secs(cfg.log_archive_after_secs);
+
+    let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token);
+    let tls_acceptor = match cfg.grpc_tls {
+        Some(ref tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
+        None => None,
+    };
+
     let scheduler_id = sched_cfg.scheduler_id.clone();
     let scheduler = SchedulerService::new(Arc::clone(&storage), sched_cfg);
     let handle = scheduler.handle();
     let grpc_service = scheduler.grpc_service();
 
     let bridge: Arc<dyn SchedulerBridge> = Arc::new(SchedulerHandleBridge(handle));
-    let app = build_router(AppState::new(Arc::clone(&storage), bridge));
+    let app_state = AppState::new(Arc::clone(&storage), bridge)
+        .with_auth(auth_cfg.clone())
+        .with_secret_master_key(secret_master_key.clone())
+        .with_log_archive(log_archive);
+    let app = build_router(app_state);
 
     let server_shutdown = CancellationToken::new();
     let worker_shutdown = CancellationToken::new();
 
     let grpc_shutdown = server_shutdown.clone();
     let grpc_task = tokio::spawn(async move {
-        let incoming = TcpListenerStream {
-            inner: grpc_listener,
-        };
-        TonicServer::builder()
-            .add_service(grpc_service)
-            .serve_with_incoming_shutdown(incoming, grpc_shutdown.cancelled())
-            .await
-            .context("gRPC server error")
+        if let Some(acceptor) = tls_acceptor {
+            let incoming = spawn_tls_incoming(grpc_listener, acceptor, grpc_shutdown.clone());
+            TonicServer::builder()
+                .add_service(grpc_service)
+                .serve_with_incoming_shutdown(incoming, grpc_shutdown.cancelled())
+                .await
+                .context("gRPC TLS server error")
+        } else {
+            let incoming = TcpListenerStream {
+                inner: grpc_listener,
+            };
+            TonicServer::builder()
+                .add_service(grpc_service)
+                .serve_with_incoming_shutdown(incoming, grpc_shutdown.cancelled())
+                .await
+                .context("gRPC server error")
+        }
     });
 
     let http_shutdown = server_shutdown.clone();
@@ -160,6 +204,8 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
         http_addr = %http_local_addr,
         grpc_addr = %grpc_local_addr,
         advertise_addr = %advertise_addr,
+        auth_enabled = auth_cfg.enabled,
+        secrets_enabled = secret_master_key.is_some(),
         database_url = %cfg.database_url,
         "Schedar control plane started"
     );
@@ -211,7 +257,7 @@ fn spawn_embedded_worker(
     worker_cfg.worker_group = ew.worker_group;
     worker_cfg.max_slots = ew.max_slots;
     worker_cfg.auth_token = worker_token;
-    worker_cfg.executors = vec![ExecutorType::Shell, ExecutorType::Http];
+    worker_cfg.executors = vec![ExecutorType::Shell, ExecutorType::Http, ExecutorType::Grpc];
     worker_cfg
         .validate()
         .context("invalid embedded worker configuration")?;
@@ -228,6 +274,43 @@ fn spawn_embedded_worker(
             .await
             .context("embedded worker error")
     })))
+}
+
+pub(crate) fn parse_log_archive_config(
+    uri: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: String,
+    s3_access_key: Option<String>,
+    s3_secret_key: Option<String>,
+) -> Option<LogArchiveConfig> {
+    let uri = normalize_optional_token(uri)?;
+    Some(LogArchiveConfig {
+        uri,
+        s3_endpoint: normalize_optional_token(s3_endpoint),
+        s3_region,
+        s3_access_key: normalize_optional_token(s3_access_key),
+        s3_secret_key: normalize_optional_token(s3_secret_key),
+        s3_path_style: false,
+    })
+}
+
+pub(crate) fn parse_grpc_tls_config(
+    cert: Option<String>,
+    key: Option<String>,
+    client_ca: Option<String>,
+) -> Result<Option<GrpcTlsConfig>> {
+    let cert = normalize_optional_token(cert);
+    let key = normalize_optional_token(key);
+    let client_ca = normalize_optional_token(client_ca);
+    match (cert, key) {
+        (Some(cert_path), Some(key_path)) => Ok(Some(GrpcTlsConfig {
+            cert_path,
+            key_path,
+            client_ca_path: client_ca,
+        })),
+        (None, None) if client_ca.is_none() => Ok(None),
+        _ => bail!("--grpc-tls-cert and --grpc-tls-key must both be specified for gRPC TLS/mTLS"),
+    }
 }
 
 fn log_task_outcome(name: &str, result: std::result::Result<Result<()>, tokio::task::JoinError>) {

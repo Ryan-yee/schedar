@@ -1,8 +1,13 @@
 //! SQLite lease reaper, retry promoter, scheduler node metadata, and cluster stats.
 
 use chrono::Utc;
-use schedar_core::{compute_retry_ready_at, ClusterStats, SchedulerNode, TaskInstanceStatus};
+use schedar_core::{
+    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TaskInstanceStatus,
+};
 use sqlx::Row;
+use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
 
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_scheduler_node, row_to_task_instance};
@@ -10,6 +15,58 @@ use super::SqliteStore;
 use crate::common::parse_uuid;
 use crate::error::StorageResult;
 use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
+
+pub(super) async fn mark_stale_workers_offline(
+    store: &SqliteStore,
+    stale_after_secs: i64,
+) -> StorageResult<Vec<Uuid>> {
+    if stale_after_secs <= 0 {
+        return Ok(Vec::new());
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let cutoff_ms = now_ms - stale_after_secs.saturating_mul(1000);
+    let mut tx = store.begin_immediate().await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id FROM workers
+        WHERE status IN ('online', 'draining')
+          AND last_heartbeat_at < ?
+        "#,
+    )
+    .bind(cutoff_ms)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if rows.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+
+    let mut offlined = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        offlined.push(parse_uuid("workers.id", &id_str)?);
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE workers
+        SET status = 'offline',
+            used_slots = 0,
+            updated_at = ?
+        WHERE status IN ('online', 'draining')
+          AND last_heartbeat_at < ?
+        "#,
+    )
+    .bind(now_ms)
+    .bind(cutoff_ms)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(offlined)
+}
 
 pub(super) async fn reap_expired_leases(
     store: &SqliteStore,
@@ -93,6 +150,35 @@ pub(super) async fn reap_expired_leases(
         .bind(ti.id.to_string())
         .execute(&mut *tx)
         .await?;
+
+        if new_status == TaskInstanceStatus::Failed
+            && ti.max_attempts > 1
+            && ti.attempt_count >= ti.max_attempts
+        {
+            if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
+                "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
+            )
+            .bind(ti.execution_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+                enqueue_alerts_tx(
+                    &mut tx,
+                    ti.namespace_id,
+                    AlertEventKind::RetryExhausted,
+                    ti.execution_id,
+                    Some(ti.id),
+                    job_id,
+                    new_status.as_str(),
+                    Some(ti.attempt_count),
+                    Some(ti.max_attempts),
+                    Some("worker heartbeat lease expired"),
+                    now_ms,
+                )
+                .await?;
+            }
+        }
 
         let execution_status = recompute_execution_status_tx(
             &mut tx,

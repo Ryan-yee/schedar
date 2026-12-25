@@ -3,9 +3,11 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ClusterStats, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job,
-    LogStream, MisfirePolicy, Namespace, ScheduleKind, SchedulerNode, TargetKind, TaskAttempt,
-    TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus,
+    AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus, AlertEventKind, ApiKey,
+    AuditLog, ClusterStats, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus,
+    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SchedulerNode,
+    SecretMetadata, SecretRecord, TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance,
+    TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -115,20 +117,23 @@ pub struct ClaimedJob {
 pub struct FireScheduleRequest {
     pub job_id: Uuid,
     pub expected_next_fire_at: DateTime<Utc>,
-    pub scheduled_time: DateTime<Utc>,
+    /// Scheduled slots to fire; empty signals `MisfirePolicy::Ignore` advance-only.
+    pub scheduled_times: Vec<DateTime<Utc>>,
     pub new_next_fire_at: Option<DateTime<Utc>>,
     /// When `true` (e.g. `ScheduleKind::Once`), sets `enabled = false` and clears `next_fire_at`.
     pub disable_job: bool,
     pub traceparent: Option<String>,
 }
 
-// Boxing the `Fired` payload would change the public enum API consumed by downstream crates.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FireScheduleResult {
     Fired {
-        execution: Execution,
-        task_instance: TaskInstance,
+        executions: Vec<Execution>,
+        tasks: Vec<TaskInstance>,
+        canceled_attempts: Vec<CancelAffectedTask>,
+    },
+    SkippedMisfire {
+        next_fire_at: Option<DateTime<Utc>>,
     },
     SkippedConcurrency {
         next_fire_at: Option<DateTime<Utc>>,
@@ -197,6 +202,29 @@ pub struct CompleteTaskResult {
     pub execution_id: Uuid,
     pub task_status: TaskInstanceStatus,
     pub execution_status: ExecutionStatus,
+    pub spawned_reduce: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtaskSpecInput {
+    pub node_key: String,
+    pub params_json: serde_json::Value,
+    pub executor_config: Option<serde_json::Value>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnSubtasksRequest {
+    pub parent_task_instance_id: Uuid,
+    pub parent_attempt_id: Uuid,
+    pub batch_id: String,
+    pub subtasks: Vec<SubtaskSpecInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnSubtasksResult {
+    pub created_task_instance_ids: Vec<Uuid>,
+    pub deduplicated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,12 +281,118 @@ pub struct NewLogChunk {
     pub ts: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelNotifyReason {
+    UserCanceled,
+    ConcurrencyReplaced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageEvent {
+    TaskReady {
+        target_group: String,
+    },
+    CancelTask {
+        worker_id: Option<Uuid>,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+        reason: CancelNotifyReason,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertSchedulerNodeRequest {
     pub id: String,
     pub advertise_addr: String,
     pub status: WorkerStatus,
     pub version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertSecret {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub key_version: i32,
+    pub encrypted_dek: Vec<u8>,
+    pub dek_nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub data_nonce: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateApiKey {
+    pub name: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub role: Role,
+    pub created_by: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAuditLog {
+    pub namespace_id: Option<Uuid>,
+    pub actor: String,
+    pub role: Role,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<String>,
+    pub detail_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditLogFilter {
+    pub namespace_id: Option<Uuid>,
+    pub action: Option<String>,
+    pub resource_type: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateAlertChannel {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub kind: AlertChannelKind,
+    pub enabled: bool,
+    pub events: Vec<AlertEventKind>,
+    pub config_json: serde_json::Value,
+    pub max_retries: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateAlertChannel {
+    pub name: Option<String>,
+    pub kind: Option<AlertChannelKind>,
+    pub enabled: Option<bool>,
+    pub events: Option<Vec<AlertEventKind>>,
+    pub config_json: Option<serde_json::Value>,
+    pub max_retries: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlertDeliveryFilter {
+    pub namespace_id: Option<Uuid>,
+    pub channel_id: Option<Uuid>,
+    pub status: Option<AlertDeliveryStatus>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedAlertDelivery {
+    pub delivery: AlertDelivery,
+    pub channel: AlertChannel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteAlertDeliveryRequest {
+    pub delivery_id: Uuid,
+    pub succeeded: bool,
+    pub http_status: Option<i32>,
+    pub error_message: Option<String>,
 }
 
 // ============================================================================
@@ -308,20 +442,21 @@ pub trait Storage: Send + Sync + 'static {
         limit: i64,
     ) -> StorageResult<Vec<ClaimedJob>>;
 
-    /// Atomically fires a scheduled job slot with `concurrency_policy` enforcement (`allow`/`forbid`),
-    /// idempotent schedule slot insertion, initial `TaskInstance` creation, and `next_fire_at` advance.
+    /// Atomically fires scheduled job slots with misfire/concurrency policy enforcement
+    /// (`allow`/`forbid`/`replace`/`queue`), idempotent slot insertion, broadcast/shard
+    /// `TaskInstance` expansion, and `next_fire_at` advance.
     async fn fire_job_schedule(
         &self,
         req: FireScheduleRequest,
     ) -> StorageResult<FireScheduleResult>;
 
-    /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`.
+    /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`s.
     async fn trigger_job_manual(
         &self,
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)>;
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)>;
 
     // --- Executions ---
 
@@ -406,6 +541,18 @@ pub trait Storage: Send + Sync + 'static {
 
     async fn list_workers(&self) -> StorageResult<Vec<Worker>>;
 
+    /// Marks `online`/`draining` workers whose heartbeat is older than `stale_after_secs` as `offline`.
+    /// Returns the IDs of workers transitioned to `offline`.
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>>;
+
+    /// Subscribes to cross-node push events (e.g. PostgreSQL `LISTEN/NOTIFY`).
+    /// Returns `Ok(None)` for backends that rely solely on polling.
+    async fn subscribe_events(
+        &self,
+    ) -> StorageResult<Option<tokio::sync::mpsc::Receiver<StorageEvent>>> {
+        Ok(None)
+    }
+
     // --- Lease Reaper & Retries ---
 
     /// Transitions expired `dispatched`/`running` tasks to `retry_wait`/`failed`/`canceled`,
@@ -439,4 +586,151 @@ pub trait Storage: Send + Sync + 'static {
     ) -> StorageResult<SchedulerNode>;
 
     async fn get_cluster_stats(&self) -> StorageResult<ClusterStats>;
+
+    // --- Secrets ---
+
+    async fn upsert_secret(&self, _req: UpsertSecret) -> StorageResult<SecretMetadata> {
+        Err(StorageError::Internal(
+            "secrets are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn list_secrets(
+        &self,
+        _namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<SecretMetadata>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_secret(&self, _namespace_id: Uuid, _name: &str) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn get_secrets_by_names(
+        &self,
+        _namespace_id: Uuid,
+        _names: &[String],
+    ) -> StorageResult<Vec<SecretRecord>> {
+        Ok(Vec::new())
+    }
+
+    // --- API Keys ---
+
+    async fn create_api_key(&self, _req: CreateApiKey) -> StorageResult<ApiKey> {
+        Err(StorageError::Internal(
+            "api keys are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn list_api_keys(&self) -> StorageResult<Vec<ApiKey>> {
+        Ok(Vec::new())
+    }
+
+    async fn revoke_api_key(&self, _id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn authenticate_api_key(&self, _key_hash: &str) -> StorageResult<Option<ApiKey>> {
+        Ok(None)
+    }
+
+    // --- Audit Logs ---
+
+    async fn append_audit_log(&self, _req: NewAuditLog) -> StorageResult<AuditLog> {
+        Err(StorageError::Internal(
+            "audit logs are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn list_audit_logs(&self, _filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
+        Ok(Vec::new())
+    }
+
+    // --- Execution Event Alerts ---
+
+    async fn create_alert_channel(&self, _req: CreateAlertChannel) -> StorageResult<AlertChannel> {
+        Err(StorageError::Internal(
+            "alert channels are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn get_alert_channel(&self, _channel_id: Uuid) -> StorageResult<Option<AlertChannel>> {
+        Ok(None)
+    }
+
+    async fn list_alert_channels(
+        &self,
+        _namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<AlertChannel>> {
+        Ok(Vec::new())
+    }
+
+    async fn update_alert_channel(
+        &self,
+        _channel_id: Uuid,
+        _req: UpdateAlertChannel,
+    ) -> StorageResult<AlertChannel> {
+        Err(StorageError::Internal(
+            "alert channels are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn delete_alert_channel(&self, _channel_id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn list_alert_deliveries(
+        &self,
+        _filter: AlertDeliveryFilter,
+    ) -> StorageResult<Vec<AlertDelivery>> {
+        Ok(Vec::new())
+    }
+
+    async fn claim_due_alert_deliveries(
+        &self,
+        _limit: i64,
+        _lease_secs: i64,
+    ) -> StorageResult<Vec<ClaimedAlertDelivery>> {
+        Ok(Vec::new())
+    }
+
+    async fn complete_alert_delivery(
+        &self,
+        _req: CompleteAlertDeliveryRequest,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    // --- Dynamic MapReduce ---
+
+    async fn spawn_subtasks(
+        &self,
+        _req: SpawnSubtasksRequest,
+    ) -> StorageResult<SpawnSubtasksResult> {
+        Err(StorageError::Internal(
+            "dynamic MapReduce subtasks are not supported by this storage implementation".into(),
+        ))
+    }
+
+    // --- Log Archiving ---
+
+    async fn get_task_attempt(&self, _attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
+        Ok(None)
+    }
+
+    async fn list_archivable_attempts(
+        &self,
+        _finished_before: DateTime<Utc>,
+        _limit: i64,
+    ) -> StorageResult<Vec<TaskAttempt>> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_attempt_logs_archived(
+        &self,
+        _attempt_id: Uuid,
+        _log_uri: &str,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
 }

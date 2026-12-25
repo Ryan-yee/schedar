@@ -129,7 +129,14 @@ export function JobsView({
                         {job.enabled && job.next_fire_at ? formatRelative(job.next_fire_at) : '—'}
                       </td>
                       <td>
-                        <span className="tag">{job.executor_type}</span>
+                        <div className="tag-list">
+                          <span className="tag">{job.executor_type}</span>
+                          {job.dispatch_mode === 'shard' ? (
+                            <span className="tag">shard ×{job.shard_total}</span>
+                          ) : job.dispatch_mode === 'broadcast' ? (
+                            <span className="tag">broadcast</span>
+                          ) : null}
+                        </div>
                       </td>
                       <td>
                         <div>{job.target_group || 'default'}</div>

@@ -92,6 +92,36 @@ fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
     parts.join(": ")
 }
 
+fn apply_default_schedar_headers(mut headers: HeaderMap, ctx: &ExecutorContext) -> HeaderMap {
+    let shard_index = ctx.shard_index.to_string();
+    let shard_total = ctx.shard_total.to_string();
+    let defaults = [
+        ("x-schedar-execution-id", ctx.execution_id.as_str()),
+        ("x-schedar-task-instance-id", ctx.task_instance_id.as_str()),
+        ("x-schedar-attempt-id", ctx.attempt_id.as_str()),
+        ("x-schedar-shard-index", shard_index.as_str()),
+        ("x-schedar-shard-total", shard_total.as_str()),
+        ("x-schedar-task-role", ctx.task_role.as_str()),
+    ];
+    for (name, value) in defaults {
+        let header_name = HeaderName::from_static(name);
+        if !headers.contains_key(&header_name) {
+            if let Ok(header_val) = HeaderValue::from_str(value) {
+                headers.insert(header_name, header_val);
+            }
+        }
+    }
+    if !ctx.traceparent.is_empty() {
+        let tp_name = HeaderName::from_static("traceparent");
+        if !headers.contains_key(&tp_name) {
+            if let Ok(tp_val) = HeaderValue::from_str(&ctx.traceparent) {
+                headers.insert(tp_name, tp_val);
+            }
+        }
+    }
+    headers
+}
+
 /// Executes an HTTP request with timeout, cancellation, redacted logging, and JSON output capture.
 pub(crate) async fn execute(ctx: &ExecutorContext) -> ExecutionResult {
     let config = match parse_and_validate_config(&ctx.executor_config_json) {
@@ -117,9 +147,10 @@ pub(crate) async fn execute(ctx: &ExecutorContext) -> ExecutionResult {
         }
     };
 
+    let headers = apply_default_schedar_headers(config.headers.clone(), ctx);
     let mut req = client
         .request(config.method.clone(), &config.url)
-        .headers(config.headers.clone());
+        .headers(headers);
     if let Some(ref body) = config.body {
         match body {
             Value::String(s) => {
@@ -305,6 +336,7 @@ mod tests {
             attempt_no: 1,
             namespace: "default".to_string(),
             node_key: "http".to_string(),
+            task_role: "normal".to_string(),
             shard_index: 0,
             shard_total: 1,
             idempotency_key: "ti-http:1".to_string(),
@@ -315,6 +347,7 @@ mod tests {
             traceparent: String::new(),
             cancel_token: CancellationToken::new(),
             cancel_grace_period_ms: Arc::new(AtomicU32::new(1_000)),
+            spawn_client: None,
             log_handle,
         }
     }
@@ -497,5 +530,28 @@ mod tests {
         assert_eq!(result.status, v1::TaskTerminalStatus::Failed);
         assert_eq!(result.error_code, "INVALID_CONFIG");
         assert!(result.error_message.contains("non-empty 'url'"));
+    }
+
+    #[test]
+    fn default_schedar_headers_respect_user_overrides() {
+        let mut ctx = make_ctx(serde_json::json!({ "url": "http://example.invalid" }));
+        ctx.execution_id = "exec-1".to_string();
+        ctx.task_instance_id = "ti-1".to_string();
+        ctx.attempt_id = "att-1".to_string();
+        ctx.shard_index = 2;
+        ctx.shard_total = 4;
+
+        let mut user_headers = HeaderMap::new();
+        user_headers.insert(
+            HeaderName::from_static("x-schedar-shard-index"),
+            HeaderValue::from_static("custom"),
+        );
+
+        let merged = apply_default_schedar_headers(user_headers, &ctx);
+        assert_eq!(merged.get("x-schedar-execution-id").unwrap(), "exec-1");
+        assert_eq!(merged.get("x-schedar-task-instance-id").unwrap(), "ti-1");
+        assert_eq!(merged.get("x-schedar-attempt-id").unwrap(), "att-1");
+        assert_eq!(merged.get("x-schedar-shard-index").unwrap(), "custom");
+        assert_eq!(merged.get("x-schedar-shard-total").unwrap(), "4");
     }
 }

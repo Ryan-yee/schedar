@@ -17,6 +17,19 @@ pub const DEFAULT_CONTROL_QUEUE_CAPACITY: usize = 1024;
 /// Default worker slot count when not explicitly configured.
 pub const DEFAULT_MAX_SLOTS: u32 = 8;
 
+/// Optional TLS / mTLS client configuration for the worker gRPC connection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerTlsConfig {
+    /// Path to PEM CA certificate used to verify the scheduler server certificate.
+    pub ca_cert_path: Option<String>,
+    /// Optional path to PEM client certificate for mTLS.
+    pub client_cert_path: Option<String>,
+    /// Optional path to PEM client private key for mTLS.
+    pub client_key_path: Option<String>,
+    /// Optional TLS server name (SNI) override.
+    pub domain_name: Option<String>,
+}
+
 /// Configuration for a Schedar worker/agent instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -32,6 +45,8 @@ pub struct WorkerConfig {
     pub max_slots: u32,
     /// Optional Bearer token sent in `authorization` gRPC metadata.
     pub auth_token: Option<String>,
+    /// Optional TLS / mTLS configuration for connecting to the scheduler gRPC server.
+    pub tls: Option<WorkerTlsConfig>,
     /// Supported executor backends advertised during registration.
     pub executors: Vec<ExecutorType>,
     /// Maximum time to wait for in-flight tasks during graceful shutdown.
@@ -55,7 +70,8 @@ impl Default for WorkerConfig {
             tags: Vec::new(),
             max_slots: DEFAULT_MAX_SLOTS,
             auth_token: None,
-            executors: vec![ExecutorType::Shell, ExecutorType::Http],
+            tls: None,
+            executors: vec![ExecutorType::Shell, ExecutorType::Http, ExecutorType::Grpc],
             shutdown_grace_period_ms: DEFAULT_SHUTDOWN_GRACE_PERIOD_MS,
             max_log_bytes_per_attempt: DEFAULT_LOG_MAX_BYTES as usize,
             cancel_grace_period_ms: CANCEL_GRACE_PERIOD_MS,
@@ -111,6 +127,17 @@ impl WorkerConfig {
             return Err(WorkerError::InvalidConfig(
                 "control_queue_capacity must be at least 1".to_string(),
             ));
+        }
+        if let Some(ref tls) = self.tls {
+            match (&tls.client_cert_path, &tls.client_key_path) {
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(WorkerError::InvalidConfig(
+                        "client_cert_path and client_key_path must both be set for mTLS"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

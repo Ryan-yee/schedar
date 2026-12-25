@@ -401,6 +401,175 @@ pub struct ClusterStats {
     pub online_schedulers: i64,
 }
 
+/// Control-plane RBAC role ordered from least to most privileged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl Role {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub const fn rank(&self) -> u8 {
+        match self {
+            Self::Viewer => 1,
+            Self::Operator => 2,
+            Self::Admin => 3,
+        }
+    }
+
+    /// Returns `true` if this role satisfies `required`.
+    pub const fn allows(&self, required: Self) -> bool {
+        self.rank() >= required.rank()
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "viewer" => Ok(Self::Viewer),
+            "operator" => Ok(Self::Operator),
+            "admin" => Ok(Self::Admin),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "role",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Public metadata for a stored secret (never includes plaintext or ciphertext).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretMetadata {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub key_version: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Full encrypted secret record fetched internally by the dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretRecord {
+    pub metadata: SecretMetadata,
+    pub encrypted_dek: Vec<u8>,
+    pub dek_nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub data_nonce: Vec<u8>,
+}
+
+/// Control-plane API key metadata (raw token and SHA-256 hash are never returned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiKey {
+    pub id: Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    pub role: Role,
+    pub enabled: bool,
+    pub created_by: String,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Immutable governance audit log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AuditLog {
+    pub id: Uuid,
+    pub namespace_id: Option<Uuid>,
+    pub actor: String,
+    pub role: Role,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<String>,
+    pub detail_json: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+string_enum! {
+    /// Supported outbound alert notification channel templates.
+    pub enum AlertChannelKind {
+        Webhook => "webhook",
+        Feishu => "feishu",
+        Slack => "slack",
+        Dingtalk => "dingtalk",
+    }
+}
+
+string_enum! {
+    /// Execution lifecycle events that can trigger alert notifications.
+    pub enum AlertEventKind {
+        ExecutionFailed => "execution_failed",
+        ExecutionTimedOut => "execution_timed_out",
+        RetryExhausted => "retry_exhausted",
+    }
+}
+
+string_enum! {
+    /// Outbox delivery lifecycle state for an alert notification.
+    pub enum AlertDeliveryStatus {
+        Pending => "pending",
+        Delivering => "delivering",
+        Succeeded => "succeeded",
+        Failed => "failed",
+    }
+}
+
+/// Configured alert notification destination scoped to a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlertChannel {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub kind: AlertChannelKind,
+    pub enabled: bool,
+    pub events: Vec<AlertEventKind>,
+    pub config_json: serde_json::Value,
+    pub max_retries: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted transactional outbox entry tracking delivery of a single alert notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlertDelivery {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub namespace_id: Uuid,
+    pub event_kind: AlertEventKind,
+    pub execution_id: Uuid,
+    pub task_instance_id: Option<Uuid>,
+    pub payload_json: serde_json::Value,
+    pub status: AlertDeliveryStatus,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: DateTime<Utc>,
+    pub last_http_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +604,16 @@ mod tests {
         assert_eq!(TaskAttemptStatus::Lost.as_str(), "lost");
         assert_eq!(LogStream::System.as_str(), "system");
         assert!(ExecutorType::from_str("unknown").is_err());
+
+        assert_eq!(Role::from_str("operator").unwrap(), Role::Operator);
+        assert!(Role::from_str("superuser").is_err());
+        assert!(Role::Admin.allows(Role::Admin));
+        assert!(Role::Admin.allows(Role::Operator));
+        assert!(Role::Admin.allows(Role::Viewer));
+        assert!(Role::Operator.allows(Role::Operator));
+        assert!(Role::Operator.allows(Role::Viewer));
+        assert!(!Role::Operator.allows(Role::Admin));
+        assert!(Role::Viewer.allows(Role::Viewer));
+        assert!(!Role::Viewer.allows(Role::Operator));
     }
 }

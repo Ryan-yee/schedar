@@ -1,9 +1,12 @@
-//! SQLite execution queries, status recomputation, and cancellation operations.
+//! SQLite execution queries, status recomputation, queue promotion, and cancellation operations.
 
 use chrono::Utc;
-use schedar_core::{Execution, ExecutionStatus};
+use schedar_core::{AlertEventKind, ConcurrencyPolicy, Execution, ExecutionStatus, TargetKind};
 use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
+
+use super::alerts::enqueue_alerts_tx;
+use super::mapreduce::maybe_spawn_reduce_tx;
 
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
@@ -17,8 +20,19 @@ pub(super) async fn recompute_execution_status_tx(
     now_ms: i64,
     error_message: Option<&str>,
 ) -> StorageResult<ExecutionStatus> {
+    let (status, _) =
+        recompute_execution_status_with_reduce_tx(tx, execution_id, now_ms, error_message).await?;
+    Ok(status)
+}
+
+pub(super) async fn recompute_execution_status_with_reduce_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution_id: Uuid,
+    now_ms: i64,
+    error_message: Option<&str>,
+) -> StorageResult<(ExecutionStatus, bool)> {
     let exec_row = sqlx::query(
-        "SELECT status, cancel_requested_at, error_message FROM executions WHERE id = ?",
+        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = ?",
     )
     .bind(execution_id.to_string())
     .fetch_optional(&mut **tx)
@@ -28,12 +42,18 @@ pub(super) async fn recompute_execution_status_tx(
         id: execution_id.to_string(),
     })?;
 
+    let namespace_id = parse_uuid("executions.namespace_id", exec_row.try_get("namespace_id")?)?;
+    let target_kind: TargetKind =
+        parse_enum("executions.target_kind", exec_row.try_get("target_kind")?)?;
+    let target_id = parse_uuid("executions.target_id", exec_row.try_get("target_id")?)?;
     let current_status: ExecutionStatus =
         parse_enum("executions.status", exec_row.try_get("status")?)?;
     let cancel_requested = exec_row
         .try_get::<Option<i64>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+
+    let spawned_reduce = maybe_spawn_reduce_tx(tx, execution_id, cancel_requested, now_ms).await?;
 
     let task_rows = sqlx::query("SELECT status FROM task_instances WHERE execution_id = ?")
         .bind(execution_id.to_string())
@@ -65,14 +85,237 @@ pub(super) async fn recompute_execution_status_tx(
         )
         .bind(new_status.as_str())
         .bind(finished_at)
-        .bind(next_err)
+        .bind(&next_err)
         .bind(now_ms)
         .bind(execution_id.to_string())
         .execute(&mut **tx)
         .await?;
+
+        if target_kind == TargetKind::Job {
+            let alert_event = match new_status {
+                ExecutionStatus::Failed => Some(AlertEventKind::ExecutionFailed),
+                ExecutionStatus::TimedOut => Some(AlertEventKind::ExecutionTimedOut),
+                _ => None,
+            };
+            if let Some(ev) = alert_event {
+                enqueue_alerts_tx(
+                    tx,
+                    namespace_id,
+                    ev,
+                    execution_id,
+                    None,
+                    target_id,
+                    new_status.as_str(),
+                    None,
+                    None,
+                    next_err.as_deref(),
+                    now_ms,
+                )
+                .await?;
+            }
+        }
+
+        if new_status.is_terminal() && target_kind == TargetKind::Job {
+            promote_next_queued_execution_tx(tx, target_id, now_ms).await?;
+        }
     }
 
-    Ok(new_status)
+    Ok((new_status, spawned_reduce))
+}
+
+pub(super) async fn promote_next_queued_execution_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    job_id: Uuid,
+    now_ms: i64,
+) -> StorageResult<Option<Uuid>> {
+    let Some(policy_raw) =
+        sqlx::query_scalar::<_, String>("SELECT concurrency_policy FROM jobs WHERE id = ?")
+            .bind(job_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let policy: ConcurrencyPolicy = parse_enum("jobs.concurrency_policy", &policy_raw)?;
+    if policy != ConcurrencyPolicy::Queue {
+        return Ok(None);
+    }
+
+    // Do not promote if another execution is already running, canceling, or unblocked pending.
+    let has_active: i64 = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM executions e
+            WHERE e.target_kind = 'job'
+              AND e.target_id = ?
+              AND (
+                  e.status IN ('running', 'canceling')
+                  OR (
+                      e.status = 'pending'
+                      AND EXISTS (
+                          SELECT 1 FROM task_instances ti
+                          WHERE ti.execution_id = e.id AND ti.status <> 'blocked'
+                      )
+                  )
+              )
+        )
+        "#,
+    )
+    .bind(job_id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    if has_active != 0 {
+        return Ok(None);
+    }
+
+    let Some(next_exec_id) = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT e.id
+        FROM executions e
+        WHERE e.target_kind = 'job'
+          AND e.target_id = ?
+          AND e.status = 'pending'
+          AND e.cancel_requested_at IS NULL
+          AND EXISTS (
+              SELECT 1 FROM task_instances ti
+              WHERE ti.execution_id = e.id AND ti.status = 'blocked'
+          )
+        ORDER BY e.created_at ASC, e.id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(job_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET status = 'ready',
+            ready_at = ?,
+            updated_at = ?
+        WHERE execution_id = ? AND status = 'blocked'
+        "#,
+    )
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(&next_exec_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Some(parse_uuid("executions.id", &next_exec_id)?))
+}
+
+pub(super) async fn cancel_execution_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution_id: Uuid,
+    now_ms: i64,
+) -> StorageResult<Vec<CancelAffectedTask>> {
+    let exec_row = sqlx::query("SELECT status, cancel_requested_at FROM executions WHERE id = ?")
+        .bind(execution_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "execution",
+            id: execution_id.to_string(),
+        })?;
+    let exec_status: ExecutionStatus =
+        parse_enum("executions.status", exec_row.try_get("status")?)?;
+    let already_cancel_requested = exec_row
+        .try_get::<Option<i64>, _>("cancel_requested_at")?
+        .is_some();
+    if exec_status.is_terminal() || already_cancel_requested {
+        return Ok(Vec::new());
+    }
+
+    // Record cancel intent monotonically on the execution and all non-terminal tasks.
+    sqlx::query(
+        r#"
+        UPDATE executions
+        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
+            status = CASE WHEN status IN ('pending', 'running') THEN 'canceling' ELSE status END,
+            updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(execution_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+
+    // Immediately cancel tasks that are not currently dispatched/running.
+    sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
+            status = 'canceled',
+            finished_at = COALESCE(finished_at, ?),
+            updated_at = ?
+        WHERE execution_id = ?
+          AND status IN ('blocked', 'ready', 'retry_wait')
+        "#,
+    )
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(execution_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+
+    // Mark active dispatched/running tasks with cancel_requested_at and collect them.
+    let active_rows = sqlx::query(
+        r#"
+        SELECT id, current_attempt_id, leased_worker_id
+        FROM task_instances
+        WHERE execution_id = ?
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(execution_id.to_string())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
+            updated_at = ?
+        WHERE execution_id = ?
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(now_ms)
+    .bind(now_ms)
+    .bind(execution_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+
+    let mut affected = Vec::with_capacity(active_rows.len());
+    for row in active_rows {
+        let task_id = parse_uuid("task_instances.id", row.try_get("id")?)?;
+        if let Some(attempt_id) = parse_opt_uuid(
+            "task_instances.current_attempt_id",
+            row.try_get("current_attempt_id")?,
+        )? {
+            let worker_id = parse_opt_uuid(
+                "task_instances.leased_worker_id",
+                row.try_get("leased_worker_id")?,
+            )?;
+            affected.push(CancelAffectedTask {
+                worker_id,
+                attempt_id,
+                task_instance_id: task_id,
+            });
+        }
+    }
+
+    recompute_execution_status_tx(tx, execution_id, now_ms, None).await?;
+    Ok(affected)
 }
 
 pub(super) async fn get_execution(
@@ -172,105 +415,7 @@ pub(super) async fn request_cancel_execution(
 ) -> StorageResult<Vec<CancelAffectedTask>> {
     let now_ms = Utc::now().timestamp_millis();
     let mut tx = store.begin_immediate().await?;
-
-    let exec_row = sqlx::query("SELECT status FROM executions WHERE id = ?")
-        .bind(execution_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| StorageError::NotFound {
-            entity: "execution",
-            id: execution_id.to_string(),
-        })?;
-    let exec_status: ExecutionStatus =
-        parse_enum("executions.status", exec_row.try_get("status")?)?;
-    if exec_status.is_terminal() {
-        tx.commit().await?;
-        return Ok(Vec::new());
-    }
-
-    // Record cancel intent monotonically on the execution and all non-terminal tasks.
-    sqlx::query(
-        r#"
-        UPDATE executions
-        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
-            status = CASE WHEN status IN ('pending', 'running') THEN 'canceling' ELSE status END,
-            updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(execution_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-
-    // Immediately cancel tasks that are not currently dispatched/running.
-    sqlx::query(
-        r#"
-        UPDATE task_instances
-        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
-            status = 'canceled',
-            finished_at = COALESCE(finished_at, ?),
-            updated_at = ?
-        WHERE execution_id = ?
-          AND status IN ('blocked', 'ready', 'retry_wait')
-        "#,
-    )
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(execution_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-
-    // Mark active dispatched/running tasks with cancel_requested_at and collect them.
-    let active_rows = sqlx::query(
-        r#"
-        SELECT id, current_attempt_id, leased_worker_id
-        FROM task_instances
-        WHERE execution_id = ?
-          AND status IN ('dispatched', 'running')
-        "#,
-    )
-    .bind(execution_id.to_string())
-    .fetch_all(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        r#"
-        UPDATE task_instances
-        SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
-            updated_at = ?
-        WHERE execution_id = ?
-          AND status IN ('dispatched', 'running')
-        "#,
-    )
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(execution_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-
-    let mut affected = Vec::with_capacity(active_rows.len());
-    for row in active_rows {
-        let task_id = parse_uuid("task_instances.id", row.try_get("id")?)?;
-        if let Some(attempt_id) = parse_opt_uuid(
-            "task_instances.current_attempt_id",
-            row.try_get("current_attempt_id")?,
-        )? {
-            let worker_id = parse_opt_uuid(
-                "task_instances.leased_worker_id",
-                row.try_get("leased_worker_id")?,
-            )?;
-            affected.push(CancelAffectedTask {
-                worker_id,
-                attempt_id,
-                task_instance_id: task_id,
-            });
-        }
-    }
-
-    recompute_execution_status_tx(&mut tx, execution_id, now_ms, None).await?;
+    let affected = cancel_execution_tx(&mut tx, execution_id, now_ms).await?;
     tx.commit().await?;
     Ok(affected)
 }

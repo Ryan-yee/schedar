@@ -1,6 +1,7 @@
 import type { Namespace, ViewId } from '../types/api';
 import {
   BrandCrest,
+  IconBell,
   IconClock,
   IconClose,
   IconMenu,
@@ -8,6 +9,7 @@ import {
   IconOverview,
   IconRefresh,
   IconServer,
+  IconShield,
   IconSun,
   IconTerminal,
 } from './Icons';
@@ -35,12 +37,16 @@ const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'jobs', label: 'Jobs' },
   { id: 'executions', label: 'Executions' },
   { id: 'workers', label: 'Workers' },
+  { id: 'alerts', label: 'Alerts' },
+  { id: 'security', label: 'Security' },
 ];
 
 function NavIcon({ id }: { id: ViewId }) {
   if (id === 'overview') return <IconOverview />;
   if (id === 'jobs') return <IconClock size={16} />;
   if (id === 'executions') return <IconTerminal />;
+  if (id === 'alerts') return <IconBell size={16} />;
+  if (id === 'security') return <IconShield size={16} />;
   return <IconServer size={16} />;
 }
 

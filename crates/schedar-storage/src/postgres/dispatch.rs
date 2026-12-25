@@ -1,11 +1,14 @@
 //! PostgreSQL task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::ExecutorType;
+use schedar_core::{AlertEventKind, ExecutorType, TaskInstanceStatus};
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::executions::recompute_execution_status_tx;
+use super::alerts::enqueue_alerts_tx;
+
+use super::events::notify_task_ready_tx;
+use super::executions::{recompute_execution_status_tx, recompute_execution_status_with_reduce_tx};
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
 use crate::common::{next_task_status_on_complete, validate_terminal_attempt_status};
@@ -146,7 +149,7 @@ pub(super) async fn reject_dispatched_task(
     let mut tx = store.pool().begin().await?;
     let Some(row) = sqlx::query(
         r#"
-        SELECT execution_id, cancel_requested_at
+        SELECT execution_id, cancel_requested_at, target_group
         FROM task_instances
         WHERE id = $1 AND current_attempt_id = $2 AND status = 'dispatched'
         FOR UPDATE
@@ -165,6 +168,7 @@ pub(super) async fn reject_dispatched_task(
     let cancel_requested = row
         .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
         .is_some();
+    let target_group: String = row.try_get("target_group")?;
 
     sqlx::query(
         r#"
@@ -217,6 +221,7 @@ pub(super) async fn reject_dispatched_task(
         .bind(attempt_id)
         .execute(&mut *tx)
         .await?;
+        notify_task_ready_tx(&mut tx, &target_group).await?;
     }
 
     tx.commit().await?;
@@ -361,9 +366,42 @@ pub(super) async fn complete_task_attempt(
     .execute(&mut *tx)
     .await?;
 
-    let execution_status =
-        recompute_execution_status_tx(&mut tx, task.execution_id, req.error_message.as_deref())
+    if task.max_attempts > 1
+        && task.attempt_count >= task.max_attempts
+        && matches!(
+            task_status,
+            TaskInstanceStatus::Failed | TaskInstanceStatus::TimedOut
+        )
+    {
+        if let Some(job_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT target_id FROM executions WHERE id = $1 AND target_kind = 'job'",
+        )
+        .bind(task.execution_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            enqueue_alerts_tx(
+                &mut tx,
+                task.namespace_id,
+                AlertEventKind::RetryExhausted,
+                task.execution_id,
+                Some(task.id),
+                job_id,
+                task_status.as_str(),
+                Some(task.attempt_count),
+                Some(task.max_attempts),
+                req.error_message.as_deref(),
+            )
             .await?;
+        }
+    }
+
+    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
+        &mut tx,
+        task.execution_id,
+        req.error_message.as_deref(),
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {
@@ -371,5 +409,6 @@ pub(super) async fn complete_task_attempt(
         execution_id: task.execution_id,
         task_status,
         execution_status,
+        spawned_reduce,
     }))
 }

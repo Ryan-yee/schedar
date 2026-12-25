@@ -1,15 +1,19 @@
 //! Axum REST and SSE handlers grouped by API resource.
 
+mod alerts;
 mod executions;
 mod health;
 mod jobs;
 mod logs;
 mod namespaces;
+mod security;
 mod workers;
 
+pub use alerts::*;
 pub use executions::*;
 pub use health::*;
 pub use jobs::*;
 pub use logs::*;
 pub use namespaces::*;
+pub use security::*;
 pub use workers::*;

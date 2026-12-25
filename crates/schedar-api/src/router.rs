@@ -1,6 +1,6 @@
 //! Axum router assembly for REST API, SSE logs, OpenAPI, Prometheus, and embedded Web UI.
 
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -13,6 +13,7 @@ use crate::ui;
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/openapi.json", get(handlers::openapi_json))
+        .route("/auth/me", get(handlers::auth_me))
         .route("/stats", get(handlers::get_stats))
         .route(
             "/namespaces",
@@ -36,7 +37,32 @@ pub fn build_router(state: AppState) -> Router {
             "/attempts/:id/logs/stream",
             get(handlers::stream_attempt_logs),
         )
-        .route("/workers", get(handlers::list_workers));
+        .route("/workers", get(handlers::list_workers))
+        .route(
+            "/secrets",
+            get(handlers::list_secrets).post(handlers::upsert_secret),
+        )
+        .route("/secrets/:name", delete(handlers::delete_secret))
+        .route(
+            "/api-keys",
+            get(handlers::list_api_keys).post(handlers::create_api_key),
+        )
+        .route("/api-keys/:id", delete(handlers::revoke_api_key))
+        .route("/audit-logs", get(handlers::list_audit_logs))
+        .route(
+            "/alerts/channels",
+            get(handlers::list_alert_channels).post(handlers::create_alert_channel),
+        )
+        .route(
+            "/alerts/channels/:id",
+            axum::routing::put(handlers::update_alert_channel)
+                .delete(handlers::delete_alert_channel),
+        )
+        .route(
+            "/alerts/channels/:id/test",
+            post(handlers::test_alert_channel),
+        )
+        .route("/alerts/deliveries", get(handlers::list_alert_deliveries));
 
     Router::new()
         .route("/healthz", get(handlers::healthz))

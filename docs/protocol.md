@@ -60,8 +60,8 @@ The scheduler cancels an in-flight task with `CancelTask` (`attempt_id`, `task_i
 - **Worker-initiated**: A shutting-down worker sends `DrainRequest`, receives `DrainAck`, stops accepting new dispatches, and finishes or cancels in-flight attempts within its shutdown grace period.
 - **Scheduler-initiated**: A shutting-down scheduler sends `GoAway` with a `reason` and suggested jittered `reconnect_delay_ms`, allowing workers to reconnect cleanly to another node.
 
-### 8. Reserved Dynamic Subtasks (`SpawnSubtasks`)
-The protobuf schema reserves `SpawnSubtasks` / `SpawnSubtasksAck` for future MapReduce dynamic subtask fan-out (`v0.2`).
+### 8. Dynamic Subtasks (`SpawnSubtasks` / `SpawnSubtasksAck`)
+For `map_reduce` jobs, an active `map_root` task attempt can send `SpawnSubtasks` with an idempotent `batch_id` and `SubtaskSpec` entries. The scheduler fences the request against `current_attempt_id`, persists `map_subtask` rows idempotently on `(parent_task_id, spawn_batch_id)`, wakes the dispatcher, and replies with `SpawnSubtasksAck` containing `created_task_instance_ids`. Workers support both streaming `::schedar:spawn::` stdout markers and declarative `subtasks` output JSON on `map_root` completion.
 
 ---
 

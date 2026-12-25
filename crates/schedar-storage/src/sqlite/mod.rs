@@ -1,14 +1,17 @@
 //! SQLite backend implementing `Storage` for Schedar v0.1.
 
+mod alerts;
 mod dispatch;
 mod executions;
 mod jobs;
 mod logs;
 mod maintenance;
+mod mapreduce;
 mod migrate;
 mod namespaces;
 mod rows;
 mod schedule;
+mod security;
 mod workers;
 
 use std::str::FromStr;
@@ -17,7 +20,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskInstance,
+    AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
     TaskLogChunk, Worker, WorkerStatus,
 };
 use sqlx::sqlite::{
@@ -28,10 +32,13 @@ use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{
-    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, UpdateJob, UpsertSchedulerNodeRequest,
+    AlertDeliveryFilter, AuditLogFilter, CancelAffectedTask, ClaimedAlertDelivery, ClaimedJob,
+    CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
+    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
+    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SpawnSubtasksRequest,
+    SpawnSubtasksResult, Storage, UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest,
+    UpsertSecret,
 };
 
 #[derive(Clone)]
@@ -182,7 +189,7 @@ impl Storage for SqliteStore {
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)> {
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         schedule::trigger_job_manual(self, job_id, params_json, traceparent).await
     }
 
@@ -297,6 +304,10 @@ impl Storage for SqliteStore {
         workers::list_workers(self).await
     }
 
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>> {
+        maintenance::mark_stale_workers_offline(self, stale_after_secs).await
+    }
+
     async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>> {
         maintenance::reap_expired_leases(self, limit).await
     }
@@ -331,5 +342,125 @@ impl Storage for SqliteStore {
 
     async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
         maintenance::get_cluster_stats(self).await
+    }
+
+    async fn upsert_secret(&self, req: UpsertSecret) -> StorageResult<SecretMetadata> {
+        security::upsert_secret(self, req).await
+    }
+
+    async fn list_secrets(&self, namespace_id: Option<Uuid>) -> StorageResult<Vec<SecretMetadata>> {
+        security::list_secrets(self, namespace_id).await
+    }
+
+    async fn delete_secret(&self, namespace_id: Uuid, name: &str) -> StorageResult<bool> {
+        security::delete_secret(self, namespace_id, name).await
+    }
+
+    async fn get_secrets_by_names(
+        &self,
+        namespace_id: Uuid,
+        names: &[String],
+    ) -> StorageResult<Vec<SecretRecord>> {
+        security::get_secrets_by_names(self, namespace_id, names).await
+    }
+
+    async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {
+        security::create_api_key(self, req).await
+    }
+
+    async fn list_api_keys(&self) -> StorageResult<Vec<ApiKey>> {
+        security::list_api_keys(self).await
+    }
+
+    async fn revoke_api_key(&self, id: Uuid) -> StorageResult<bool> {
+        security::revoke_api_key(self, id).await
+    }
+
+    async fn authenticate_api_key(&self, key_hash: &str) -> StorageResult<Option<ApiKey>> {
+        security::authenticate_api_key(self, key_hash).await
+    }
+
+    async fn append_audit_log(&self, req: NewAuditLog) -> StorageResult<AuditLog> {
+        security::append_audit_log(self, req).await
+    }
+
+    async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
+        security::list_audit_logs(self, filter).await
+    }
+
+    async fn create_alert_channel(&self, req: CreateAlertChannel) -> StorageResult<AlertChannel> {
+        alerts::create_alert_channel(self, req).await
+    }
+
+    async fn get_alert_channel(&self, channel_id: Uuid) -> StorageResult<Option<AlertChannel>> {
+        alerts::get_alert_channel(self, channel_id).await
+    }
+
+    async fn list_alert_channels(
+        &self,
+        namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<AlertChannel>> {
+        alerts::list_alert_channels(self, namespace_id).await
+    }
+
+    async fn update_alert_channel(
+        &self,
+        channel_id: Uuid,
+        req: UpdateAlertChannel,
+    ) -> StorageResult<AlertChannel> {
+        alerts::update_alert_channel(self, channel_id, req).await
+    }
+
+    async fn delete_alert_channel(&self, channel_id: Uuid) -> StorageResult<bool> {
+        alerts::delete_alert_channel(self, channel_id).await
+    }
+
+    async fn list_alert_deliveries(
+        &self,
+        filter: AlertDeliveryFilter,
+    ) -> StorageResult<Vec<AlertDelivery>> {
+        alerts::list_alert_deliveries(self, filter).await
+    }
+
+    async fn claim_due_alert_deliveries(
+        &self,
+        limit: i64,
+        lease_secs: i64,
+    ) -> StorageResult<Vec<ClaimedAlertDelivery>> {
+        alerts::claim_due_alert_deliveries(self, limit, lease_secs).await
+    }
+
+    async fn complete_alert_delivery(
+        &self,
+        req: CompleteAlertDeliveryRequest,
+    ) -> StorageResult<bool> {
+        alerts::complete_alert_delivery(self, req).await
+    }
+
+    async fn spawn_subtasks(
+        &self,
+        req: SpawnSubtasksRequest,
+    ) -> StorageResult<SpawnSubtasksResult> {
+        mapreduce::spawn_subtasks(self, req).await
+    }
+
+    async fn get_task_attempt(&self, attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
+        logs::get_task_attempt(self, attempt_id).await
+    }
+
+    async fn list_archivable_attempts(
+        &self,
+        finished_before: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskAttempt>> {
+        logs::list_archivable_attempts(self, finished_before, limit).await
+    }
+
+    async fn mark_attempt_logs_archived(
+        &self,
+        attempt_id: Uuid,
+        log_uri: &str,
+    ) -> StorageResult<bool> {
+        logs::mark_attempt_logs_archived(self, attempt_id, log_uri).await
     }
 }

@@ -1,7 +1,7 @@
 //! `schedar worker` subcommand (standalone worker agent).
 
 use anyhow::{Context as _, Result};
-use schedar_worker::{run_worker, WorkerConfig};
+use schedar_worker::{run_worker, WorkerConfig, WorkerTlsConfig};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{normalize_optional_token, parse_executors, parse_tags, WorkerArgs};
@@ -9,6 +9,22 @@ use crate::net::shutdown_signal;
 
 pub async fn run(args: WorkerArgs) -> Result<()> {
     let default_cfg = WorkerConfig::default();
+    let tls_ca = normalize_optional_token(args.tls_ca);
+    let tls_cert = normalize_optional_token(args.tls_cert);
+    let tls_key = normalize_optional_token(args.tls_key);
+    let tls_domain = normalize_optional_token(args.tls_domain);
+    let tls = if tls_ca.is_some() || tls_cert.is_some() || tls_key.is_some() || tls_domain.is_some()
+    {
+        Some(WorkerTlsConfig {
+            ca_cert_path: tls_ca,
+            client_cert_path: tls_cert,
+            client_key_path: tls_key,
+            domain_name: tls_domain,
+        })
+    } else {
+        None
+    };
+
     let cfg = WorkerConfig {
         server_addr: args.server,
         worker_key: args
@@ -19,6 +35,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         tags: parse_tags(args.tags.as_deref()),
         max_slots: args.max_slots,
         auth_token: normalize_optional_token(args.token),
+        tls,
         executors: parse_executors(&args.executors)?,
         shutdown_grace_period_ms: args.shutdown_grace_ms,
         ..default_cfg

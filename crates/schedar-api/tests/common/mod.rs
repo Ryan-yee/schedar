@@ -7,16 +7,17 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_api::SchedulerBridge;
 use schedar_core::{
-    new_id, ClusterStats, Execution, ExecutionStatus, ExecutorType, Job, Namespace, SchedulerNode,
-    TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk,
-    TaskRole, TriggerKind, Worker, WorkerStatus,
+    new_id, ApiKey, AuditLog, ClusterStats, Execution, ExecutionStatus, ExecutorType, Job,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TargetKind, TaskAttempt,
+    TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk, TaskRole, TriggerKind,
+    Worker, WorkerStatus,
 };
 use schedar_storage::{
-    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, StorageError, StorageResult, UpdateJob,
-    UpsertSchedulerNodeRequest,
+    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
+    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageError,
+    StorageResult, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -30,6 +31,9 @@ struct MockData {
     attempts: HashMap<Uuid, TaskAttempt>,
     logs: HashMap<Uuid, Vec<TaskLogChunk>>,
     workers: Vec<Worker>,
+    secrets: HashMap<(Uuid, String), SecretRecord>,
+    api_keys: HashMap<Uuid, (ApiKey, String)>,
+    audit_logs: Vec<AuditLog>,
 }
 
 #[derive(Clone, Default)]
@@ -247,7 +251,7 @@ impl Storage for MockStorage {
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)> {
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         let mut d = self.data.lock().unwrap();
         let job = d.jobs.get(&job_id).cloned().ok_or(StorageError::NotFound {
             entity: "job",
@@ -315,7 +319,7 @@ impl Storage for MockStorage {
         };
         d.executions.insert(exec.id, exec.clone());
         d.tasks.insert(task.id, task.clone());
-        Ok((exec, task))
+        Ok((exec, vec![task]))
     }
 
     async fn get_execution(&self, execution_id: Uuid) -> StorageResult<Option<Execution>> {
@@ -449,6 +453,10 @@ impl Storage for MockStorage {
         Ok(self.data.lock().unwrap().workers.clone())
     }
 
+    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
+        Ok(vec![])
+    }
+
     async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
         Ok(vec![])
     }
@@ -528,6 +536,166 @@ impl Storage for MockStorage {
             online_workers: d.workers.len() as i64,
             ..Default::default()
         })
+    }
+
+    async fn upsert_secret(&self, req: UpsertSecret) -> StorageResult<SecretMetadata> {
+        let mut d = self.data.lock().unwrap();
+        let now = Utc::now();
+        let key = (req.namespace_id, req.name.clone());
+        let id = d
+            .secrets
+            .get(&key)
+            .map(|r| r.metadata.id)
+            .unwrap_or_else(new_id);
+        let created_at = d
+            .secrets
+            .get(&key)
+            .map(|r| r.metadata.created_at)
+            .unwrap_or(now);
+        let metadata = SecretMetadata {
+            id,
+            namespace_id: req.namespace_id,
+            name: req.name,
+            description: req.description,
+            key_version: req.key_version,
+            created_at,
+            updated_at: now,
+        };
+        d.secrets.insert(
+            key,
+            SecretRecord {
+                metadata: metadata.clone(),
+                encrypted_dek: req.encrypted_dek,
+                dek_nonce: req.dek_nonce,
+                ciphertext: req.ciphertext,
+                data_nonce: req.data_nonce,
+            },
+        );
+        Ok(metadata)
+    }
+
+    async fn list_secrets(&self, namespace_id: Option<Uuid>) -> StorageResult<Vec<SecretMetadata>> {
+        let d = self.data.lock().unwrap();
+        Ok(d.secrets
+            .values()
+            .filter(|r| namespace_id.is_none_or(|ns| r.metadata.namespace_id == ns))
+            .map(|r| r.metadata.clone())
+            .collect())
+    }
+
+    async fn delete_secret(&self, namespace_id: Uuid, name: &str) -> StorageResult<bool> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .secrets
+            .remove(&(namespace_id, name.to_string()))
+            .is_some())
+    }
+
+    async fn get_secrets_by_names(
+        &self,
+        namespace_id: Uuid,
+        names: &[String],
+    ) -> StorageResult<Vec<SecretRecord>> {
+        let d = self.data.lock().unwrap();
+        Ok(names
+            .iter()
+            .filter_map(|n| d.secrets.get(&(namespace_id, n.clone())).cloned())
+            .collect())
+    }
+
+    async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {
+        let mut d = self.data.lock().unwrap();
+        if d.api_keys.values().any(|(k, _)| k.name == req.name) {
+            return Err(StorageError::Conflict("api key already exists".into()));
+        }
+        let key = ApiKey {
+            id: new_id(),
+            name: req.name,
+            key_prefix: req.key_prefix,
+            role: req.role,
+            enabled: true,
+            created_by: req.created_by,
+            last_used_at: None,
+            expires_at: req.expires_at,
+            created_at: Utc::now(),
+        };
+        d.api_keys.insert(key.id, (key.clone(), req.key_hash));
+        Ok(key)
+    }
+
+    async fn list_api_keys(&self) -> StorageResult<Vec<ApiKey>> {
+        Ok(self
+            .data
+            .lock()
+            .unwrap()
+            .api_keys
+            .values()
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
+    async fn revoke_api_key(&self, id: Uuid) -> StorageResult<bool> {
+        let mut d = self.data.lock().unwrap();
+        if let Some((key, _)) = d.api_keys.get_mut(&id) {
+            if key.enabled {
+                key.enabled = false;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn authenticate_api_key(&self, key_hash: &str) -> StorageResult<Option<ApiKey>> {
+        let mut d = self.data.lock().unwrap();
+        let now = Utc::now();
+        for (key, hash) in d.api_keys.values_mut() {
+            if hash == key_hash && key.enabled && key.expires_at.is_none_or(|exp| exp > now) {
+                key.last_used_at = Some(now);
+                return Ok(Some(key.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn append_audit_log(&self, req: NewAuditLog) -> StorageResult<AuditLog> {
+        let log = AuditLog {
+            id: new_id(),
+            namespace_id: req.namespace_id,
+            actor: req.actor,
+            role: req.role,
+            action: req.action,
+            resource_type: req.resource_type,
+            resource_id: req.resource_id,
+            detail_json: req.detail_json,
+            created_at: Utc::now(),
+        };
+        self.data.lock().unwrap().audit_logs.push(log.clone());
+        Ok(log)
+    }
+
+    async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
+        let d = self.data.lock().unwrap();
+        let mut out: Vec<AuditLog> = d
+            .audit_logs
+            .iter()
+            .filter(|l| {
+                filter
+                    .namespace_id
+                    .is_none_or(|ns| l.namespace_id == Some(ns))
+            })
+            .filter(|l| filter.action.as_ref().is_none_or(|a| &l.action == a))
+            .filter(|l| {
+                filter
+                    .resource_type
+                    .as_ref()
+                    .is_none_or(|rt| &l.resource_type == rt)
+            })
+            .cloned()
+            .collect();
+        out.reverse();
+        Ok(out)
     }
 }
 

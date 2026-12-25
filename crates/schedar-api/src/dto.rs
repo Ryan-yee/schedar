@@ -2,8 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job, LogStream,
-    MisfirePolicy, Namespace, ScheduleKind, TaskAttempt, TaskInstance, Worker,
+    AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus, AlertEventKind, ApiKey,
+    AuditLog, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job,
+    LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SecretMetadata, TaskAttempt,
+    TaskInstance, Worker,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -316,3 +318,99 @@ pub type JobListResponse = ListResponse<Job>;
 pub type ExecutionListResponse = ListResponse<Execution>;
 pub type WorkerListResponse = ListResponse<Worker>;
 pub type LogListResponse = ListResponse<LogChunkDto>;
+pub type SecretListResponse = ListResponse<SecretMetadata>;
+pub type ApiKeyListResponse = ListResponse<ApiKey>;
+pub type AuditLogListResponse = ListResponse<AuditLog>;
+pub type AlertChannelListResponse = ListResponse<AlertChannel>;
+pub type AlertDeliveryListResponse = ListResponse<AlertDelivery>;
+
+fn default_alert_retries() -> i32 {
+    3
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateAlertChannelRequest {
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    pub name: String,
+    pub kind: AlertChannelKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub events: Vec<AlertEventKind>,
+    pub config_json: serde_json::Value,
+    #[serde(default = "default_alert_retries")]
+    pub max_retries: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateAlertChannelRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<AlertChannelKind>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub events: Option<Vec<AlertEventKind>>,
+    #[serde(default)]
+    pub config_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub max_retries: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TestAlertChannelResponse {
+    pub delivered: bool,
+    pub http_status: Option<i32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct AlertDeliveryQuery {
+    pub namespace: Option<String>,
+    pub channel_id: Option<Uuid>,
+    pub status: Option<AlertDeliveryStatus>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AuthMeResponse {
+    pub actor: String,
+    pub role: Role,
+    pub auth_enabled: bool,
+    pub secrets_enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpsertSecretRequest {
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiKeyResponse {
+    pub api_key: ApiKey,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct AuditLogQuery {
+    pub namespace: Option<String>,
+    pub action: Option<String>,
+    pub resource_type: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}

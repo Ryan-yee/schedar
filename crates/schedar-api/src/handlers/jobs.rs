@@ -2,17 +2,18 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use schedar_core::{
-    compute_initial_next_fire_at, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
-    DEFAULT_WORKER_GROUP,
+    compute_initial_next_fire_at, generate_traceparent, Execution, Job, ScheduleKind,
+    DEFAULT_NAMESPACE, DEFAULT_WORKER_GROUP,
 };
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
 use uuid::Uuid;
 
 use super::namespaces::resolve_namespace_for_write;
+use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateJobRequest, JobListResponse, ListResponse, NamespaceQuery, TriggerJobRequest,
     UpdateJobRequest,
@@ -29,6 +30,7 @@ use crate::state::AppState;
 )]
 pub async fn list_jobs(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<Job>>> {
     let namespace_id = match query.namespace.as_deref().map(str::trim) {
@@ -61,6 +63,7 @@ pub async fn list_jobs(
 )]
 pub async fn create_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Json(req): Json<CreateJobRequest>,
 ) -> ApiResult<(StatusCode, Json<Job>)> {
     let name = req.name.trim();
@@ -71,6 +74,9 @@ pub async fn create_job(
         Some(req.max_attempts),
         Some(req.timeout_ms),
         Some(req.retry_backoff_ms),
+        Some(req.misfire_grace_ms),
+        Some(req.max_misfire_catchup),
+        Some(req.shard_total),
     )?;
 
     let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
@@ -120,6 +126,17 @@ pub async fn create_job(
         })
         .await?;
 
+    record_audit(
+        &state,
+        &principal,
+        Some(job.namespace_id),
+        "job.create",
+        "job",
+        Some(job.id.to_string()),
+        serde_json::json!({ "name": job.name, "dispatch_mode": job.dispatch_mode, "executor_type": job.executor_type }),
+    )
+    .await;
+
     Ok((StatusCode::CREATED, Json(job)))
 }
 
@@ -133,7 +150,11 @@ pub async fn create_job(
         (status = 404, description = "Job not found")
     )
 )]
-pub async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<Json<Job>> {
+pub async fn get_job(
+    State(state): State<AppState>,
+    _principal: RequireViewer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Job>> {
     let job = state
         .storage
         .get_job(id)
@@ -155,6 +176,7 @@ pub async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> Api
 )]
 pub async fn update_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateJobRequest>,
 ) -> ApiResult<Json<Job>> {
@@ -164,7 +186,14 @@ pub async fn update_job(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
 
-    validate_job_limits(req.max_attempts, req.timeout_ms, req.retry_backoff_ms)?;
+    validate_job_limits(
+        req.max_attempts,
+        req.timeout_ms,
+        req.retry_backoff_ms,
+        req.misfire_grace_ms,
+        req.max_misfire_catchup,
+        req.shard_total,
+    )?;
 
     let next_fire_at_update = compute_updated_next_fire_at(&existing, &req)?;
     let cron_expr_update = req
@@ -205,6 +234,17 @@ pub async fn update_job(
         )
         .await?;
 
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.update",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
+
     Ok(Json(updated))
 }
 
@@ -220,12 +260,23 @@ pub async fn update_job(
 )]
 pub async fn delete_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let deleted = state.storage.delete_job(id).await?;
     if !deleted {
         return Err(ApiError::not_found(format!("job `{id}` not found")));
     }
+    record_audit(
+        &state,
+        &principal,
+        None,
+        "job.delete",
+        "job",
+        Some(id.to_string()),
+        serde_json::json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -241,6 +292,7 @@ pub async fn delete_job(
 )]
 pub async fn enable_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
     let existing = state
@@ -264,6 +316,16 @@ pub async fn enable_job(
         .storage
         .set_job_enabled(id, true, next_fire_at)
         .await?;
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.enable",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -279,9 +341,20 @@ pub async fn enable_job(
 )]
 pub async fn disable_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
     let updated = state.storage.set_job_enabled(id, false, None).await?;
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.disable",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -298,7 +371,9 @@ pub async fn disable_job(
 )]
 pub async fn trigger_job(
     State(state): State<AppState>,
+    RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Execution>)> {
     let req: TriggerJobRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -311,11 +386,34 @@ pub async fn trigger_job(
             .map_err(|err| ApiError::bad_request(format!("invalid trigger payload: {err}")))?
     };
 
-    let (execution, _task) = state
+    let traceparent = req
+        .traceparent
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(generate_traceparent);
+
+    let (execution, _tasks) = state
         .storage
-        .trigger_job_manual(id, req.params, req.traceparent)
+        .trigger_job_manual(id, req.params, Some(traceparent))
         .await?;
     state.bridge.notify_task_ready();
+    record_audit(
+        &state,
+        &principal,
+        Some(execution.namespace_id),
+        "job.trigger",
+        "execution",
+        Some(execution.id.to_string()),
+        serde_json::json!({ "job_id": id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(execution)))
 }
 
@@ -323,6 +421,9 @@ fn validate_job_limits(
     max_attempts: Option<i32>,
     timeout_ms: Option<i64>,
     retry_backoff_ms: Option<i64>,
+    misfire_grace_ms: Option<i32>,
+    max_misfire_catchup: Option<i32>,
+    shard_total: Option<i32>,
 ) -> ApiResult<()> {
     if let Some(attempts) = max_attempts {
         if attempts < 1 {
@@ -337,6 +438,21 @@ fn validate_job_limits(
     if let Some(backoff) = retry_backoff_ms {
         if backoff < 0 {
             return Err(ApiError::bad_request("retry_backoff_ms must be >= 0"));
+        }
+    }
+    if let Some(grace) = misfire_grace_ms {
+        if grace < 0 {
+            return Err(ApiError::bad_request("misfire_grace_ms must be >= 0"));
+        }
+    }
+    if let Some(catchup) = max_misfire_catchup {
+        if catchup < 1 {
+            return Err(ApiError::bad_request("max_misfire_catchup must be >= 1"));
+        }
+    }
+    if let Some(shards) = shard_total {
+        if shards < 1 {
+            return Err(ApiError::bad_request("shard_total must be >= 1"));
         }
     }
     Ok(())

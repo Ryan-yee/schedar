@@ -392,6 +392,14 @@ export function ExecutionDrawer({
                 <div className="meta-label">Duration</div>
                 <div className="meta-val mono">{formatDuration(exec.started_at, exec.finished_at)}</div>
               </div>
+              {exec.traceparent ? (
+                <div className="meta-box" style={{ gridColumn: '1 / -1' }}>
+                  <div className="meta-label">Traceparent</div>
+                  <div className="meta-val mono" style={{ fontSize: '0.78rem', wordBreak: 'break-all' }}>
+                    {exec.traceparent}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -420,6 +428,21 @@ export function ExecutionDrawer({
                   <div className="task-card-sub">
                     <span>executor: {task.executor_type}</span>
                     <span>group: {task.target_group}</span>
+                    {task.task_role && task.task_role !== 'normal' && task.task_role !== 'shard' && task.task_role !== 'broadcast' ? (
+                      <span className="chip chip-muted">{task.task_role}</span>
+                    ) : null}
+                    {task.task_role === 'shard' ? (
+                      <span>
+                        shard {task.shard_index + 1}/{task.shard_total}
+                      </span>
+                    ) : null}
+                    {task.task_role === 'broadcast' && task.pinned_worker_id ? (
+                      <span>
+                        worker:{' '}
+                        {workers.find((w) => w.id === task.pinned_worker_id)?.worker_key ??
+                          shortId(task.pinned_worker_id)}
+                      </span>
+                    ) : null}
                     <span>
                       attempts: {task.attempt_count} / {task.max_attempts}
                     </span>
@@ -481,8 +504,17 @@ export function ExecutionDrawer({
                   <span className="mono">
                     {formatBytes(selectedAttempt.log_bytes)}
                     {selectedAttempt.log_truncated ? ' (truncated)' : ''}
+                    {selectedAttempt.log_uri ? ' · Archived' : ''}
                   </span>
                 </span>
+                {selectedAttempt.output_json !== undefined && selectedAttempt.output_json !== null ? (
+                  <div style={{ width: '100%' }}>
+                    <span className="muted-text">Output: </span>
+                    <pre className="mono" style={{ margin: '4px 0 0', fontSize: '0.75rem', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                      {JSON.stringify(selectedAttempt.output_json, null, 2)}
+                    </pre>
+                  </div>
+                ) : null}
                 {selectedAttempt.error_message ? (
                   <div className="text-danger" style={{ width: '100%', wordBreak: 'break-word' }}>
                     {selectedAttempt.error_code ? `[${selectedAttempt.error_code}] ` : ''}

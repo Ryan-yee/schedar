@@ -5,6 +5,44 @@ All notable changes to **Schedar** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Broadcast & static shard dispatch**:
+  - `dispatch_mode = "shard"` expands jobs into `shard_total` independent `task_instances` with `SCHEDAR_SHARD_INDEX` / `SCHEDAR_SHARD_TOTAL` (and default `X-Schedar-Shard-Index` / `X-Schedar-Shard-Total` HTTP headers).
+  - `dispatch_mode = "broadcast"` fans out pinned `task_instances` to every fresh, online matching worker in the target group/tags (failing immediately with `NO_ELIGIBLE_WORKERS` when none match).
+- **Full misfire & concurrency policies**:
+  - `plan_schedule_fire` in `schedar-core` implements `ignore`, `fire_once`, and capped `fire_all` misfire catch-up with `misfire_grace_ms` and `max_misfire_catchup`.
+  - Concurrency policies now enforce `allow`, `forbid`, `replace` (cancels active executions with `CancelReason::ConcurrencyReplaced` and fires the latest slot), and `queue` (FIFO promotion of blocked executions on terminal transition, serialized via advisory locks on PostgreSQL).
+- **Production HA & cross-node coordination**:
+  - Backend-agnostic `Storage::subscribe_events` / `StorageEvent` abstraction backed by PostgreSQL `LISTEN/NOTIFY` (`schedar_task_ready`, `schedar_cancel_task`) with reconnect backoff and clean shutdown.
+  - `run_event_listener_loop` in `schedar-scheduler` waking local dispatchers and forwarding cross-node `CancelTask` frames (`user_canceled`, `concurrency_replaced`).
+  - Stale worker offline sweeper (`Storage::mark_stale_workers_offline`) wired into the reaper loop to transition silent `online`/`draining` workers to `offline` and clear `used_slots`.
+  - PostgreSQL storage integration test suite (`crates/schedar-storage/tests/postgres_store.rs`) enabled in GitHub Actions CI.
+- **Security, secrets & governance**:
+  - AES-256-GCM envelope-encrypted `secrets` table (`migrations/*/0002_security_and_governance.sql`), `MasterKey` parser/zeroizer in `schedar-core`, Secret CRUD API/UI/`schedarctl secrets`, and dispatcher decryption into `DispatchTask.resolved_secrets` with worker log redaction.
+  - Optional control-plane authentication (`--admin-token` / `--auth-enabled`), SHA-256-hashed `sk_schedar_...` API keys, and `viewer`/`operator`/`admin` RBAC extractors across `/api/v1/*`.
+  - Immutable `audit_logs` recording mutating control-plane operations (`GET /api/v1/audit-logs`).
+  - Server and worker gRPC TLS / mTLS support powered by `rustls` (`ring`) and `tokio-rustls` (`--grpc-tls-cert`/`--grpc-tls-key`/`--grpc-client-ca`, `--tls-ca`/`--tls-cert`/`--tls-key`/`--tls-domain`).
+- **Execution event alerts**:
+  - Added `alert_channels` and `alert_deliveries` schema (`migrations/*/0003_alerts_and_observability.sql`) with transactional outbox enqueueing on `execution_failed`, `execution_timed_out`, and `retry_exhausted`.
+  - Built pure template renderers and signing helpers in `schedar-core/src/alerts.rs` for `webhook` (`X-Schedar-Signature-256` HMAC-SHA256), `feishu` (interactive card + sign), `slack` (Block Kit), and `dingtalk` (Markdown + sign).
+  - Background outbox dispatcher in `schedar-scheduler/src/alerts.rs` with lease recovery and exponential backoff retries, plus REST API (`/api/v1/alerts/*`), `schedarctl alerts`, and Web UI `AlertsView`.
+- **Extended executors (`grpc`, `docker`, `k8s_job`)**:
+  - `grpc` executor supporting `json`, `raw_base64`, and `health` codecs with TLS/mTLS and W3C `traceparent` metadata propagation.
+  - `docker` executor running `docker run --rm` with secret-safe `-e KEY` env passing, stdout marker scanning, and container stop/cleanup on cancel/timeout.
+  - `k8s_job` executor managing `batch/v1` Jobs via Kubernetes REST API with pod log fetching and background deletion on cancel/timeout.
+- **Dynamic MapReduce**:
+  - Enabled `dispatch_mode = "map_reduce"` creating an initial `map_root` task.
+  - Implemented fenced, idempotent `SpawnSubtasks` / `SpawnSubtasksAck` over gRPC (`batch_id` deduplication, 1000-subtask cap), `::schedar:spawn::` / `::schedar:output::` stdout markers, declarative output JSON spawning, and automatic `reduce` fan-in aggregation.
+- **Observability & cold log archiving**:
+  - W3C `traceparent` generation/parsing in `schedar-core/src/trace.rs` propagated across API triggers, scheduled fires, worker env vars, and outbound HTTP/gRPC calls.
+  - Lightweight OTLP/HTTP JSON trace exporter (`--otlp-endpoint`, `--otlp-service-name`) implemented as a `tracing_subscriber::Layer`.
+  - Pluggable `LogArchiveStore` supporting `file://` and `s3://` (AWS SigV4) NDJSON archives, background archiver loop (`--log-archive-*`), and transparent API/SSE read-back after `task_log_chunks` cleanup.
+- **API & embedded UI support**:
+  - Validation for `misfire_grace_ms`, `max_misfire_catchup`, and `shard_total`.
+  - Updated `JobModal`, `JobsView`, `ExecutionDrawer`, and added `AlertsView` covering extended executors, `map_reduce`, `traceparent`, archived log indicators, `output_json` display, and alert channels/deliveries.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

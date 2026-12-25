@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use reqwest::Client;
 use schedar_api::{build_router, AppState, SchedulerBridge};
-use schedar_core::{ExecutorType, TaskAttemptStatus, TaskLogChunk};
+use schedar_core::{ExecutorType, MasterKey, TaskAttemptStatus, TaskLogChunk};
 use schedar_scheduler::{SchedulerConfig, SchedulerHandle, SchedulerService};
 use schedar_storage::CancelAffectedTask;
 use schedar_worker::{WorkerAgent, WorkerConfig};
@@ -110,12 +110,14 @@ impl E2eHarness {
         let http_addr = http_listener.local_addr().expect("http local_addr");
         let grpc_addr = grpc_listener.local_addr().expect("grpc local_addr");
 
+        let master_key = Arc::new(MasterKey::generate().expect("generate master key"));
         let sched_cfg = SchedulerConfig {
             scheduler_id: "e2e-scheduler".to_string(),
             advertise_addr: grpc_addr.to_string(),
             trigger_poll_interval: Duration::from_millis(100),
             dispatch_poll_interval: Duration::from_millis(100),
             reaper_interval: Duration::from_millis(500),
+            secret_master_key: Some(Arc::clone(&master_key)),
             ..Default::default()
         };
 
@@ -124,7 +126,9 @@ impl E2eHarness {
         let grpc_service = scheduler.grpc_service();
 
         let bridge: Arc<dyn SchedulerBridge> = Arc::new(E2eBridge(handle));
-        let app = build_router(AppState::new(Arc::clone(&storage), bridge));
+        let app = build_router(
+            AppState::new(Arc::clone(&storage), bridge).with_secret_master_key(Some(master_key)),
+        );
 
         let server_shutdown = CancellationToken::new();
         let worker_shutdown = CancellationToken::new();
@@ -426,6 +430,182 @@ async fn standalone_full_lifecycle_e2e() {
         .wait_for_execution_status(&sleep_exec_id, "canceled")
         .await;
 
-    // 7. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
+    // 7. Create and execute a static shard job (shard_total = 3) and verify all shard outputs.
+    let (shard_status, shard_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            json!({
+                "name": "e2e-shard",
+                "schedule_kind": "none",
+                "dispatch_mode": "shard",
+                "shard_total": 3,
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": r#"echo "shard-$SCHEDAR_SHARD_INDEX/$SCHEDAR_SHARD_TOTAL""#
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        shard_status,
+        reqwest::StatusCode::CREATED,
+        "create shard job: {shard_job}"
+    );
+    let shard_job_id = shard_job["id"].as_str().expect("shard job id").to_string();
+    let shard_exec_id = harness.trigger_job(&shard_job_id).await;
+    let shard_detail = harness
+        .wait_for_execution_status(&shard_exec_id, "succeeded")
+        .await;
+
+    let shard_tasks = shard_detail["tasks"].as_array().expect("shard tasks array");
+    assert_eq!(shard_tasks.len(), 3, "expected 3 shard tasks");
+    let shard_attempts = shard_detail["attempts"]
+        .as_array()
+        .expect("shard attempts array");
+    assert_eq!(shard_attempts.len(), 3, "expected 3 shard attempts");
+
+    let mut seen_outputs = Vec::new();
+    for att in shard_attempts {
+        let aid = att["id"].as_str().expect("shard attempt id");
+        let logs = harness
+            .get_json(&format!("/api/v1/attempts/{aid}/logs"))
+            .await;
+        let text = logs["items"]
+            .as_array()
+            .expect("shard logs items")
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        seen_outputs.push(text.trim().to_string());
+    }
+    seen_outputs.sort();
+    assert_eq!(seen_outputs, vec!["shard-0/3", "shard-1/3", "shard-2/3"]);
+
+    // 8. End-to-end envelope-encrypted secret injection and worker log redaction.
+    let secret_val = "s3cr3t-e2e-token-98765";
+    let (sec_status, sec_body) = harness
+        .post_json(
+            "/api/v1/secrets",
+            json!({
+                "name": "E2E_SECRET",
+                "value": secret_val,
+                "description": "e2e secret"
+            }),
+        )
+        .await;
+    assert_eq!(
+        sec_status,
+        reqwest::StatusCode::CREATED,
+        "create secret: {sec_body}"
+    );
+    assert!(!sec_body.to_string().contains(secret_val));
+
+    let (sec_job_status, sec_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            json!({
+                "name": "e2e-secret-job",
+                "schedule_kind": "none",
+                "secret_refs": ["E2E_SECRET"],
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": r#"echo "val=$E2E_SECRET""#
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        sec_job_status,
+        reqwest::StatusCode::CREATED,
+        "create secret job: {sec_job}"
+    );
+    let sec_job_id = sec_job["id"].as_str().expect("secret job id").to_string();
+    let sec_exec_id = harness.trigger_job(&sec_job_id).await;
+    let sec_detail = harness
+        .wait_for_execution_status(&sec_exec_id, "succeeded")
+        .await;
+    let sec_attempt_id = sec_detail["attempts"][0]["id"]
+        .as_str()
+        .expect("secret attempt id");
+    let sec_logs = harness
+        .get_json(&format!("/api/v1/attempts/{sec_attempt_id}/logs"))
+        .await;
+    let sec_log_text = sec_logs["items"]
+        .as_array()
+        .expect("secret logs array")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        !sec_log_text.contains(secret_val),
+        "secret leaked into logs: {sec_log_text:?}"
+    );
+    assert!(
+        sec_log_text.contains("val=***REDACTED***"),
+        "expected redacted secret output, got: {sec_log_text:?}"
+    );
+
+    // 8b. Dynamic MapReduce: map_root spawns 3 subtasks via ::schedar:spawn:: -> reduce sums outputs.
+    let (mr_job_status, mr_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            serde_json::json!({
+                "namespace": "default",
+                "name": "e2e-mapreduce",
+                "enabled": true,
+                "schedule_kind": "none",
+                "dispatch_mode": "map_reduce",
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": "echo '::schedar:spawn::{\"batch_id\":\"e2e-b1\",\"subtasks\":[{\"node_key\":\"m0\",\"params\":{\"n\":2},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":2}\"}},{\"node_key\":\"m1\",\"params\":{\"n\":3},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":3}\"}},{\"node_key\":\"m2\",\"params\":{\"n\":5},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":5}\"}}]}'; echo '::schedar:output::{\"spawned\":3}'",
+                    "reduce_config": {
+                        "script": "echo \"reduced_params=$SCHEDAR_PARAMS_JSON\""
+                    }
+                },
+                "target_group": "default",
+                "timeout_ms": 15000,
+                "max_attempts": 1
+            }),
+        )
+        .await;
+    assert_eq!(
+        mr_job_status,
+        reqwest::StatusCode::CREATED,
+        "create map_reduce job: {mr_job}"
+    );
+    let mr_job_id = mr_job["id"].as_str().expect("mr job id").to_string();
+    let mr_exec_id = harness.trigger_job(&mr_job_id).await;
+    let mr_detail = harness
+        .wait_for_execution_status(&mr_exec_id, "succeeded")
+        .await;
+    let mr_tasks = mr_detail["tasks"].as_array().expect("mr tasks array");
+    assert_eq!(
+        mr_tasks.len(),
+        5,
+        "expected map_root + 3 subtasks + reduce, got: {mr_tasks:?}"
+    );
+    assert!(mr_tasks.iter().any(|t| t["task_role"] == "map_root"));
+    assert_eq!(
+        mr_tasks
+            .iter()
+            .filter(|t| t["task_role"] == "map_subtask")
+            .count(),
+        3
+    );
+    let reduce_task = mr_tasks
+        .iter()
+        .find(|t| t["task_role"] == "reduce")
+        .expect("reduce task");
+    assert_eq!(
+        reduce_task["params_json"]["subtask_results"]
+            .as_array()
+            .expect("subtask_results")
+            .len(),
+        3
+    );
+
+    // 9. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
     harness.shutdown().await;
 }

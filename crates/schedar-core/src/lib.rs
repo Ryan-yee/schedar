@@ -1,19 +1,31 @@
 //! Core domain models, state machines, retry backoff, and schedule calculations for Schedar.
 
+pub mod alerts;
 pub mod constants;
+pub mod crypto;
 pub mod error;
 pub mod models;
 pub mod retry;
 pub mod schedule;
 pub mod state;
+pub mod trace;
 
+pub use alerts::{
+    prepare_alert_request, redact_alert_channel_config, AlertEventPayload, PreparedAlertRequest,
+};
 pub use constants::*;
+pub use crypto::{
+    constant_time_eq, decrypt_secret, encrypt_secret, generate_api_key, hash_token, secret_aad,
+    EnvelopeCiphertext, MasterKey,
+};
 pub use error::CoreError;
 pub use models::*;
 pub use retry::{compute_retry_backoff_ms, compute_retry_ready_at};
 pub use schedule::{
-    compute_initial_next_fire_at, next_fire_time, parse_timezone, validate_cron_expr,
+    compute_initial_next_fire_at, next_fire_time, parse_timezone, plan_schedule_fire,
+    validate_cron_expr, MisfirePlan,
 };
+pub use trace::{child_traceparent, generate_traceparent, parse_traceparent, TraceContext};
 pub use uuid::Uuid;
 
 /// Generates a time-ordered UUIDv7 primary key.

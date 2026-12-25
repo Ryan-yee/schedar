@@ -4,8 +4,10 @@ pub mod config;
 pub mod error;
 pub mod executors;
 pub mod log_buffer;
+pub(crate) mod markers;
 pub mod runtime;
+mod tls;
 
-pub use config::WorkerConfig;
+pub use config::{WorkerConfig, WorkerTlsConfig};
 pub use error::WorkerError;
 pub use runtime::{run_worker, WorkerAgent};

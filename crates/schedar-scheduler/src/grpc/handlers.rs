@@ -6,7 +6,10 @@ use schedar_core::{
     WorkerStatus, CANCEL_GRACE_PERIOD_MS,
 };
 use schedar_proto::v1;
-use schedar_storage::{CompleteTaskRequest, NewLogChunk, RegisterWorkerRequest, Storage};
+use schedar_storage::{
+    CompleteTaskRequest, NewLogChunk, RegisterWorkerRequest, SpawnSubtasksRequest, Storage,
+    SubtaskSpecInput,
+};
 use uuid::Uuid;
 
 use crate::grpc::GrpcConfig;
@@ -422,6 +425,8 @@ pub(crate) async fn handle_task_completed(
             hub.publish_task_done(attempt_id, status).await;
             if res.task_status == TaskInstanceStatus::RetryWait
                 || res.task_status == TaskInstanceStatus::Ready
+                || res.spawned_reduce
+                || res.execution_status.is_terminal()
             {
                 hub.notify_task_ready();
             }
@@ -472,4 +477,140 @@ pub(crate) async fn handle_drain(
         v1::scheduler_message::Payload::DrainAck(v1::DrainAck { accepted: true }),
     )
     .await;
+}
+
+pub(crate) async fn handle_spawn_subtasks(
+    storage: &dyn Storage,
+    hub: &ControlHub,
+    tx: &WorkerOutbound,
+    worker_id: Uuid,
+    spawn: v1::SpawnSubtasks,
+) {
+    let batch_id = spawn.batch_id.clone();
+    let Some((parent_task_instance_id, parent_attempt_id)) =
+        parse_task_attempt_ids(&spawn.parent_task_instance_id, &spawn.parent_attempt_id)
+    else {
+        let _ = send_reply(
+            tx,
+            v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
+                batch_id,
+                accepted: false,
+                error_message: "invalid parent task or attempt UUID".to_string(),
+                created_task_instance_ids: Vec::new(),
+            }),
+        )
+        .await;
+        return;
+    };
+
+    let mut subtasks = Vec::with_capacity(spawn.subtasks.len());
+    for spec in spawn.subtasks {
+        let params_json = if spec.params_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(&spec.params_json) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = send_reply(
+                        tx,
+                        v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
+                            batch_id,
+                            accepted: false,
+                            error_message: format!(
+                                "invalid params_json for subtask `{}`: {err}",
+                                spec.node_key
+                            ),
+                            created_task_instance_ids: Vec::new(),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        let executor_config = if spec.executor_config_json.trim().is_empty() {
+            None
+        } else {
+            match serde_json::from_str(&spec.executor_config_json) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    let _ = send_reply(
+                        tx,
+                        v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
+                            batch_id,
+                            accepted: false,
+                            error_message: format!(
+                                "invalid executor_config_json for subtask `{}`: {err}",
+                                spec.node_key
+                            ),
+                            created_task_instance_ids: Vec::new(),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        subtasks.push(SubtaskSpecInput {
+            node_key: spec.node_key,
+            params_json,
+            executor_config,
+            priority: (spec.priority != 0).then_some(spec.priority),
+        });
+    }
+
+    match storage
+        .spawn_subtasks(SpawnSubtasksRequest {
+            parent_task_instance_id,
+            parent_attempt_id,
+            batch_id: batch_id.clone(),
+            subtasks,
+        })
+        .await
+    {
+        Ok(res) => {
+            tracing::info!(
+                worker_id = %worker_id,
+                parent_task_instance_id = %parent_task_instance_id,
+                batch_id = %batch_id,
+                count = res.created_task_instance_ids.len(),
+                deduplicated = res.deduplicated,
+                "spawned dynamic MapReduce subtasks"
+            );
+            hub.notify_task_ready();
+            let _ = send_reply(
+                tx,
+                v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
+                    batch_id,
+                    accepted: true,
+                    error_message: String::new(),
+                    created_task_instance_ids: res
+                        .created_task_instance_ids
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect(),
+                }),
+            )
+            .await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                worker_id = %worker_id,
+                parent_task_instance_id = %parent_task_instance_id,
+                batch_id = %batch_id,
+                error = %err,
+                "failed to spawn MapReduce subtasks"
+            );
+            let _ = send_reply(
+                tx,
+                v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
+                    batch_id,
+                    accepted: false,
+                    error_message: err.to_string(),
+                    created_task_instance_ids: Vec::new(),
+                }),
+            )
+            .await;
+        }
+    }
 }

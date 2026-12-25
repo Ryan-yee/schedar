@@ -54,12 +54,46 @@ schedar worker \
   --group default \
   --tags linux,general \
   --max-slots 8 \
-  --executors shell,http \
+  --executors shell,http,grpc \
   --shutdown-grace-ms 30000 \
   --token "$SCHEDAR_WORKER_TOKEN"
 ```
 
-All flags support equivalent environment variables (`SCHEDAR_DATABASE_URL`, `SCHEDAR_HTTP_ADDR`, `SCHEDAR_GRPC_ADDR`, `SCHEDAR_ADVERTISE_ADDR`, `SCHEDAR_SCHEDULER_ID`, `SCHEDAR_WORKER_TOKEN`, `SCHEDAR_SERVER`, `SCHEDAR_WORKER_KEY`, `SCHEDAR_WORKER_GROUP`, `SCHEDAR_WORKER_TAGS`, `SCHEDAR_MAX_SLOTS`, `SCHEDAR_WORKER_EXECUTORS`, `SCHEDAR_SHUTDOWN_GRACE_MS`, and `RUST_LOG`).
+Optional executors `docker` and `k8s_job` can be enabled explicitly via `--executors shell,http,grpc,docker,k8s_job`.
+
+All flags support equivalent environment variables (`SCHEDAR_DATABASE_URL`, `SCHEDAR_HTTP_ADDR`, `SCHEDAR_GRPC_ADDR`, `SCHEDAR_ADVERTISE_ADDR`, `SCHEDAR_SCHEDULER_ID`, `SCHEDAR_WORKER_TOKEN`, `SCHEDAR_SECRET_MASTER_KEY`, `SCHEDAR_ADMIN_TOKEN`, `SCHEDAR_AUTH_ENABLED`, `SCHEDAR_GRPC_TLS_CERT`, `SCHEDAR_GRPC_TLS_KEY`, `SCHEDAR_GRPC_CLIENT_CA`, `SCHEDAR_SERVER`, `SCHEDAR_WORKER_KEY`, `SCHEDAR_WORKER_GROUP`, `SCHEDAR_WORKER_TAGS`, `SCHEDAR_MAX_SLOTS`, `SCHEDAR_WORKER_EXECUTORS`, `SCHEDAR_SHUTDOWN_GRACE_MS`, `SCHEDAR_TLS_CA`, `SCHEDAR_TLS_CERT`, `SCHEDAR_TLS_KEY`, `SCHEDAR_TLS_DOMAIN`, and `RUST_LOG`).
+
+---
+
+## Security & Governance
+
+### Envelope-Encrypted Secrets
+Provide a 32-byte master key encoded as 64-char hex or Base64 via `--secret-master-key` (`SCHEDAR_SECRET_MASTER_KEY`). Secrets are encrypted per namespace using AES-256-GCM envelope encryption with per-secret DEKs bound to `{namespace_id}:{name}` AAD. The dispatcher decrypts referenced `secret_refs` in memory at dispatch time, injects them into worker execution environments, and redacts raw and Base64 values from logs.
+
+### Control-Plane Auth, RBAC & Audit Logs
+Authentication is disabled by default for zero-config local evaluation. Enable it by setting `--admin-token` (`SCHEDAR_ADMIN_TOKEN`) or `--auth-enabled`:
+- `viewer`: read jobs, executions, logs, workers, namespaces, and secret metadata.
+- `operator`: `viewer` permissions plus manual job trigger and execution cancel.
+- `admin`: full access including job/namespace/secret CRUD, API key management, and audit logs.
+
+Use `/api/v1/api-keys` to mint SHA-256-hashed `sk_schedar_...` API keys for automation and the Web UI. All mutating actions are persisted in `audit_logs` (`GET /api/v1/audit-logs`).
+
+### Worker gRPC TLS & mTLS
+Enable TLS or mutual TLS between `schedar server` and `schedar worker`:
+```bash
+schedar server \
+  --grpc-tls-cert /etc/schedar/server.crt \
+  --grpc-tls-key /etc/schedar/server.key \
+  --grpc-client-ca /etc/schedar/ca.crt \
+  --secret-master-key "$SCHEDAR_SECRET_MASTER_KEY" \
+  --admin-token "$SCHEDAR_ADMIN_TOKEN"
+
+schedar worker \
+  --server https://10.0.0.10:50051 \
+  --tls-ca /etc/schedar/ca.crt \
+  --tls-cert /etc/schedar/worker.crt \
+  --tls-key /etc/schedar/worker.key
+```
 
 ---
 
@@ -104,6 +138,15 @@ Key REST API routes under `/api/v1`:
 - `GET /executions`, `GET /executions/:id`, `POST /executions/:id/cancel`
 - `GET /attempts/:id/logs`, `GET /attempts/:id/logs/stream` (SSE)
 - `GET /workers`
+- `GET/POST /alerts/channels`, `PUT/DELETE /alerts/channels/:id`, `POST /alerts/channels/:id/test`, `GET /alerts/deliveries`
+- `GET/POST /secrets`, `DELETE /secrets/:name`, `GET/POST /api-keys`, `DELETE /api-keys/:id`, `GET /audit-logs`
+
+### Tracing & Cold Log Archiving Flags
+- `--otlp-endpoint` (`SCHEDAR_OTLP_ENDPOINT`): Export tracing spans over OTLP/HTTP JSON (`/v1/traces`).
+- `--otlp-service-name` (`SCHEDAR_OTLP_SERVICE_NAME`, default `schedar`): Resource `service.name` attached to exported spans.
+- `--log-archive-uri` (`SCHEDAR_LOG_ARCHIVE_URI`): Cold archive destination (`file:///path` or `s3://bucket/prefix`).
+- `--log-archive-s3-endpoint`, `--log-archive-s3-region`, `--log-archive-s3-access-key`, `--log-archive-s3-secret-key`: S3-compatible object storage settings (AWS SigV4 signed).
+- `--log-archive-after-secs` (`SCHEDAR_LOG_ARCHIVE_AFTER_SECS`, default `3600`): Minimum age after attempt finish before archiving logs.
 
 ---
 
@@ -121,4 +164,7 @@ schedarctl executions get <execution-id>
 schedarctl executions cancel <execution-id>
 schedarctl logs <attempt-id> --follow
 schedarctl workers list
+schedarctl alerts list
+schedarctl alerts create ops-hook --kind feishu --url https://open.feishu.cn/open-apis/bot/v2/hook/...
+schedarctl alerts deliveries
 ```
