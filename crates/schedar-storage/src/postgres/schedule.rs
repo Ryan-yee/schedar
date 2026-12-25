@@ -13,7 +13,9 @@ use super::rows::{row_to_execution, row_to_job, row_to_task_instance, row_to_wor
 use super::PostgresStore;
 use crate::common::{parse_enum, tags_match};
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{CancelAffectedTask, ClaimedJob, FireScheduleRequest, FireScheduleResult};
+use crate::traits::{
+    CancelAffectedTask, CancelNotifyReason, ClaimedJob, FireScheduleRequest, FireScheduleResult,
+};
 
 const NO_ELIGIBLE_WORKERS_MSG: &str = "no online workers matched broadcast target";
 
@@ -456,7 +458,12 @@ pub(super) async fn fire_job_schedule(
             .await?;
 
             for active_id in active_ids {
-                let mut affected = cancel_execution_tx(&mut tx, active_id).await?;
+                let mut affected = cancel_execution_tx(
+                    &mut tx,
+                    active_id,
+                    CancelNotifyReason::ConcurrencyReplaced,
+                )
+                .await?;
                 canceled_attempts.append(&mut affected);
             }
 

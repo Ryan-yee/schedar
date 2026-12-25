@@ -1111,3 +1111,81 @@ async fn concurrency_queue_promotes_fifo_on_complete_and_cancel() {
     assert_eq!(d2_after.execution.status, ExecutionStatus::Canceled);
     assert_eq!(d3_after.tasks[0].status, TaskInstanceStatus::Ready);
 }
+
+#[tokio::test]
+async fn mark_stale_workers_offline_only_affects_expired_heartbeats() {
+    let store = setup_memory_store().await;
+
+    let (w_fresh, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-fresh",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+    let (w_stale_online, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-stale-online",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+    let (w_stale_draining, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-stale-draining",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+    let (w_already_offline, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-already-offline",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+
+    store
+        .set_worker_status(w_stale_draining.id, WorkerStatus::Draining)
+        .await
+        .unwrap();
+    store
+        .set_worker_status(w_already_offline.id, WorkerStatus::Offline)
+        .await
+        .unwrap();
+
+    let stale_ts = (Utc::now() - Duration::seconds(120)).timestamp_millis();
+    for wid in [w_stale_online.id, w_stale_draining.id, w_already_offline.id] {
+        sqlx::query("UPDATE workers SET last_heartbeat_at = ?, used_slots = 3 WHERE id = ?")
+            .bind(stale_ts)
+            .bind(wid.to_string())
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+    }
+
+    let offlined = store.mark_stale_workers_offline(60).await.unwrap();
+    assert_eq!(offlined.len(), 2);
+    assert!(offlined.contains(&w_stale_online.id));
+    assert!(offlined.contains(&w_stale_draining.id));
+    assert!(!offlined.contains(&w_fresh.id));
+    assert!(!offlined.contains(&w_already_offline.id));
+
+    let workers = store.list_workers().await.unwrap();
+    for w in workers {
+        if w.id == w_fresh.id {
+            assert_eq!(w.status, WorkerStatus::Online);
+        } else if w.id == w_stale_online.id || w.id == w_stale_draining.id {
+            assert_eq!(w.status, WorkerStatus::Offline);
+            assert_eq!(w.used_slots, 0);
+        }
+    }
+
+    // Running again is a no-op because stale workers are already offline.
+    let offlined_again = store.mark_stale_workers_offline(60).await.unwrap();
+    assert!(offlined_again.is_empty());
+}

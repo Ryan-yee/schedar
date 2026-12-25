@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Full misfire & concurrency policies**:
   - `plan_schedule_fire` in `schedar-core` implements `ignore`, `fire_once`, and capped `fire_all` misfire catch-up with `misfire_grace_ms` and `max_misfire_catchup`.
   - Concurrency policies now enforce `allow`, `forbid`, `replace` (cancels active executions with `CancelReason::ConcurrencyReplaced` and fires the latest slot), and `queue` (FIFO promotion of blocked executions on terminal transition, serialized via advisory locks on PostgreSQL).
+- **Production HA & cross-node coordination**:
+  - Backend-agnostic `Storage::subscribe_events` / `StorageEvent` abstraction backed by PostgreSQL `LISTEN/NOTIFY` (`schedar_task_ready`, `schedar_cancel_task`) with reconnect backoff and clean shutdown.
+  - `run_event_listener_loop` in `schedar-scheduler` waking local dispatchers and forwarding cross-node `CancelTask` frames (`user_canceled`, `concurrency_replaced`).
+  - Stale worker offline sweeper (`Storage::mark_stale_workers_offline`) wired into the reaper loop to transition silent `online`/`draining` workers to `offline` and clear `used_slots`.
+  - PostgreSQL storage integration test suite (`crates/schedar-storage/tests/postgres_store.rs`) enabled in GitHub Actions CI.
 - **API & embedded UI support**:
   - Validation for `misfire_grace_ms`, `max_misfire_catchup`, `shard_total`, and rejection of unimplemented `map_reduce` dispatch mode.
   - Updated `JobModal`, `JobsView`, and `ExecutionDrawer` for misfire policy, `replace`/`queue` concurrency, and `shard`/`broadcast` dispatch visibility.

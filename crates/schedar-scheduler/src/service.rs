@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub use crate::config::SchedulerConfig;
 use crate::dispatcher::{run_dispatcher_loop, DispatcherConfig};
 pub use crate::error::SchedulerError;
+use crate::events::run_event_listener_loop;
 use crate::grpc::{GrpcConfig, WorkerGrpcService};
 use crate::hub::{ControlHub, LogHub};
 use crate::reaper::{run_reaper_loop, run_scheduler_heartbeat_loop, ReaperConfig};
@@ -196,6 +197,7 @@ impl SchedulerService {
             version: self.config.version.clone(),
             interval: self.config.reaper_interval,
             batch_size: self.config.reaper_batch_size,
+            worker_stale_secs: self.config.lease_ttl_secs.saturating_mul(2).max(1),
             scheduler_heartbeat_interval: self.config.scheduler_heartbeat_interval,
         };
 
@@ -210,6 +212,12 @@ impl SchedulerService {
             Arc::clone(&self.storage),
             self.hub.clone(),
             reaper_cfg,
+            loop_token.clone(),
+        ));
+
+        let events_handle = tokio::spawn(run_event_listener_loop(
+            Arc::clone(&self.storage),
+            self.hub.clone(),
             loop_token.clone(),
         ));
 
@@ -249,6 +257,7 @@ impl SchedulerService {
                 dispatcher_handle,
                 reaper_handle,
                 heartbeat_handle,
+                events_handle,
             );
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), join_all).await;

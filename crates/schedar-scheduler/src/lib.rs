@@ -3,6 +3,7 @@
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod events;
 pub mod grpc;
 pub mod hub;
 pub mod reaper;

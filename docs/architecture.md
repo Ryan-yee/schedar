@@ -94,8 +94,10 @@ When a task instance is ready, the dispatcher matches connected workers by:
 
 If a worker accepts via `DispatchAck`, the task moves to `dispatched` and starts executing. If the worker rejects (for example, `NO_AVAILABLE_SLOTS` or `DRAINING`) or fails to acknowledge within `dispatch_ack_timeout`, the attempt is rolled back cleanly so another worker can pick it up.
 
-### Lease Reaper & Retry Promotion
-Workers report active attempts in periodic heartbeats (`heartbeat_interval = 10s`). A background reaper monitors `dispatched` and `running` attempts whose lease expires (`lease_ttl = 30s`), revokes stale attempts, and promotes eligible tasks for retry using exponential backoff.
+### Lease Reaper, Retry Promotion & Cross-Node Coordination
+Workers report active attempts in periodic heartbeats (`heartbeat_interval = 10s`). A background reaper monitors `dispatched` and `running` attempts whose lease expires (`lease_ttl = 30s`), revokes stale attempts, promotes eligible tasks for retry using exponential backoff, and marks workers whose heartbeat exceeds `2 * lease_ttl` as `offline` (resetting `used_slots` to `0`).
+
+On PostgreSQL deployments, the scheduler subscribes to `LISTEN/NOTIFY` channels (`schedar_task_ready` and `schedar_cancel_task`) via `Storage::subscribe_events` with automatic reconnect backoff so multi-node control planes wake dispatchers and forward `CancelTask` frames (`user_canceled` / `concurrency_replaced`) across nodes without waiting for poll intervals. Backends without push events fall back seamlessly to polling.
 
 ### Log Streaming Pipeline
 Workers buffer `stdout`, `stderr`, and `system` output, apply `aho-corasick` raw and Base64 redaction (`***REDACTED***`), batch chunks up to size/flush thresholds, drop excess chunks under backpressure, and enforce per-attempt byte caps. Tail logs are flushed before `TaskCompleted` is sent. On the control plane, SSE endpoints backfill persisted history and stream live chunks from `LogHub` with sequence deduplication.
@@ -108,5 +110,5 @@ On termination signals (`SIGINT` / `SIGTERM`), the scheduler sends `GoAway` fram
 ## Roadmap
 
 - **`v0.1`**: Single-binary `standalone` and split `server`/`worker` modes, SQLite and PostgreSQL storage, cron/once/manual scheduling, `shell` and `http` executors, REST/SSE API, `schedarctl`, and embedded React UI.
-- **`v0.2` (In progress)**: Broadcast and static shard dispatch, full misfire (`ignore` / `fire_once` / `fire_all`) and concurrency (`allow` / `forbid` / `replace` / `queue`) policies; planned: MapReduce dynamic subtasks (`SpawnSubtasks`), additional executors (`grpc`, `docker`, `k8s_job`, `sdk`), and expanded RBAC/multi-tenant controls.
+- **`v0.2` (In progress)**: Broadcast and static shard dispatch, full misfire (`ignore` / `fire_once` / `fire_all`) and concurrency (`allow` / `forbid` / `replace` / `queue`) policies, PostgreSQL `LISTEN/NOTIFY` cross-node wakeup/cancel coordination, stale worker offline sweeping, and PostgreSQL integration test suite; planned: MapReduce dynamic subtasks (`SpawnSubtasks`), additional executors (`grpc`, `docker`, `k8s_job`, `sdk`), and expanded RBAC/multi-tenant controls.
 - **`v0.3` (Planned)**: DAG workflows, distributed scheduler HA enhancements, cross-node dispatch routing, and richer observability/audit tooling.

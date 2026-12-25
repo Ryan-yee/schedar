@@ -17,7 +17,8 @@ use crate::traits::{
     CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
     CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
     FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, UpdateJob, UpsertSchedulerNodeRequest,
+    RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent, UpdateJob,
+    UpsertSchedulerNodeRequest,
 };
 
 /// Concrete storage backend selected from a database URL scheme.
@@ -234,6 +235,16 @@ impl Storage for StorageBackend {
 
     async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
         delegate!(self, s => s.list_workers().await)
+    }
+
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>> {
+        delegate!(self, s => s.mark_stale_workers_offline(stale_after_secs).await)
+    }
+
+    async fn subscribe_events(
+        &self,
+    ) -> StorageResult<Option<tokio::sync::mpsc::Receiver<StorageEvent>>> {
+        delegate!(self, s => s.subscribe_events().await)
     }
 
     async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>> {

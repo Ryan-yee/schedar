@@ -256,6 +256,26 @@ pub struct NewLogChunk {
     pub ts: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelNotifyReason {
+    UserCanceled,
+    ConcurrencyReplaced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageEvent {
+    TaskReady {
+        target_group: String,
+    },
+    CancelTask {
+        worker_id: Option<Uuid>,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+        reason: CancelNotifyReason,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertSchedulerNodeRequest {
     pub id: String,
@@ -409,6 +429,18 @@ pub trait Storage: Send + Sync + 'static {
     ) -> StorageResult<Option<Worker>>;
 
     async fn list_workers(&self) -> StorageResult<Vec<Worker>>;
+
+    /// Marks `online`/`draining` workers whose heartbeat is older than `stale_after_secs` as `offline`.
+    /// Returns the IDs of workers transitioned to `offline`.
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>>;
+
+    /// Subscribes to cross-node push events (e.g. PostgreSQL `LISTEN/NOTIFY`).
+    /// Returns `Ok(None)` for backends that rely solely on polling.
+    async fn subscribe_events(
+        &self,
+    ) -> StorageResult<Option<tokio::sync::mpsc::Receiver<StorageEvent>>> {
+        Ok(None)
+    }
 
     // --- Lease Reaper & Retries ---
 

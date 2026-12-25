@@ -1,6 +1,7 @@
 //! PostgreSQL backend implementing `Storage` for Schedar v0.1.
 
 mod dispatch;
+mod events;
 mod executions;
 mod jobs;
 mod logs;
@@ -25,7 +26,8 @@ use crate::traits::{
     CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
     CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
     FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, UpdateJob, UpsertSchedulerNodeRequest,
+    RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent, UpdateJob,
+    UpsertSchedulerNodeRequest,
 };
 
 #[derive(Clone)]
@@ -253,6 +255,16 @@ impl Storage for PostgresStore {
 
     async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
         workers::list_workers(self).await
+    }
+
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>> {
+        maintenance::mark_stale_workers_offline(self, stale_after_secs).await
+    }
+
+    async fn subscribe_events(
+        &self,
+    ) -> StorageResult<Option<tokio::sync::mpsc::Receiver<StorageEvent>>> {
+        events::subscribe_events(self).await
     }
 
     async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>> {

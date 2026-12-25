@@ -297,6 +297,10 @@ impl Storage for SqliteStore {
         workers::list_workers(self).await
     }
 
+    async fn mark_stale_workers_offline(&self, stale_after_secs: i64) -> StorageResult<Vec<Uuid>> {
+        maintenance::mark_stale_workers_offline(self, stale_after_secs).await
+    }
+
     async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>> {
         maintenance::reap_expired_leases(self, limit).await
     }

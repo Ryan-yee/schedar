@@ -17,10 +17,11 @@ pub struct ReaperConfig {
     pub version: String,
     pub interval: Duration,
     pub batch_size: i64,
+    pub worker_stale_secs: i64,
     pub scheduler_heartbeat_interval: Duration,
 }
 
-/// Runs periodic lease reaping and due retry promotion until `shutdown` is cancelled.
+/// Runs periodic lease reaping, due retry promotion, and stale worker offline sweeps until `shutdown` is cancelled.
 pub async fn run_reaper_loop(
     storage: Arc<dyn Storage>,
     hub: ControlHub,
@@ -33,6 +34,7 @@ pub async fn run_reaper_loop(
     tracing::info!(
         interval_ms = config.interval.as_millis() as u64,
         batch_size = config.batch_size,
+        worker_stale_secs = config.worker_stale_secs,
         "lease reaper started"
     );
 
@@ -43,13 +45,18 @@ pub async fn run_reaper_loop(
                 break;
             }
             _ = ticker.tick() => {
-                reap_and_promote(&*storage, &hub, config.batch_size).await;
+                reap_and_promote(&*storage, &hub, config.batch_size, config.worker_stale_secs).await;
             }
         }
     }
 }
 
-async fn reap_and_promote(storage: &dyn Storage, hub: &ControlHub, batch_size: i64) {
+async fn reap_and_promote(
+    storage: &dyn Storage,
+    hub: &ControlHub,
+    batch_size: i64,
+    worker_stale_secs: i64,
+) {
     match storage.reap_expired_leases(batch_size).await {
         Ok(reaped) if !reaped.is_empty() => {
             metrics::counter!("schedar_lease_failovers_total").increment(reaped.len() as u64);
@@ -75,6 +82,22 @@ async fn reap_and_promote(storage: &dyn Storage, hub: &ControlHub, batch_size: i
         Ok(_) => {}
         Err(err) => {
             tracing::warn!(error = %err, "failed to promote due retries");
+        }
+    }
+
+    match storage.mark_stale_workers_offline(worker_stale_secs).await {
+        Ok(offlined) if !offlined.is_empty() => {
+            metrics::counter!("schedar_stale_workers_offlined_total")
+                .increment(offlined.len() as u64);
+            tracing::info!(
+                count = offlined.len(),
+                worker_stale_secs,
+                "marked stale workers offline"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to mark stale workers offline");
         }
     }
 }

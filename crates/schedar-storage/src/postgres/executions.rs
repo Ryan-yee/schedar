@@ -5,11 +5,12 @@ use schedar_core::{ConcurrencyPolicy, Execution, ExecutionStatus, TargetKind};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::events::notify_cancel_tasks_tx;
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
 use crate::common::{compute_execution_status, parse_enum};
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{CancelAffectedTask, ExecutionDetail, ExecutionFilter};
+use crate::traits::{CancelAffectedTask, CancelNotifyReason, ExecutionDetail, ExecutionFilter};
 
 pub(super) async fn recompute_execution_status_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -189,6 +190,7 @@ pub(super) async fn promote_next_queued_execution_tx(
 pub(super) async fn cancel_execution_tx(
     tx: &mut Transaction<'_, Postgres>,
     execution_id: Uuid,
+    reason: CancelNotifyReason,
 ) -> StorageResult<Vec<CancelAffectedTask>> {
     let exec_row = sqlx::query("SELECT status FROM executions WHERE id = $1 FOR UPDATE")
         .bind(execution_id)
@@ -258,6 +260,7 @@ pub(super) async fn cancel_execution_tx(
     }
 
     recompute_execution_status_tx(tx, execution_id, None).await?;
+    notify_cancel_tasks_tx(tx, &affected, reason).await?;
     Ok(affected)
 }
 
@@ -351,7 +354,8 @@ pub(super) async fn request_cancel_execution(
     execution_id: Uuid,
 ) -> StorageResult<Vec<CancelAffectedTask>> {
     let mut tx = store.pool().begin().await?;
-    let affected = cancel_execution_tx(&mut tx, execution_id).await?;
+    let affected =
+        cancel_execution_tx(&mut tx, execution_id, CancelNotifyReason::UserCanceled).await?;
     tx.commit().await?;
     Ok(affected)
 }

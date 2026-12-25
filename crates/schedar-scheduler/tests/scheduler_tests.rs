@@ -10,16 +10,17 @@ use schedar_core::{
 };
 use schedar_proto::v1;
 use schedar_scheduler::dispatcher::build_dispatch_message;
+use schedar_scheduler::events::run_event_listener_loop;
 use schedar_scheduler::{
     validate_bearer_token, ControlHub, LocalWorkerRegistry, PushError, SchedulerConfig,
     SchedulerService,
 };
 use schedar_storage::{
-    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, StorageError, StorageResult, UpdateJob,
-    UpsertSchedulerNodeRequest,
+    CancelAffectedTask, CancelNotifyReason, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter,
+    FireScheduleRequest, FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry,
+    ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageError, StorageEvent,
+    StorageResult, UpdateJob, UpsertSchedulerNodeRequest,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -183,6 +184,9 @@ impl Storage for MockStorage {
         Ok(None)
     }
     async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
+        Ok(vec![])
+    }
+    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
         Ok(vec![])
     }
     async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
@@ -516,4 +520,240 @@ async fn scheduler_service_starts_and_shuts_down_cleanly() {
     shutdown.cancel();
     task.await.unwrap().unwrap();
     assert!(!handle.is_ready());
+}
+
+struct EventMockStorage {
+    rx: tokio::sync::Mutex<Option<mpsc::Receiver<StorageEvent>>>,
+}
+
+#[async_trait]
+impl Storage for EventMockStorage {
+    async fn migrate(&self) -> StorageResult<()> {
+        Ok(())
+    }
+    async fn ensure_default_namespace(&self) -> StorageResult<Namespace> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn list_namespaces(&self) -> StorageResult<Vec<Namespace>> {
+        Ok(vec![])
+    }
+    async fn create_namespace(&self, _: CreateNamespace) -> StorageResult<Namespace> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_namespace_by_name(&self, _: &str) -> StorageResult<Option<Namespace>> {
+        Ok(None)
+    }
+    async fn create_job(&self, _: CreateJob) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_job(&self, _: Uuid) -> StorageResult<Option<Job>> {
+        Ok(None)
+    }
+    async fn list_jobs(&self, _: JobFilter) -> StorageResult<Vec<Job>> {
+        Ok(vec![])
+    }
+    async fn update_job(&self, _: Uuid, _: UpdateJob) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn delete_job(&self, _: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+    async fn set_job_enabled(
+        &self,
+        _: Uuid,
+        _: bool,
+        _: Option<chrono::DateTime<Utc>>,
+    ) -> StorageResult<Job> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn claim_due_jobs(
+        &self,
+        _: &str,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> StorageResult<Vec<ClaimedJob>> {
+        Ok(vec![])
+    }
+    async fn fire_job_schedule(&self, _: FireScheduleRequest) -> StorageResult<FireScheduleResult> {
+        Ok(FireScheduleResult::NotDueOrDisabled)
+    }
+    async fn trigger_job_manual(
+        &self,
+        _: Uuid,
+        _: serde_json::Value,
+        _: Option<String>,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
+        Ok(None)
+    }
+    async fn list_executions(&self, _: ExecutionFilter) -> StorageResult<Vec<Execution>> {
+        Ok(vec![])
+    }
+    async fn get_execution_detail(&self, _: Uuid) -> StorageResult<Option<ExecutionDetail>> {
+        Ok(None)
+    }
+    async fn request_cancel_execution(&self, _: Uuid) -> StorageResult<Vec<CancelAffectedTask>> {
+        Ok(vec![])
+    }
+    async fn claim_ready_tasks_for_worker(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: &str,
+        _: &[ExecutorType],
+        _: &[String],
+        _: i64,
+        _: i64,
+    ) -> StorageResult<Vec<DispatchedTaskRecord>> {
+        Ok(vec![])
+    }
+    async fn reject_dispatched_task(&self, _: Uuid, _: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+    async fn mark_task_started(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: chrono::DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
+    async fn complete_task_attempt(
+        &self,
+        _: CompleteTaskRequest,
+    ) -> StorageResult<Option<CompleteTaskResult>> {
+        Ok(None)
+    }
+    async fn upsert_worker_register(
+        &self,
+        _: RegisterWorkerRequest,
+    ) -> StorageResult<(Worker, Vec<Uuid>)> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn heartbeat_worker(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: i32,
+        _: i32,
+        _: serde_json::Value,
+        _: &[Uuid],
+        _: i64,
+    ) -> StorageResult<Vec<RevokeAttempt>> {
+        Ok(vec![])
+    }
+    async fn set_worker_status(&self, _: Uuid, _: WorkerStatus) -> StorageResult<Option<Worker>> {
+        Ok(None)
+    }
+    async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
+        Ok(vec![])
+    }
+    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
+        Ok(vec![])
+    }
+    async fn subscribe_events(&self) -> StorageResult<Option<mpsc::Receiver<StorageEvent>>> {
+        Ok(self.rx.lock().await.take())
+    }
+    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+        Ok(vec![])
+    }
+    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
+        Ok(vec![])
+    }
+    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
+        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
+    }
+    async fn list_log_chunks(
+        &self,
+        _: Uuid,
+        _: Option<i64>,
+        _: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>> {
+        Ok(vec![])
+    }
+    async fn upsert_scheduler_node(
+        &self,
+        _: UpsertSchedulerNodeRequest,
+    ) -> StorageResult<SchedulerNode> {
+        Err(StorageError::Internal("unused".into()))
+    }
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        Ok(ClusterStats::default())
+    }
+}
+
+#[tokio::test]
+async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
+    let (ev_tx, ev_rx) = mpsc::channel(16);
+    let storage: Arc<dyn Storage> = Arc::new(EventMockStorage {
+        rx: tokio::sync::Mutex::new(Some(ev_rx)),
+    });
+    let registry = LocalWorkerRegistry::new();
+    let hub = ControlHub::new(registry.clone());
+    let worker = make_worker("w-ev-1", 4, 1, WorkerStatus::Online);
+    let (out_tx, mut out_rx) = mpsc::channel(8);
+    registry.register(new_id(), &worker, out_tx).await;
+
+    let shutdown = CancellationToken::new();
+    let notify = hub.notify_ready();
+    let loop_task = tokio::spawn(run_event_listener_loop(storage, hub, shutdown.clone()));
+
+    // 1. TaskReady wakes the dispatcher notify handle.
+    let notified = notify.notified();
+    ev_tx
+        .send(StorageEvent::TaskReady {
+            target_group: "default".to_string(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .unwrap();
+
+    // 2. CancelTask for an unknown remote worker is safely ignored.
+    ev_tx
+        .send(StorageEvent::CancelTask {
+            worker_id: Some(new_id()),
+            task_instance_id: new_id(),
+            attempt_id: new_id(),
+            reason: CancelNotifyReason::UserCanceled,
+        })
+        .await
+        .unwrap();
+
+    // 3. CancelTask for a local worker delivers CancelTask(ConcurrencyReplaced).
+    let ti_id = new_id();
+    let attempt_id = new_id();
+    ev_tx
+        .send(StorageEvent::CancelTask {
+            worker_id: Some(worker.id),
+            task_instance_id: ti_id,
+            attempt_id,
+            reason: CancelNotifyReason::ConcurrencyReplaced,
+        })
+        .await
+        .unwrap();
+
+    let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match msg.payload.unwrap() {
+        v1::scheduler_message::Payload::CancelTask(c) => {
+            assert_eq!(c.task_instance_id, ti_id.to_string());
+            assert_eq!(c.attempt_id, attempt_id.to_string());
+            assert_eq!(c.reason, v1::CancelReason::ConcurrencyReplaced as i32);
+        }
+        other => panic!("expected CancelTask, got {other:?}"),
+    }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -449,6 +449,10 @@ impl Storage for MockStorage {
         Ok(self.data.lock().unwrap().workers.clone())
     }
 
+    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
+        Ok(vec![])
+    }
+
     async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
         Ok(vec![])
     }

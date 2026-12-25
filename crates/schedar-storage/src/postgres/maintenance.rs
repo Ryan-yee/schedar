@@ -1,14 +1,42 @@
 //! PostgreSQL lease reaper, retry promoter, scheduler node metadata, and cluster stats.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use schedar_core::{compute_retry_ready_at, ClusterStats, SchedulerNode, TaskInstanceStatus};
 use sqlx::Row;
+use uuid::Uuid;
 
+use super::events::notify_task_ready_tx;
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_scheduler_node, row_to_task_instance};
 use super::PostgresStore;
 use crate::error::StorageResult;
 use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
+
+pub(super) async fn mark_stale_workers_offline(
+    store: &PostgresStore,
+    stale_after_secs: i64,
+) -> StorageResult<Vec<Uuid>> {
+    if stale_after_secs <= 0 {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        UPDATE workers
+        SET status = 'offline',
+            used_slots = 0,
+            updated_at = NOW()
+        WHERE status IN ('online', 'draining')
+          AND last_heartbeat_at < NOW() - make_interval(secs => $1)
+        RETURNING id
+        "#,
+    )
+    .bind(stale_after_secs as f64)
+    .fetch_all(store.pool())
+    .await?;
+    Ok(ids)
+}
 
 pub(super) async fn reap_expired_leases(
     store: &PostgresStore,
@@ -118,6 +146,7 @@ pub(super) async fn promote_due_retries(
         return Ok(Vec::new());
     }
     // Promote due retry_wait tasks back to ready
+    let mut tx = store.pool().begin().await?;
     let rows = sqlx::query(
         r#"
         WITH due_retries AS (
@@ -139,16 +168,22 @@ pub(super) async fn promote_due_retries(
         "#,
     )
     .bind(limit)
-    .fetch_all(store.pool())
+    .fetch_all(&mut *tx)
     .await?;
 
     let mut promoted = Vec::with_capacity(rows.len());
+    let mut notified_groups = HashSet::new();
     for row in rows {
+        let target_group: String = row.try_get("target_group")?;
+        if notified_groups.insert(target_group.clone()) {
+            notify_task_ready_tx(&mut tx, &target_group).await?;
+        }
         promoted.push(PromotedRetry {
             task_instance_id: row.try_get("id")?,
-            target_group: row.try_get("target_group")?,
+            target_group,
         });
     }
+    tx.commit().await?;
     Ok(promoted)
 }
 

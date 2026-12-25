@@ -5,6 +5,7 @@ use schedar_core::ExecutorType;
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::events::notify_task_ready_tx;
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
@@ -146,7 +147,7 @@ pub(super) async fn reject_dispatched_task(
     let mut tx = store.pool().begin().await?;
     let Some(row) = sqlx::query(
         r#"
-        SELECT execution_id, cancel_requested_at
+        SELECT execution_id, cancel_requested_at, target_group
         FROM task_instances
         WHERE id = $1 AND current_attempt_id = $2 AND status = 'dispatched'
         FOR UPDATE
@@ -165,6 +166,7 @@ pub(super) async fn reject_dispatched_task(
     let cancel_requested = row
         .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
         .is_some();
+    let target_group: String = row.try_get("target_group")?;
 
     sqlx::query(
         r#"
@@ -217,6 +219,7 @@ pub(super) async fn reject_dispatched_task(
         .bind(attempt_id)
         .execute(&mut *tx)
         .await?;
+        notify_task_ready_tx(&mut tx, &target_group).await?;
     }
 
     tx.commit().await?;
