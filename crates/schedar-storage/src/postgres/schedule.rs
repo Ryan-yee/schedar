@@ -255,6 +255,7 @@ async fn insert_job_execution_and_tasks(
             AlertEventKind::ExecutionFailed,
             exec_id,
             tasks.first().map(|t| t.id),
+            TargetKind::Job,
             job.id,
             ExecutionStatus::Failed.as_str(),
             None,

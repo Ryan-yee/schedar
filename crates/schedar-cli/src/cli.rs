@@ -44,6 +44,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: JobsCommand,
     },
+    /// Manage and trigger DAG workflows.
+    Workflows {
+        #[command(subcommand)]
+        command: WorkflowsCommand,
+    },
     /// Inspect and cancel executions.
     Executions {
         #[command(subcommand)]
@@ -166,6 +171,44 @@ pub enum JobsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum WorkflowsCommand {
+    /// List workflows in a namespace.
+    List {
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Get workflow details and active DAG version.
+    Get {
+        /// Workflow UUID.
+        id: Uuid,
+    },
+    /// List immutable version snapshots for a workflow.
+    Versions {
+        /// Workflow UUID.
+        id: Uuid,
+    },
+    /// Create a workflow from a JSON request file.
+    Create {
+        /// Path to a JSON file containing a `CreateWorkflowRequest` payload.
+        #[arg(short, long)]
+        file: std::path::PathBuf,
+    },
+    /// Manually trigger a workflow execution.
+    Trigger {
+        /// Workflow UUID.
+        id: Uuid,
+        /// Optional JSON object passed as runtime params.
+        #[arg(long, default_value = "{}")]
+        params: String,
+    },
+    /// Delete a workflow by ID.
+    Delete {
+        /// Workflow UUID.
+        id: Uuid,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ExecutionsCommand {
     /// List recent executions in a namespace.
     List {
@@ -223,6 +266,40 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     serde_json::from_str(&params).context("invalid JSON in --params")?;
                 let exec = client.trigger_job(id, params_val).await?;
                 output::print_triggered_execution(&exec, json)?;
+            }
+        },
+        Commands::Workflows { command } => match command {
+            WorkflowsCommand::List { namespace } => {
+                let workflows = client.list_workflows(&namespace).await?;
+                output::print_workflows(&workflows, &namespace, json)?;
+            }
+            WorkflowsCommand::Get { id } => {
+                let detail = client.get_workflow(id).await?;
+                output::print_workflow_detail(&detail, json)?;
+            }
+            WorkflowsCommand::Versions { id } => {
+                let versions = client.list_workflow_versions(id).await?;
+                output::print_workflow_versions(&versions, json)?;
+            }
+            WorkflowsCommand::Create { file } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("failed to read workflow file {}", file.display()))?;
+                let payload: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("invalid JSON in {}", file.display()))?;
+                let detail = client.create_workflow(payload).await?;
+                output::print_workflow_detail(&detail, json)?;
+            }
+            WorkflowsCommand::Trigger { id, params } => {
+                let params_val: serde_json::Value =
+                    serde_json::from_str(&params).context("invalid JSON in --params")?;
+                let exec = client.trigger_workflow(id, params_val).await?;
+                output::print_triggered_execution(&exec, json)?;
+            }
+            WorkflowsCommand::Delete { id } => {
+                client.delete_workflow(id).await?;
+                if !json {
+                    println!("Deleted workflow `{id}`.");
+                }
             }
         },
         Commands::Executions { command } => match command {

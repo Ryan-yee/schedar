@@ -8,6 +8,7 @@ mod logs;
 mod namespaces;
 mod security;
 mod workers;
+mod workflows;
 
 pub use alerts::*;
 pub use executions::*;
@@ -17,3 +18,4 @@ pub use logs::*;
 pub use namespaces::*;
 pub use security::*;
 pub use workers::*;
+pub use workflows::*;

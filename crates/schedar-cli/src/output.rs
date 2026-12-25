@@ -4,11 +4,14 @@ use std::io;
 
 use anyhow::Result;
 use schedar_core::{
-    AlertChannel, AlertDelivery, Execution, Job, ScheduleKind, SecretMetadata, Worker,
+    AlertChannel, AlertDelivery, Execution, Job, ScheduleKind, SecretMetadata, Worker, Workflow,
+    WorkflowVersion,
 };
 use serde::Serialize;
 
-use crate::client::{ExecutionDetailDto, LogChunkItem, SchedarClient, TestAlertResultDto};
+use crate::client::{
+    ExecutionDetailDto, LogChunkItem, SchedarClient, TestAlertResultDto, WorkflowDetailDto,
+};
 
 pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -310,6 +313,92 @@ pub fn print_alert_deliveries(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into()),
             d.last_error.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+pub fn print_workflows(workflows: &[Workflow], namespace: &str, json: bool) -> Result<()> {
+    if json {
+        return print_json(&workflows);
+    }
+    if workflows.is_empty() {
+        println!("No workflows in namespace `{namespace}`.");
+        return Ok(());
+    }
+    println!(
+        "{:<38} {:<24} {:<6} {:<9} {:<18} NEXT FIRE",
+        "ID", "NAME", "VER", "ENABLED", "SCHEDULE"
+    );
+    for wf in workflows {
+        let sched = match wf.schedule_kind {
+            ScheduleKind::Cron => wf.cron_expr.as_deref().unwrap_or("-"),
+            ScheduleKind::Once => "once",
+            ScheduleKind::None => "none",
+        };
+        let next = wf
+            .next_fire_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{:<38} {:<24} v{:<5} {:<9} {:<18} {}",
+            wf.id, wf.name, wf.active_version, wf.enabled, sched, next
+        );
+    }
+    Ok(())
+}
+
+pub fn print_workflow_detail(detail: &WorkflowDetailDto, json: bool) -> Result<()> {
+    if json {
+        return print_json(detail);
+    }
+    println!(
+        "Workflow: {} ({}, v{})",
+        detail.workflow.name, detail.workflow.id, detail.active_version.version
+    );
+    println!("  Enabled:  {}", detail.workflow.enabled);
+    println!("  Policy:   {}", detail.workflow.concurrency_policy);
+    println!("  Checksum: {}", detail.active_version.checksum);
+    let node_count = detail
+        .active_version
+        .dag_json
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let edge_count = detail
+        .active_version
+        .dag_json
+        .get("edges")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    println!("  DAG:      {node_count} node(s), {edge_count} edge(s)");
+    Ok(())
+}
+
+pub fn print_workflow_versions(versions: &[WorkflowVersion], json: bool) -> Result<()> {
+    if json {
+        return print_json(&versions);
+    }
+    if versions.is_empty() {
+        println!("No workflow versions found.");
+        return Ok(());
+    }
+    println!(
+        "{:<6} {:<18} {:<16} CREATED AT",
+        "VER", "CHECKSUM", "CREATED BY"
+    );
+    for v in versions {
+        let short_sum = if v.checksum.len() > 16 {
+            &v.checksum[..16]
+        } else {
+            &v.checksum
+        };
+        println!(
+            "v{:<5} {:<18} {:<16} {}",
+            v.version,
+            short_sum,
+            v.created_by,
+            v.created_at.to_rfc3339()
         );
     }
     Ok(())

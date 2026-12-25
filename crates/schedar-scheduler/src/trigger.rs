@@ -7,9 +7,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use schedar_core::schedule::plan_schedule_fire;
-use schedar_core::{generate_traceparent, MisfirePolicy, ScheduleKind, TaskInstanceStatus};
+use schedar_core::{
+    generate_traceparent, MisfirePolicy, ScheduleKind, TargetKind, TaskInstanceStatus,
+};
 use schedar_proto::v1;
-use schedar_storage::{ClaimedJob, FireScheduleRequest, FireScheduleResult, Storage};
+use schedar_storage::{
+    ClaimedJob, ClaimedWorkflow, FireScheduleRequest, FireScheduleResult,
+    FireWorkflowScheduleRequest, Storage,
+};
 use tokio_util::sync::CancellationToken;
 use tokio_util::time::DelayQueue;
 use uuid::Uuid;
@@ -28,7 +33,8 @@ pub struct TriggerConfig {
 
 #[derive(Debug, Clone)]
 struct ScheduledItem {
-    job_id: Uuid,
+    target_kind: TargetKind,
+    target_id: Uuid,
     schedule_kind: ScheduleKind,
     cron_expr: Option<String>,
     timezone: String,
@@ -39,9 +45,10 @@ struct ScheduledItem {
 }
 
 impl ScheduledItem {
-    fn from_claimed(job: ClaimedJob) -> Self {
+    fn from_claimed_job(job: ClaimedJob) -> Self {
         Self {
-            job_id: job.id,
+            target_kind: TargetKind::Job,
+            target_id: job.id,
             schedule_kind: job.schedule_kind,
             cron_expr: job.cron_expr,
             timezone: job.timezone,
@@ -49,6 +56,20 @@ impl ScheduledItem {
             misfire_policy: job.misfire_policy,
             misfire_grace_ms: job.misfire_grace_ms,
             max_misfire_catchup: job.max_misfire_catchup,
+        }
+    }
+
+    fn from_claimed_workflow(wf: ClaimedWorkflow) -> Self {
+        Self {
+            target_kind: TargetKind::Workflow,
+            target_id: wf.id,
+            schedule_kind: wf.schedule_kind,
+            cron_expr: wf.cron_expr,
+            timezone: wf.timezone,
+            expected_next_fire_at: wf.next_fire_at,
+            misfire_policy: wf.misfire_policy,
+            misfire_grace_ms: wf.misfire_grace_ms,
+            max_misfire_catchup: wf.max_misfire_catchup,
         }
     }
 }
@@ -61,7 +82,7 @@ pub async fn run_trigger_loop(
     shutdown: CancellationToken,
 ) {
     let mut queue: DelayQueue<ScheduledItem> = DelayQueue::new();
-    let mut dedup: HashSet<(Uuid, DateTime<Utc>)> = HashSet::new();
+    let mut dedup: HashSet<(TargetKind, Uuid, DateTime<Utc>)> = HashSet::new();
     let mut ticker = tokio::time::interval(config.poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -79,24 +100,26 @@ pub async fn run_trigger_loop(
                 break;
             }
             _ = ticker.tick() => {
-                prefetch_due_jobs(&*storage, &config, &mut queue, &mut dedup).await;
+                prefetch_due_items(&*storage, &config, &mut queue, &mut dedup).await;
             }
             Some(expired) = queue.next(), if !queue.is_empty() => {
                 let item = expired.into_inner();
-                dedup.remove(&(item.job_id, item.expected_next_fire_at));
+                dedup.remove(&(item.target_kind, item.target_id, item.expected_next_fire_at));
                 fire_item(&*storage, &hub, item).await;
             }
         }
     }
 }
 
-async fn prefetch_due_jobs(
+async fn prefetch_due_items(
     storage: &dyn Storage,
     config: &TriggerConfig,
     queue: &mut DelayQueue<ScheduledItem>,
-    dedup: &mut HashSet<(Uuid, DateTime<Utc>)>,
+    dedup: &mut HashSet<(TargetKind, Uuid, DateTime<Utc>)>,
 ) {
-    let claimed = match storage
+    let now = Utc::now();
+
+    match storage
         .claim_due_jobs(
             &config.scheduler_id,
             config.prefetch_window_secs,
@@ -105,21 +128,43 @@ async fn prefetch_due_jobs(
         )
         .await
     {
-        Ok(jobs) => jobs,
+        Ok(jobs) => {
+            for job in jobs {
+                let key = (TargetKind::Job, job.id, job.next_fire_at);
+                if !dedup.insert(key) {
+                    continue;
+                }
+                let delay = (job.next_fire_at - now).to_std().unwrap_or(Duration::ZERO);
+                queue.insert(ScheduledItem::from_claimed_job(job), delay);
+            }
+        }
         Err(err) => {
             tracing::warn!(error = %err, "failed to prefetch due jobs");
-            return;
         }
-    };
+    }
 
-    let now = Utc::now();
-    for job in claimed {
-        let key = (job.id, job.next_fire_at);
-        if !dedup.insert(key) {
-            continue;
+    match storage
+        .claim_due_workflows(
+            &config.scheduler_id,
+            config.prefetch_window_secs,
+            config.claim_ttl_secs,
+            config.batch_size,
+        )
+        .await
+    {
+        Ok(workflows) => {
+            for wf in workflows {
+                let key = (TargetKind::Workflow, wf.id, wf.next_fire_at);
+                if !dedup.insert(key) {
+                    continue;
+                }
+                let delay = (wf.next_fire_at - now).to_std().unwrap_or(Duration::ZERO);
+                queue.insert(ScheduledItem::from_claimed_workflow(wf), delay);
+            }
         }
-        let delay = (job.next_fire_at - now).to_std().unwrap_or(Duration::ZERO);
-        queue.insert(ScheduledItem::from_claimed(job), delay);
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to prefetch due workflows");
+        }
     }
 }
 
@@ -133,11 +178,12 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
         )
         .increment(1);
         tracing::warn!(
-            job_id = %item.job_id,
+            target_kind = %item.target_kind,
+            target_id = %item.target_id,
             scheduled_time = %item.expected_next_fire_at,
             policy = %item.misfire_policy,
             lag_ms,
-            "job trigger exceeded misfire grace window"
+            "schedule trigger exceeded misfire grace window"
         );
     }
 
@@ -158,11 +204,12 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
         Ok(plan) => plan,
         Err(err) => {
             tracing::error!(
-                job_id = %item.job_id,
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
                 cron_expr = ?item.cron_expr,
                 timezone = %item.timezone,
                 error = %err,
-                "failed to plan scheduled job fire"
+                "failed to plan scheduled fire"
             );
             return;
         }
@@ -170,23 +217,43 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
 
     if plan.skipped_slots > 0 {
         tracing::warn!(
-            job_id = %item.job_id,
+            target_kind = %item.target_kind,
+            target_id = %item.target_id,
             policy = %item.misfire_policy,
             skipped_slots = plan.skipped_slots,
             "skipped overdue schedule slot(s) due to misfire policy or catchup cap"
         );
     }
 
-    let req = FireScheduleRequest {
-        job_id: item.job_id,
-        expected_next_fire_at: item.expected_next_fire_at,
-        scheduled_times: plan.slots_to_fire,
-        new_next_fire_at: plan.next_fire_at,
-        disable_job: plan.disable_job,
-        traceparent: Some(generate_traceparent()),
+    let traceparent = Some(generate_traceparent());
+    let fire_result = match item.target_kind {
+        TargetKind::Job => {
+            storage
+                .fire_job_schedule(FireScheduleRequest {
+                    job_id: item.target_id,
+                    expected_next_fire_at: item.expected_next_fire_at,
+                    scheduled_times: plan.slots_to_fire,
+                    new_next_fire_at: plan.next_fire_at,
+                    disable_job: plan.disable_job,
+                    traceparent,
+                })
+                .await
+        }
+        TargetKind::Workflow => {
+            storage
+                .fire_workflow_schedule(FireWorkflowScheduleRequest {
+                    workflow_id: item.target_id,
+                    expected_next_fire_at: item.expected_next_fire_at,
+                    scheduled_times: plan.slots_to_fire,
+                    new_next_fire_at: plan.next_fire_at,
+                    disable_workflow: plan.disable_job,
+                    traceparent,
+                })
+                .await
+        }
     };
 
-    match storage.fire_job_schedule(req).await {
+    match fire_result {
         Ok(FireScheduleResult::Fired {
             executions,
             tasks,
@@ -223,12 +290,13 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
                 .filter(|t| t.status == TaskInstanceStatus::Ready)
                 .count();
             tracing::debug!(
-                job_id = %item.job_id,
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
                 fired_executions = executions.len(),
                 created_tasks = tasks.len(),
                 ready_tasks = ready_count,
                 next_fire_at = ?plan.next_fire_at,
-                "fired scheduled job"
+                "fired scheduled target"
             );
             if ready_count > 0 {
                 hub.notify_task_ready();
@@ -236,30 +304,42 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
         }
         Ok(FireScheduleResult::SkippedMisfire { next_fire_at }) => {
             tracing::info!(
-                job_id = %item.job_id,
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
                 next_fire_at = ?next_fire_at,
                 "skipped misfired schedule slot per ignore policy"
             );
         }
         Ok(FireScheduleResult::SkippedConcurrency { next_fire_at }) => {
             tracing::debug!(
-                job_id = %item.job_id,
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
                 next_fire_at = ?next_fire_at,
-                "skipped scheduled job due to concurrency policy"
+                "skipped scheduled target due to concurrency policy"
             );
         }
         Ok(FireScheduleResult::AlreadyFired { .. }) => {
             tracing::debug!(
-                job_id = %item.job_id,
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
                 scheduled_time = %item.expected_next_fire_at,
                 "schedule slot already fired"
             );
         }
         Ok(FireScheduleResult::NotDueOrDisabled) | Ok(FireScheduleResult::StaleNextFireAt) => {
-            tracing::debug!(job_id = %item.job_id, "job no longer due or next_fire_at changed");
+            tracing::debug!(
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
+                "target no longer due or next_fire_at changed"
+            );
         }
         Err(err) => {
-            tracing::warn!(job_id = %item.job_id, error = %err, "failed to fire scheduled job");
+            tracing::warn!(
+                target_kind = %item.target_kind,
+                target_id = %item.target_id,
+                error = %err,
+                "failed to fire scheduled target"
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use schedar_core::{
     Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskAttempt, TaskInstance,
-    TaskLogChunk, Worker,
+    TaskLogChunk, Worker, Workflow, WorkflowVersion,
 };
 use sqlx::postgres::PgRow;
 use sqlx::Row;
@@ -212,5 +212,46 @@ pub(super) fn row_to_scheduler_node(row: &PgRow) -> StorageResult<SchedulerNode>
         version: row.try_get("version")?,
         started_at: row.try_get("started_at")?,
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+    })
+}
+
+pub(super) fn row_to_workflow(row: &PgRow) -> StorageResult<Workflow> {
+    let schedule_kind: String = row.try_get("schedule_kind")?;
+    let misfire_policy: String = row.try_get("misfire_policy")?;
+    let concurrency_policy: String = row.try_get("concurrency_policy")?;
+
+    Ok(Workflow {
+        id: row.try_get("id")?,
+        namespace_id: row.try_get("namespace_id")?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        enabled: row.try_get("enabled")?,
+        active_version: row.try_get("active_version")?,
+        schedule_kind: parse_enum("workflows.schedule_kind", &schedule_kind)?,
+        cron_expr: row.try_get("cron_expr")?,
+        timezone: row.try_get("timezone")?,
+        run_at: row.try_get("run_at")?,
+        next_fire_at: row.try_get("next_fire_at")?,
+        misfire_policy: parse_enum("workflows.misfire_policy", &misfire_policy)?,
+        misfire_grace_ms: row.try_get("misfire_grace_ms")?,
+        max_misfire_catchup: row.try_get("max_misfire_catchup")?,
+        concurrency_policy: parse_enum("workflows.concurrency_policy", &concurrency_policy)?,
+        claim_owner: row.try_get("claim_owner")?,
+        claim_until: row.try_get("claim_until")?,
+        last_fired_at: row.try_get("last_fired_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+pub(super) fn row_to_workflow_version(row: &PgRow) -> StorageResult<WorkflowVersion> {
+    Ok(WorkflowVersion {
+        id: row.try_get("id")?,
+        workflow_id: row.try_get("workflow_id")?,
+        version: row.try_get("version")?,
+        dag_json: row.try_get("dag_json")?,
+        checksum: row.try_get("checksum")?,
+        created_by: row.try_get("created_by")?,
+        created_at: row.try_get("created_at")?,
     })
 }

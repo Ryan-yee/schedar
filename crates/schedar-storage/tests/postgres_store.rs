@@ -7,15 +7,17 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use schedar_core::{
-    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DispatchMode,
-    EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role,
-    ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
+    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DagDefinition,
+    DagEdge, DagEdgeCondition, DagNode, DagNodeMode, DispatchMode, DynamicMapConfig,
+    DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey,
+    MisfirePolicy, Role, ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole,
+    WorkerStatus,
 };
 use schedar_storage::{
     AuditLogFilter, CancelNotifyReason, CompleteTaskRequest, CreateApiKey, CreateJob,
-    CreateNamespace, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PostgresStore, RegisterWorkerRequest, RevokeReason, Storage, StorageEvent, UpdateJob,
-    UpsertSchedulerNodeRequest, UpsertSecret,
+    CreateNamespace, CreateWorkflow, FireScheduleRequest, FireScheduleResult, JobFilter,
+    NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest, RevokeReason, Storage,
+    StorageEvent, TriggerWorkflowRequest, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -752,4 +754,201 @@ async fn pg_secrets_api_keys_and_audit_logs_lifecycle() {
         .await
         .unwrap();
     assert_eq!(logs.len(), 1);
+}
+
+#[tokio::test]
+async fn pg_workflow_dag_fan_in_and_dynamic_map() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+    let store = setup_postgres_store(&url).await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-pg-wf",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+
+    let node = |key: &str| DagNode {
+        key: key.to_string(),
+        label: None,
+        executor_type: ExecutorType::Shell,
+        executor_config: json!({ "script": "echo ok" }),
+        params_json: json!({}),
+        secret_refs: Vec::new(),
+        mode: DagNodeMode::Normal,
+        shard_total: 1,
+        map_config: None,
+        target_group: "default".to_string(),
+        target_tags: Vec::new(),
+        priority: 0,
+        timeout_ms: 30_000,
+        max_attempts: 1,
+        retry_backoff_ms: 1_000,
+        retry_backoff_factor: 2.0,
+        retry_max_backoff_ms: 10_000,
+    };
+
+    let mut map_node = node("double");
+    map_node.mode = DagNodeMode::DynamicMap;
+    map_node.map_config = Some(DynamicMapConfig {
+        map_from: "nodes.src.output.items".into(),
+        max_concurrency: 2,
+        max_items: 100,
+        empty_policy: DynamicMapEmptyPolicy::Skip,
+    });
+    map_node.params_json = json!({ "item": "{{ item }}" });
+
+    let mut reduce = node("sum");
+    reduce.params_json = json!({ "outputs": "{{ nodes.double.outputs }}" });
+
+    let wf = store
+        .create_workflow(CreateWorkflow {
+            namespace_id: ns.id,
+            name: "pg-wf-map".into(),
+            description: "pg dynamic map".into(),
+            enabled: true,
+            schedule_kind: ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            dag: DagDefinition {
+                schema_version: 1,
+                nodes: vec![node("src"), map_node, reduce],
+                edges: vec![
+                    DagEdge {
+                        from: "src".into(),
+                        to: "double".into(),
+                        condition: DagEdgeCondition::OnSuccess,
+                        expr: None,
+                    },
+                    DagEdge {
+                        from: "double".into(),
+                        to: "sum".into(),
+                        condition: DagEdgeCondition::OnSuccess,
+                        expr: None,
+                    },
+                ],
+                ui: None,
+            },
+            created_by: "tester".into(),
+        })
+        .await
+        .unwrap();
+
+    let (exec, _) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: wf.workflow.id,
+            params_json: json!({}),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+
+    let c0 = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: c0[0].task_instance.id,
+            attempt_id: c0[0].attempt.id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: Some(json!({ "items": [2, 3, 4] })),
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    for i in 0..3 {
+        let c = store
+            .claim_ready_tasks_for_worker(
+                w.id,
+                "s1",
+                "default",
+                &[ExecutorType::Shell],
+                &["linux".to_string()],
+                1,
+                30,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c[0].task_instance.task_role, TaskRole::MapSubtask);
+        store
+            .complete_task_attempt(CompleteTaskRequest {
+                task_instance_id: c[0].task_instance.id,
+                attempt_id: c[0].attempt.id,
+                status: TaskAttemptStatus::Succeeded,
+                exit_code: Some(0),
+                error_code: None,
+                error_message: None,
+                output_json: Some(json!((i + 2) * 2)),
+                metrics_json: None,
+                finished_at: Utc::now(),
+                retry_ready_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let c_red = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_red[0].task_instance.node_key, "sum");
+    assert_eq!(
+        c_red[0].task_instance.params_json["outputs"],
+        json!([4, 6, 8])
+    );
+    let done = store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: c_red[0].task_instance.id,
+            attempt_id: c_red[0].attempt.id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.execution_status, ExecutionStatus::Succeeded);
+    assert_eq!(
+        store.get_execution(exec.id).await.unwrap().unwrap().status,
+        ExecutionStatus::Succeeded
+    );
 }

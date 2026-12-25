@@ -2,6 +2,7 @@
 
 use schedar_core::{
     Execution, Job, Namespace, SchedulerNode, TaskAttempt, TaskInstance, TaskLogChunk, Worker,
+    Workflow, WorkflowVersion,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
@@ -269,5 +270,48 @@ pub(super) fn row_to_scheduler_node(row: &SqliteRow) -> StorageResult<SchedulerN
             "scheduler_nodes.last_heartbeat_at",
             row.try_get("last_heartbeat_at")?,
         )?,
+    })
+}
+
+pub(super) fn row_to_workflow(row: &SqliteRow) -> StorageResult<Workflow> {
+    let enabled: i64 = row.try_get("enabled")?;
+    let schedule_kind: String = row.try_get("schedule_kind")?;
+    let misfire_policy: String = row.try_get("misfire_policy")?;
+    let concurrency_policy: String = row.try_get("concurrency_policy")?;
+
+    Ok(Workflow {
+        id: parse_uuid("workflows.id", row.try_get("id")?)?,
+        namespace_id: parse_uuid("workflows.namespace_id", row.try_get("namespace_id")?)?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        enabled: enabled != 0,
+        active_version: row.try_get::<i64, _>("active_version")? as i32,
+        schedule_kind: parse_enum("workflows.schedule_kind", &schedule_kind)?,
+        cron_expr: row.try_get("cron_expr")?,
+        timezone: row.try_get("timezone")?,
+        run_at: opt_ms_to_dt("workflows.run_at", row.try_get("run_at")?)?,
+        next_fire_at: opt_ms_to_dt("workflows.next_fire_at", row.try_get("next_fire_at")?)?,
+        misfire_policy: parse_enum("workflows.misfire_policy", &misfire_policy)?,
+        misfire_grace_ms: row.try_get::<i64, _>("misfire_grace_ms")? as i32,
+        max_misfire_catchup: row.try_get::<i64, _>("max_misfire_catchup")? as i32,
+        concurrency_policy: parse_enum("workflows.concurrency_policy", &concurrency_policy)?,
+        claim_owner: row.try_get("claim_owner")?,
+        claim_until: opt_ms_to_dt("workflows.claim_until", row.try_get("claim_until")?)?,
+        last_fired_at: opt_ms_to_dt("workflows.last_fired_at", row.try_get("last_fired_at")?)?,
+        created_at: ms_to_dt("workflows.created_at", row.try_get("created_at")?)?,
+        updated_at: ms_to_dt("workflows.updated_at", row.try_get("updated_at")?)?,
+    })
+}
+
+pub(super) fn row_to_workflow_version(row: &SqliteRow) -> StorageResult<WorkflowVersion> {
+    let dag_raw: String = row.try_get("dag_json")?;
+    Ok(WorkflowVersion {
+        id: parse_uuid("workflow_versions.id", row.try_get("id")?)?,
+        workflow_id: parse_uuid("workflow_versions.workflow_id", row.try_get("workflow_id")?)?,
+        version: row.try_get::<i64, _>("version")? as i32,
+        dag_json: parse_json("workflow_versions.dag_json", &dag_raw)?,
+        checksum: row.try_get("checksum")?,
+        created_by: row.try_get("created_by")?,
+        created_at: ms_to_dt("workflow_versions.created_at", row.try_get("created_at")?)?,
     })
 }

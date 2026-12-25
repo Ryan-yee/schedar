@@ -3,9 +3,9 @@
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus, AlertEventKind, ApiKey,
-    AuditLog, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job,
-    LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SecretMetadata, TaskAttempt,
-    TaskInstance, Worker,
+    AuditLog, ConcurrencyPolicy, DagDefinition, DispatchMode, Execution, ExecutionStatus,
+    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SecretMetadata,
+    TaskAttempt, TaskInstance, Worker, Workflow, WorkflowVersion,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -323,6 +323,92 @@ pub type ApiKeyListResponse = ListResponse<ApiKey>;
 pub type AuditLogListResponse = ListResponse<AuditLog>;
 pub type AlertChannelListResponse = ListResponse<AlertChannel>;
 pub type AlertDeliveryListResponse = ListResponse<AlertDelivery>;
+pub type WorkflowListResponse = ListResponse<Workflow>;
+pub type WorkflowVersionListResponse = ListResponse<WorkflowVersion>;
+
+fn default_schedule_kind_none() -> ScheduleKind {
+    ScheduleKind::None
+}
+
+fn default_misfire_catchup() -> i32 {
+    100
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateWorkflowRequest {
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    #[serde(default = "default_schedule_kind_none")]
+    pub schedule_kind: ScheduleKind,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub run_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_misfire_policy")]
+    pub misfire_policy: MisfirePolicy,
+    #[serde(default = "default_misfire_grace_ms")]
+    pub misfire_grace_ms: i32,
+    #[serde(default = "default_misfire_catchup")]
+    pub max_misfire_catchup: i32,
+    #[serde(default = "default_concurrency_policy")]
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    pub dag: DagDefinition,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateWorkflowRequest {
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+
+    #[serde(default)]
+    pub schedule_kind: Option<ScheduleKind>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub cron_expr: Option<Option<String>>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub run_at: Option<Option<DateTime<Utc>>>,
+    #[serde(default)]
+    pub misfire_policy: Option<MisfirePolicy>,
+    #[serde(default)]
+    pub misfire_grace_ms: Option<i32>,
+    #[serde(default)]
+    pub max_misfire_catchup: Option<i32>,
+    #[serde(default)]
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+
+    #[serde(default)]
+    pub dag: Option<DagDefinition>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct TriggerWorkflowApiRequest {
+    #[serde(default = "default_empty_object")]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowDetailResponse {
+    pub workflow: Workflow,
+    pub active_version: WorkflowVersion,
+}
 
 fn default_alert_retries() -> i32 {
     3

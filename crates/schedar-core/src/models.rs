@@ -248,6 +248,47 @@ pub struct Job {
     pub updated_at: DateTime<Utc>,
 }
 
+/// DAG workflow definition corresponding to the `workflows` table.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Workflow {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub active_version: i32,
+
+    // Schedule configuration
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    // Trigger prefetch claim lease
+    pub claim_owner: Option<String>,
+    pub claim_until: Option<DateTime<Utc>>,
+    pub last_fired_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Immutable version snapshot of a workflow DAG corresponding to `workflow_versions`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowVersion {
+    pub id: Uuid,
+    pub workflow_id: Uuid,
+    pub version: i32,
+    pub dag_json: serde_json::Value,
+    pub checksum: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Unified execution instance for both jobs and workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Execution {

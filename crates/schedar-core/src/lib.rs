@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod constants;
 pub mod crypto;
+pub mod dag;
 pub mod error;
 pub mod models;
 pub mod retry;
@@ -17,6 +18,13 @@ pub use constants::*;
 pub use crypto::{
     constant_time_eq, decrypt_secret, encrypt_secret, generate_api_key, hash_token, secret_aad,
     EnvelopeCiphertext, MasterKey,
+};
+pub use dag::{
+    dag_checksum, evaluate_edge_condition, render_template_value, resolve_template_path,
+    validate_dag, DagDefinition, DagEdge, DagEdgeCondition, DagNode, DagNodeMode, DagNodePosition,
+    DagTopology, DagUiLayout, DynamicMapConfig, DynamicMapEmptyPolicy, DEFAULT_DAG_NODE_TIMEOUT_MS,
+    DEFAULT_DAG_RETRY_BACKOFF_FACTOR, DEFAULT_DAG_RETRY_BACKOFF_MS,
+    DEFAULT_DAG_RETRY_MAX_BACKOFF_MS, DEFAULT_DYNAMIC_MAP_CONCURRENCY, MAX_DYNAMIC_MAP_ITEMS,
 };
 pub use error::CoreError;
 pub use models::*;

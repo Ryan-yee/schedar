@@ -14,13 +14,14 @@ mod rows;
 mod schedule;
 mod security;
 mod workers;
+mod workflows;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
     Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
-    TaskLogChunk, Worker, WorkerStatus,
+    TaskLogChunk, Worker, WorkerStatus, Workflow, WorkflowVersion,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -28,12 +29,14 @@ use uuid::Uuid;
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{
     AlertDeliveryFilter, AuditLogFilter, CancelAffectedTask, ClaimedAlertDelivery, ClaimedJob,
-    CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
-    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
-    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    ClaimedWorkflow, CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult,
+    CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, CreateWorkflow,
+    DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
+    FireScheduleResult, FireWorkflowScheduleRequest, JobFilter, NewAuditLog, NewLogChunk,
     PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SpawnSubtasksRequest,
-    SpawnSubtasksResult, Storage, StorageEvent, UpdateAlertChannel, UpdateJob,
-    UpsertSchedulerNodeRequest, UpsertSecret,
+    SpawnSubtasksResult, Storage, StorageEvent, TriggerWorkflowRequest, UpdateAlertChannel,
+    UpdateJob, UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret, WorkflowDetail,
+    WorkflowFilter,
 };
 
 #[derive(Clone)]
@@ -407,6 +410,77 @@ impl Storage for PostgresStore {
         req: SpawnSubtasksRequest,
     ) -> StorageResult<SpawnSubtasksResult> {
         mapreduce::spawn_subtasks(self, req).await
+    }
+
+    async fn create_workflow(&self, req: CreateWorkflow) -> StorageResult<WorkflowDetail> {
+        workflows::create_workflow(self, req).await
+    }
+
+    async fn get_workflow(&self, workflow_id: Uuid) -> StorageResult<Option<WorkflowDetail>> {
+        workflows::get_workflow(self, workflow_id).await
+    }
+
+    async fn list_workflows(&self, filter: WorkflowFilter) -> StorageResult<Vec<Workflow>> {
+        workflows::list_workflows(self, filter).await
+    }
+
+    async fn list_workflow_versions(
+        &self,
+        workflow_id: Uuid,
+    ) -> StorageResult<Vec<WorkflowVersion>> {
+        workflows::list_workflow_versions(self, workflow_id).await
+    }
+
+    async fn update_workflow(
+        &self,
+        workflow_id: Uuid,
+        req: UpdateWorkflow,
+    ) -> StorageResult<WorkflowDetail> {
+        workflows::update_workflow(self, workflow_id, req).await
+    }
+
+    async fn delete_workflow(&self, workflow_id: Uuid) -> StorageResult<bool> {
+        workflows::delete_workflow(self, workflow_id).await
+    }
+
+    async fn set_workflow_enabled(
+        &self,
+        workflow_id: Uuid,
+        enabled: bool,
+        next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Workflow> {
+        workflows::set_workflow_enabled(self, workflow_id, enabled, next_fire_at).await
+    }
+
+    async fn claim_due_workflows(
+        &self,
+        scheduler_id: &str,
+        prefetch_window_secs: i64,
+        claim_ttl_secs: i64,
+        limit: i64,
+    ) -> StorageResult<Vec<ClaimedWorkflow>> {
+        workflows::claim_due_workflows(
+            self,
+            scheduler_id,
+            prefetch_window_secs,
+            claim_ttl_secs,
+            limit,
+        )
+        .await
+    }
+
+    async fn fire_workflow_schedule(
+        &self,
+        req: FireWorkflowScheduleRequest,
+    ) -> StorageResult<FireScheduleResult> {
+        workflows::fire_workflow_schedule(self, req).await
+    }
+
+    async fn trigger_workflow_manual(
+        &self,
+        req: TriggerWorkflowRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        workflows::trigger_workflow_manual(self, req).await
     }
 
     async fn get_task_attempt(&self, attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {

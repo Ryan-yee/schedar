@@ -910,3 +910,199 @@ async fn log_api_reads_back_archived_logs_after_db_purge() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["text"], "archived hello\n");
 }
+
+#[tokio::test]
+async fn workflow_crud_validation_version_bump_trigger_and_rbac() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(
+        AppState::new(Arc::new(store), bridge.clone())
+            .with_auth(AuthConfig::new(true, Some("wf-admin".into()))),
+    );
+
+    // Create API keys for viewer and operator.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"wf-viewer","role":"viewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let viewer_tok = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"wf-op","role":"operator"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let op_tok = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    // Reject cycle DAG with 400.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "bad-cycle",
+                        "dag": {
+                            "schema_version": 1,
+                            "nodes": [
+                                { "key": "a", "executor_type": "shell", "executor_config": { "script": "echo a" } },
+                                { "key": "b", "executor_type": "shell", "executor_config": { "script": "echo b" } }
+                            ],
+                            "edges": [
+                                { "from": "a", "to": "b" },
+                                { "from": "b", "to": "a" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Operator cannot create workflow (403).
+    let create_payload = serde_json::json!({
+        "name": "api-wf",
+        "dag": {
+            "schema_version": 1,
+            "nodes": [
+                { "key": "s1", "executor_type": "shell", "executor_config": { "script": "echo 1" } }
+            ],
+            "edges": []
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", format!("Bearer {op_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin creates workflow (v1).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let wf_id = created["workflow"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["workflow"]["active_version"], 1);
+
+    // Viewer can list and get workflows, cannot trigger.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/workflows/{wf_id}"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workflows/{wf_id}/trigger"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin updates logical DAG -> version bumps to 2.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/workflows/{wf_id}"))
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dag": {
+                            "schema_version": 1,
+                            "nodes": [
+                                { "key": "s1", "executor_type": "shell", "executor_config": { "script": "echo 1" } },
+                                { "key": "s2", "executor_type": "shell", "executor_config": { "script": "echo 2" } }
+                            ],
+                            "edges": [
+                                { "from": "s1", "to": "s2" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["workflow"]["active_version"], 2);
+
+    // Versions endpoint returns [2, 1].
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/workflows/{wf_id}/versions"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["items"].as_array().unwrap().len(), 2);
+
+    // Operator triggers workflow (201) -> notifies dispatcher.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workflows/{wf_id}/trigger"))
+                .header("authorization", format!("Bearer {op_tok}"))
+                .body(Body::from(r#"{"params":{"env":"prod"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let exec = read_json(resp).await;
+    assert_eq!(exec["target_kind"], "workflow");
+    assert_eq!(exec["workflow_version"], 2);
+}

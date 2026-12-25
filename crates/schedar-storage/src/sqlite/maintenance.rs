@@ -2,7 +2,8 @@
 
 use chrono::Utc;
 use schedar_core::{
-    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TaskInstanceStatus,
+    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TargetKind,
+    TaskInstanceStatus,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use super::alerts::enqueue_alerts_tx;
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_scheduler_node, row_to_task_instance};
 use super::SqliteStore;
-use crate::common::parse_uuid;
+use crate::common::{parse_enum, parse_uuid};
 use crate::error::StorageResult;
 use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
 
@@ -155,21 +156,24 @@ pub(super) async fn reap_expired_leases(
             && ti.max_attempts > 1
             && ti.attempt_count >= ti.max_attempts
         {
-            if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
-                "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
-            )
-            .bind(ti.execution_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
+            if let Some(exec_meta) =
+                sqlx::query("SELECT target_kind, target_id FROM executions WHERE id = ?")
+                    .bind(ti.execution_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?
             {
-                let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+                let target_kind: TargetKind =
+                    parse_enum("executions.target_kind", exec_meta.try_get("target_kind")?)?;
+                let target_id =
+                    parse_uuid("executions.target_id", exec_meta.try_get("target_id")?)?;
                 enqueue_alerts_tx(
                     &mut tx,
                     ti.namespace_id,
                     AlertEventKind::RetryExhausted,
                     ti.execution_id,
                     Some(ti.id),
-                    job_id,
+                    target_kind,
+                    target_id,
                     new_status.as_str(),
                     Some(ti.attempt_count),
                     Some(ti.max_attempts),

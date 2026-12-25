@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus, AlertEventKind, ApiKey,
-    AuditLog, ClusterStats, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus,
-    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SchedulerNode,
-    SecretMetadata, SecretRecord, TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance,
-    TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus,
+    AuditLog, ClusterStats, ConcurrencyPolicy, DagDefinition, DispatchMode, Execution,
+    ExecutionStatus, ExecutorType, Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind,
+    SchedulerNode, SecretMetadata, SecretRecord, TargetKind, TaskAttempt, TaskAttemptStatus,
+    TaskInstance, TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus, Workflow,
+    WorkflowVersion,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -196,6 +197,92 @@ pub struct CompleteTaskRequest {
     pub retry_ready_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkflow {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    pub dag: DagDefinition,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWorkflow {
+    pub description: Option<String>,
+    pub enabled: Option<bool>,
+
+    pub schedule_kind: Option<ScheduleKind>,
+    pub cron_expr: Option<Option<String>>,
+    pub timezone: Option<String>,
+    pub run_at: Option<Option<DateTime<Utc>>>,
+    pub next_fire_at: Option<Option<DateTime<Utc>>>,
+    pub misfire_policy: Option<MisfirePolicy>,
+    pub misfire_grace_ms: Option<i32>,
+    pub max_misfire_catchup: Option<i32>,
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+
+    pub dag: Option<DagDefinition>,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkflowFilter {
+    pub namespace_id: Option<Uuid>,
+    pub enabled: Option<bool>,
+    pub name_contains: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDetail {
+    pub workflow: Workflow,
+    pub active_version: WorkflowVersion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedWorkflow {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub next_fire_at: DateTime<Utc>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireWorkflowScheduleRequest {
+    pub workflow_id: Uuid,
+    pub expected_next_fire_at: DateTime<Utc>,
+    pub scheduled_times: Vec<DateTime<Utc>>,
+    pub new_next_fire_at: Option<DateTime<Utc>>,
+    pub disable_workflow: bool,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerWorkflowRequest {
+    pub workflow_id: Uuid,
+    pub params_json: serde_json::Value,
+    pub traceparent: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteTaskResult {
     pub task_instance_id: Uuid,
@@ -203,6 +290,7 @@ pub struct CompleteTaskResult {
     pub task_status: TaskInstanceStatus,
     pub execution_status: ExecutionStatus,
     pub spawned_reduce: bool,
+    pub activated_tasks: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,6 +797,82 @@ pub trait Storage: Send + Sync + 'static {
     ) -> StorageResult<SpawnSubtasksResult> {
         Err(StorageError::Internal(
             "dynamic MapReduce subtasks are not supported by this storage implementation".into(),
+        ))
+    }
+
+    // --- Workflows (DAG) ---
+
+    async fn create_workflow(&self, _req: CreateWorkflow) -> StorageResult<WorkflowDetail> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn get_workflow(&self, _workflow_id: Uuid) -> StorageResult<Option<WorkflowDetail>> {
+        Ok(None)
+    }
+
+    async fn list_workflows(&self, _filter: WorkflowFilter) -> StorageResult<Vec<Workflow>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_workflow_versions(
+        &self,
+        _workflow_id: Uuid,
+    ) -> StorageResult<Vec<WorkflowVersion>> {
+        Ok(Vec::new())
+    }
+
+    async fn update_workflow(
+        &self,
+        _workflow_id: Uuid,
+        _req: UpdateWorkflow,
+    ) -> StorageResult<WorkflowDetail> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn delete_workflow(&self, _workflow_id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn set_workflow_enabled(
+        &self,
+        _workflow_id: Uuid,
+        _enabled: bool,
+        _next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Workflow> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn claim_due_workflows(
+        &self,
+        _scheduler_id: &str,
+        _prefetch_window_secs: i64,
+        _claim_ttl_secs: i64,
+        _limit: i64,
+    ) -> StorageResult<Vec<ClaimedWorkflow>> {
+        Ok(Vec::new())
+    }
+
+    async fn fire_workflow_schedule(
+        &self,
+        _req: FireWorkflowScheduleRequest,
+    ) -> StorageResult<FireScheduleResult> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn trigger_workflow_manual(
+        &self,
+        _req: TriggerWorkflowRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
         ))
     }
 

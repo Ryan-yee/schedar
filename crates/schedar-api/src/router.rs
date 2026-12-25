@@ -29,6 +29,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jobs/:id/enable", post(handlers::enable_job))
         .route("/jobs/:id/disable", post(handlers::disable_job))
         .route("/jobs/:id/trigger", post(handlers::trigger_job))
+        .route(
+            "/workflows",
+            get(handlers::list_workflows).post(handlers::create_workflow),
+        )
+        .route(
+            "/workflows/:id",
+            get(handlers::get_workflow)
+                .put(handlers::update_workflow)
+                .delete(handlers::delete_workflow),
+        )
+        .route(
+            "/workflows/:id/versions",
+            get(handlers::list_workflow_versions),
+        )
+        .route("/workflows/:id/enable", post(handlers::enable_workflow))
+        .route("/workflows/:id/disable", post(handlers::disable_workflow))
+        .route("/workflows/:id/trigger", post(handlers::trigger_workflow))
         .route("/executions", get(handlers::list_executions))
         .route("/executions/:id", get(handlers::get_execution))
         .route("/executions/:id/cancel", post(handlers::cancel_execution))

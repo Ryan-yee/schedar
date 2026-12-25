@@ -1,7 +1,7 @@
 //! SQLite task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::{AlertEventKind, ExecutorType, TaskInstanceStatus};
+use schedar_core::{AlertEventKind, ExecutorType, TargetKind, TaskInstanceStatus};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -11,7 +11,8 @@ use super::executions::{recompute_execution_status_tx, recompute_execution_statu
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
 use crate::common::{
-    next_task_status_on_complete, parse_uuid, tags_match, validate_terminal_attempt_status,
+    next_task_status_on_complete, parse_enum, parse_uuid, tags_match,
+    validate_terminal_attempt_status,
 };
 use crate::error::StorageResult;
 use crate::traits::{CompleteTaskRequest, CompleteTaskResult, DispatchedTaskRecord};
@@ -435,21 +436,23 @@ pub(super) async fn complete_task_attempt(
             TaskInstanceStatus::Failed | TaskInstanceStatus::TimedOut
         )
     {
-        if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
-            "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
-        )
-        .bind(task.execution_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
+        if let Some(exec_meta) =
+            sqlx::query("SELECT target_kind, target_id FROM executions WHERE id = ?")
+                .bind(task.execution_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
         {
-            let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+            let target_kind: TargetKind =
+                parse_enum("executions.target_kind", exec_meta.try_get("target_kind")?)?;
+            let target_id = parse_uuid("executions.target_id", exec_meta.try_get("target_id")?)?;
             enqueue_alerts_tx(
                 &mut tx,
                 task.namespace_id,
                 AlertEventKind::RetryExhausted,
                 task.execution_id,
                 Some(task.id),
-                job_id,
+                target_kind,
+                target_id,
                 task_status.as_str(),
                 Some(task.attempt_count),
                 Some(task.max_attempts),
@@ -460,13 +463,14 @@ pub(super) async fn complete_task_attempt(
         }
     }
 
-    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
-        &mut tx,
-        task.execution_id,
-        now_ms,
-        req.error_message.as_deref(),
-    )
-    .await?;
+    let (execution_status, spawned_reduce, activated_tasks) =
+        recompute_execution_status_with_reduce_tx(
+            &mut tx,
+            task.execution_id,
+            now_ms,
+            req.error_message.as_deref(),
+        )
+        .await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {
@@ -475,5 +479,6 @@ pub(super) async fn complete_task_attempt(
         task_status,
         execution_status,
         spawned_reduce,
+        activated_tasks,
     }))
 }

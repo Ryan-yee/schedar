@@ -1,16 +1,19 @@
 use chrono::{Duration, Utc};
 use schedar_core::{
     decrypt_secret, encrypt_secret, generate_api_key, secret_aad, AlertChannelKind,
-    AlertDeliveryStatus, AlertEventKind, ConcurrencyPolicy, DispatchMode, EnvelopeCiphertext,
-    ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role, ScheduleKind,
-    TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
+    AlertDeliveryStatus, AlertEventKind, ConcurrencyPolicy, DagDefinition, DagEdge,
+    DagEdgeCondition, DagNode, DagNodeMode, DagNodePosition, DagUiLayout, DispatchMode,
+    DynamicMapConfig, DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus, ExecutorType,
+    LogStream, MasterKey, MisfirePolicy, Role, ScheduleKind, TaskAttemptStatus, TaskInstanceStatus,
+    TaskRole, WorkerStatus,
 };
 use schedar_storage::{
     AlertDeliveryFilter, AuditLogFilter, CompleteAlertDeliveryRequest, CompleteTaskRequest,
-    CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk, RegisterWorkerRequest, RevokeReason,
-    SpawnSubtasksRequest, SqliteStore, Storage, StorageBackend, StorageError, SubtaskSpecInput,
-    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, CreateWorkflow,
+    FireScheduleRequest, FireScheduleResult, FireWorkflowScheduleRequest, JobFilter, NewAuditLog,
+    NewLogChunk, RegisterWorkerRequest, RevokeReason, SpawnSubtasksRequest, SqliteStore, Storage,
+    StorageBackend, StorageError, SubtaskSpecInput, TriggerWorkflowRequest, UpdateJob,
+    UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1660,4 +1663,645 @@ async fn map_reduce_spawns_idempotently_and_fans_in_reduce() {
         .unwrap()
         .unwrap();
     assert_eq!(red_done.execution_status, ExecutionStatus::Succeeded);
+}
+
+fn wf_shell_node(key: &str) -> DagNode {
+    DagNode {
+        key: key.to_string(),
+        label: None,
+        executor_type: ExecutorType::Shell,
+        executor_config: json!({ "script": "echo ok" }),
+        params_json: json!({}),
+        secret_refs: Vec::new(),
+        mode: DagNodeMode::Normal,
+        shard_total: 1,
+        map_config: None,
+        target_group: "default".to_string(),
+        target_tags: Vec::new(),
+        priority: 0,
+        timeout_ms: 30_000,
+        max_attempts: 1,
+        retry_backoff_ms: 1_000,
+        retry_backoff_factor: 2.0,
+        retry_max_backoff_ms: 10_000,
+    }
+}
+
+fn sample_workflow(ns_id: Uuid, name: &str, dag: DagDefinition) -> CreateWorkflow {
+    CreateWorkflow {
+        namespace_id: ns_id,
+        name: name.to_string(),
+        description: "test workflow".to_string(),
+        enabled: true,
+        schedule_kind: ScheduleKind::None,
+        cron_expr: None,
+        timezone: "UTC".to_string(),
+        run_at: None,
+        next_fire_at: None,
+        misfire_policy: MisfirePolicy::FireOnce,
+        misfire_grace_ms: 60_000,
+        max_misfire_catchup: 10,
+        concurrency_policy: ConcurrencyPolicy::Allow,
+        dag,
+        created_by: "tester".to_string(),
+    }
+}
+
+async fn claim_and_complete_next(
+    store: &SqliteStore,
+    worker_id: Uuid,
+    status: TaskAttemptStatus,
+    output_json: Option<serde_json::Value>,
+) -> (
+    schedar_storage::DispatchedTaskRecord,
+    schedar_storage::CompleteTaskResult,
+) {
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            worker_id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "expected 1 ready task to claim");
+    let rec = claimed.into_iter().next().unwrap();
+    let res = store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: rec.task_instance.id,
+            attempt_id: rec.attempt.id,
+            status,
+            exit_code: Some(if status == TaskAttemptStatus::Succeeded {
+                0
+            } else {
+                1
+            }),
+            error_code: None,
+            error_message: if status == TaskAttemptStatus::Failed {
+                Some("boom".into())
+            } else {
+                None
+            },
+            output_json,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    (rec, res)
+}
+
+#[tokio::test]
+async fn workflow_version_bump_vs_ui_only_update() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let dag = DagDefinition {
+        schema_version: 1,
+        nodes: vec![wf_shell_node("start")],
+        edges: Vec::new(),
+        ui: None,
+    };
+    let created = store
+        .create_workflow(sample_workflow(ns.id, "wf-ver", dag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(created.workflow.active_version, 1);
+    assert_eq!(created.active_version.version, 1);
+
+    // UI-only layout update keeps version at 1.
+    let mut ui_dag = dag.clone();
+    let mut positions = std::collections::BTreeMap::new();
+    positions.insert("start".to_string(), DagNodePosition { x: 120.0, y: 80.0 });
+    ui_dag.ui = Some(DagUiLayout {
+        positions,
+        viewport: None,
+    });
+    let ui_updated = store
+        .update_workflow(
+            created.workflow.id,
+            UpdateWorkflow {
+                dag: Some(ui_dag),
+                updated_by: Some("ui".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_updated.workflow.active_version, 1);
+    assert_eq!(
+        store
+            .list_workflow_versions(created.workflow.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ui_updated.active_version.dag_json["ui"]["positions"]["start"]["x"],
+        120.0
+    );
+
+    // Logical DAG change bumps version to 2.
+    let mut changed_dag = dag;
+    changed_dag.nodes.push(wf_shell_node("finish"));
+    changed_dag.edges.push(DagEdge {
+        from: "start".into(),
+        to: "finish".into(),
+        condition: DagEdgeCondition::OnSuccess,
+        expr: None,
+    });
+    let bumped = store
+        .update_workflow(
+            created.workflow.id,
+            UpdateWorkflow {
+                dag: Some(changed_dag),
+                updated_by: Some("admin".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bumped.workflow.active_version, 2);
+    assert_eq!(bumped.active_version.version, 2);
+    let versions = store
+        .list_workflow_versions(created.workflow.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].version, 2);
+    assert_eq!(versions[1].version, 1);
+}
+
+#[tokio::test]
+async fn workflow_diamond_dag_fan_in_and_conditional_skip_cascade() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-wf", "default", vec!["linux".to_string()]))
+        .await
+        .unwrap();
+
+    // 1. Diamond DAG: start -> {left, right} -> join
+    let mut join = wf_shell_node("join");
+    join.params_json = json!({
+        "left": "{{ nodes.left.output.val }}",
+        "right": "{{ nodes.right.output.val }}"
+    });
+    let diamond = DagDefinition {
+        schema_version: 1,
+        nodes: vec![
+            wf_shell_node("start"),
+            wf_shell_node("left"),
+            wf_shell_node("right"),
+            join,
+        ],
+        edges: vec![
+            DagEdge {
+                from: "start".into(),
+                to: "left".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+            DagEdge {
+                from: "start".into(),
+                to: "right".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+            DagEdge {
+                from: "left".into(),
+                to: "join".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+            DagEdge {
+                from: "right".into(),
+                to: "join".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+        ],
+        ui: None,
+    };
+    let wf = store
+        .create_workflow(sample_workflow(ns.id, "wf-diamond", diamond))
+        .await
+        .unwrap();
+    let (exec, tasks) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: wf.workflow.id,
+            params_json: json!({}),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|t| t.status == TaskInstanceStatus::Ready)
+            .count(),
+        1
+    );
+
+    let (r0, c0) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"ok": true})),
+    )
+    .await;
+    assert_eq!(r0.task_instance.node_key, "start");
+    assert_eq!(c0.activated_tasks, 2);
+
+    let (r1, c1) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"val": 10})),
+    )
+    .await;
+    assert_eq!(c1.activated_tasks, 0);
+    let (r2, c2) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"val": 20})),
+    )
+    .await;
+    assert_ne!(r1.task_instance.node_key, r2.task_instance.node_key);
+    assert_eq!(c2.activated_tasks, 1);
+
+    let (r3, c3) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"done": true})),
+    )
+    .await;
+    assert_eq!(r3.task_instance.node_key, "join");
+    let expected_left = if r1.task_instance.node_key == "left" {
+        10
+    } else {
+        20
+    };
+    let expected_right = if r1.task_instance.node_key == "right" {
+        10
+    } else {
+        20
+    };
+    assert_eq!(r3.task_instance.params_json["left"], expected_left);
+    assert_eq!(r3.task_instance.params_json["right"], expected_right);
+    assert_eq!(c3.execution_status, ExecutionStatus::Succeeded);
+    assert_eq!(
+        store.get_execution(exec.id).await.unwrap().unwrap().status,
+        ExecutionStatus::Succeeded
+    );
+
+    // 2. Conditional on_failure + expr + skipped cascade
+    let cond_dag = DagDefinition {
+        schema_version: 1,
+        nodes: vec![
+            wf_shell_node("root"),
+            wf_shell_node("branch_true"),
+            wf_shell_node("branch_false"),
+            wf_shell_node("downstream_false"),
+            wf_shell_node("on_fail"),
+        ],
+        edges: vec![
+            DagEdge {
+                from: "root".into(),
+                to: "branch_true".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: Some("nodes.root.output.score >= 80".into()),
+            },
+            DagEdge {
+                from: "root".into(),
+                to: "branch_false".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: Some("nodes.root.output.score < 80".into()),
+            },
+            DagEdge {
+                from: "branch_false".into(),
+                to: "downstream_false".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+            DagEdge {
+                from: "root".into(),
+                to: "on_fail".into(),
+                condition: DagEdgeCondition::OnFailure,
+                expr: None,
+            },
+        ],
+        ui: None,
+    };
+    let cond_wf = store
+        .create_workflow(sample_workflow(ns.id, "wf-cond", cond_dag))
+        .await
+        .unwrap();
+    let (cond_exec, _) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: cond_wf.workflow.id,
+            params_json: json!({}),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"score": 95})),
+    )
+    .await;
+    let detail = store
+        .get_execution_detail(cond_exec.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let status_of = |key: &str| {
+        detail
+            .tasks
+            .iter()
+            .find(|t| t.node_key == key)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status_of("branch_true"), TaskInstanceStatus::Ready);
+    assert_eq!(status_of("branch_false"), TaskInstanceStatus::Skipped);
+    assert_eq!(status_of("downstream_false"), TaskInstanceStatus::Skipped);
+    assert_eq!(status_of("on_fail"), TaskInstanceStatus::Skipped);
+
+    let (_, final_res) =
+        claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(final_res.execution_status, ExecutionStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn workflow_dynamic_map_sliding_window_and_empty_skip() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-map", "default", vec!["linux".to_string()]))
+        .await
+        .unwrap();
+
+    let mut map_node = wf_shell_node("process");
+    map_node.mode = DagNodeMode::DynamicMap;
+    map_node.map_config = Some(DynamicMapConfig {
+        map_from: "nodes.list.output.items".into(),
+        max_concurrency: 2,
+        max_items: 100,
+        empty_policy: DynamicMapEmptyPolicy::Skip,
+    });
+    map_node.params_json = json!({
+        "item": "{{ item }}",
+        "idx": "{{ item_index }}"
+    });
+
+    let mut reduce_node = wf_shell_node("reduce");
+    reduce_node.params_json = json!({
+        "results": "{{ nodes.process.outputs }}"
+    });
+
+    let dag = DagDefinition {
+        schema_version: 1,
+        nodes: vec![wf_shell_node("list"), map_node, reduce_node],
+        edges: vec![
+            DagEdge {
+                from: "list".into(),
+                to: "process".into(),
+                condition: DagEdgeCondition::OnSuccess,
+                expr: None,
+            },
+            DagEdge {
+                from: "process".into(),
+                to: "reduce".into(),
+                condition: DagEdgeCondition::Always,
+                expr: None,
+            },
+        ],
+        ui: None,
+    };
+    let wf = store
+        .create_workflow(sample_workflow(ns.id, "wf-map", dag))
+        .await
+        .unwrap();
+
+    // Case 1: 4 items with max_concurrency = 2
+    let (exec, _) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: wf.workflow.id,
+            params_json: json!({}),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    let (_, c_list) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"items": [1, 2, 3, 4]})),
+    )
+    .await;
+    assert_eq!(c_list.activated_tasks, 2);
+
+    let d1 = store.get_execution_detail(exec.id).await.unwrap().unwrap();
+    let subtasks: Vec<_> = d1
+        .tasks
+        .iter()
+        .filter(|t| t.task_role == TaskRole::MapSubtask)
+        .collect();
+    assert_eq!(subtasks.len(), 4);
+    assert_eq!(
+        subtasks
+            .iter()
+            .filter(|t| t.status == TaskInstanceStatus::Ready)
+            .count(),
+        2
+    );
+    assert_eq!(
+        subtasks
+            .iter()
+            .filter(|t| t.status == TaskInstanceStatus::Blocked)
+            .count(),
+        2
+    );
+
+    // Complete subtasks one by one:
+    // #0 promotes #2, #1 promotes #3, #2 promotes none, #3 activates downstream `reduce`.
+    let expected_activated = [1, 1, 0, 1];
+    for (i, expected) in expected_activated.into_iter().enumerate() {
+        let (rec, res) = claim_and_complete_next(
+            &store,
+            w.id,
+            TaskAttemptStatus::Succeeded,
+            Some(json!((i + 1) * 10)),
+        )
+        .await;
+        assert_eq!(rec.task_instance.task_role, TaskRole::MapSubtask);
+        assert_eq!(res.activated_tasks, expected);
+    }
+
+    let (red_rec, red_res) =
+        claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(red_rec.task_instance.node_key, "reduce");
+    assert_eq!(
+        red_rec.task_instance.params_json["results"],
+        json!([10, 20, 30, 40])
+    );
+    assert_eq!(red_res.execution_status, ExecutionStatus::Succeeded);
+
+    // Case 2: empty array with empty_policy = skip -> reduce receives []
+    let (empty_exec, _) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: wf.workflow.id,
+            params_json: json!({}),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"items": []})),
+    )
+    .await;
+    let empty_detail = store
+        .get_execution_detail(empty_exec.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        empty_detail
+            .tasks
+            .iter()
+            .find(|t| t.node_key == "process")
+            .unwrap()
+            .status,
+        TaskInstanceStatus::Skipped
+    );
+    let (red_empty, red_empty_res) =
+        claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(red_empty.task_instance.node_key, "reduce");
+    assert_eq!(red_empty.task_instance.params_json["results"], json!([]));
+    assert_eq!(red_empty_res.execution_status, ExecutionStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn workflow_queue_policy_promotes_fifo() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-wfq", "default", vec!["linux".to_string()]))
+        .await
+        .unwrap();
+
+    let t0 = Utc::now();
+    let t1 = t0 + Duration::seconds(60);
+    let t2 = t0 + Duration::seconds(120);
+
+    let dag = DagDefinition {
+        schema_version: 1,
+        nodes: vec![wf_shell_node("step1"), wf_shell_node("step2")],
+        edges: vec![DagEdge {
+            from: "step1".into(),
+            to: "step2".into(),
+            condition: DagEdgeCondition::OnSuccess,
+            expr: None,
+        }],
+        ui: None,
+    };
+    let mut req = sample_workflow(ns.id, "wf-queue", dag);
+    req.schedule_kind = ScheduleKind::Cron;
+    req.cron_expr = Some("* * * * *".into());
+    req.next_fire_at = Some(t0);
+    req.concurrency_policy = ConcurrencyPolicy::Queue;
+    let wf = store.create_workflow(req).await.unwrap();
+
+    let fired = store
+        .fire_workflow_schedule(FireWorkflowScheduleRequest {
+            workflow_id: wf.workflow.id,
+            expected_next_fire_at: t0,
+            scheduled_times: vec![t0, t1],
+            new_next_fire_at: Some(t2),
+            disable_workflow: false,
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    let execs = match fired {
+        FireScheduleResult::Fired { executions, .. } => executions,
+        other => panic!("expected Fired, got {other:?}"),
+    };
+    assert_eq!(execs.len(), 2);
+
+    // Execution 1 has step1 ready; Execution 2 has both step1 and step2 blocked.
+    let d1 = store
+        .get_execution_detail(execs[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    let d2 = store
+        .get_execution_detail(execs[1].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d1.tasks
+            .iter()
+            .find(|t| t.node_key == "step1")
+            .unwrap()
+            .status,
+        TaskInstanceStatus::Ready
+    );
+    assert!(d2
+        .tasks
+        .iter()
+        .all(|t| t.status == TaskInstanceStatus::Blocked));
+
+    // Finish Execution 1 -> Execution 2's step1 becomes Ready (step2 stays Blocked).
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    let d2_mid = store
+        .get_execution_detail(execs[1].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(d2_mid
+        .tasks
+        .iter()
+        .all(|t| t.status == TaskInstanceStatus::Blocked));
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+
+    let d2_after = store
+        .get_execution_detail(execs[1].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        d2_after
+            .tasks
+            .iter()
+            .find(|t| t.node_key == "step1")
+            .unwrap()
+            .status,
+        TaskInstanceStatus::Ready
+    );
+    assert_eq!(
+        d2_after
+            .tasks
+            .iter()
+            .find(|t| t.node_key == "step2")
+            .unwrap()
+            .status,
+        TaskInstanceStatus::Blocked
+    );
 }

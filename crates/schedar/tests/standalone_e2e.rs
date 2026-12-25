@@ -606,6 +606,101 @@ async fn standalone_full_lifecycle_e2e() {
         3
     );
 
+    // 8c. Declarative DAG Workflow: list_items -> dynamic_map double_item (max_concurrency=2) -> sum_all.
+    let (wf_status, wf_created) = harness
+        .post_json(
+            "/api/v1/workflows",
+            serde_json::json!({
+                "namespace": "default",
+                "name": "e2e-dag-dynamic-map",
+                "enabled": true,
+                "schedule_kind": "none",
+                "dag": {
+                    "schema_version": 1,
+                    "nodes": [
+                        {
+                            "key": "list_items",
+                            "executor_type": "shell",
+                            "executor_config": {
+                                "script": "echo '::schedar:output::{\"items\":[1,2,3,4]}'"
+                            }
+                        },
+                        {
+                            "key": "double_item",
+                            "mode": "dynamic_map",
+                            "map_config": {
+                                "map_from": "nodes.list_items.output.items",
+                                "max_concurrency": 2,
+                                "max_items": 100,
+                                "empty_policy": "skip"
+                            },
+                            "executor_type": "shell",
+                            "executor_config": {
+                                "script": "echo \"::schedar:output::$(( {{ item }} * 2 ))\""
+                            },
+                            "params_json": {
+                                "item": "{{ item }}",
+                                "item_index": "{{ item_index }}"
+                            }
+                        },
+                        {
+                            "key": "sum_all",
+                            "executor_type": "shell",
+                            "executor_config": {
+                                "script": "echo '::schedar:output::{\"done\":true}'"
+                            },
+                            "params_json": {
+                                "outputs": "{{ nodes.double_item.outputs }}"
+                            }
+                        }
+                    ],
+                    "edges": [
+                        { "from": "list_items", "to": "double_item", "condition": "on_success" },
+                        { "from": "double_item", "to": "sum_all", "condition": "on_success" }
+                    ]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        wf_status,
+        reqwest::StatusCode::CREATED,
+        "create workflow: {wf_created}"
+    );
+    let wf_id = wf_created["workflow"]["id"]
+        .as_str()
+        .expect("workflow id")
+        .to_string();
+    let (wf_trig_status, wf_exec) = harness
+        .post_json(&format!("/api/v1/workflows/{wf_id}/trigger"), json!({}))
+        .await;
+    assert_eq!(
+        wf_trig_status,
+        reqwest::StatusCode::CREATED,
+        "trigger workflow: {wf_exec}"
+    );
+    let wf_exec_id = wf_exec["id"]
+        .as_str()
+        .expect("workflow exec id")
+        .to_string();
+    let wf_detail = harness
+        .wait_for_execution_status(&wf_exec_id, "succeeded")
+        .await;
+    let wf_tasks = wf_detail["tasks"].as_array().expect("workflow tasks");
+    assert_eq!(
+        wf_tasks
+            .iter()
+            .filter(|t| t["task_role"] == "map_subtask")
+            .count(),
+        4,
+        "expected 4 dynamic_map subtasks"
+    );
+    let sum_task = wf_tasks
+        .iter()
+        .find(|t| t["node_key"] == "sum_all")
+        .expect("sum_all task");
+    assert_eq!(sum_task["params_json"]["outputs"], json!([2, 4, 6, 8]));
+
     // 9. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
     harness.shutdown().await;
 }
