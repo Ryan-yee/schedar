@@ -433,7 +433,7 @@ async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
     assert_eq!(created["dispatch_mode"], "shard");
     assert_eq!(created["shard_total"], 4);
 
-    // Reject unimplemented map_reduce dispatch_mode.
+    // Accept map_reduce dispatch_mode.
     let resp = app
         .clone()
         .oneshot(
@@ -452,7 +452,7 @@ async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::CREATED);
 
     // Reject negative misfire_grace_ms.
     let resp = app

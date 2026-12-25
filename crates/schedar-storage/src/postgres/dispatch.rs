@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::alerts::enqueue_alerts_tx;
 
 use super::events::notify_task_ready_tx;
-use super::executions::recompute_execution_status_tx;
+use super::executions::{recompute_execution_status_tx, recompute_execution_status_with_reduce_tx};
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
 use crate::common::{next_task_status_on_complete, validate_terminal_attempt_status};
@@ -396,9 +396,12 @@ pub(super) async fn complete_task_attempt(
         }
     }
 
-    let execution_status =
-        recompute_execution_status_tx(&mut tx, task.execution_id, req.error_message.as_deref())
-            .await?;
+    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
+        &mut tx,
+        task.execution_id,
+        req.error_message.as_deref(),
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {
@@ -406,5 +409,6 @@ pub(super) async fn complete_task_attempt(
         execution_id: task.execution_id,
         task_status,
         execution_status,
+        spawned_reduce,
     }))
 }

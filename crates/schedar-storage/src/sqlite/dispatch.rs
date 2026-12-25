@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
 
-use super::executions::recompute_execution_status_tx;
+use super::executions::{recompute_execution_status_tx, recompute_execution_status_with_reduce_tx};
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
 use crate::common::{
@@ -460,7 +460,7 @@ pub(super) async fn complete_task_attempt(
         }
     }
 
-    let execution_status = recompute_execution_status_tx(
+    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
         &mut tx,
         task.execution_id,
         now_ms,
@@ -474,5 +474,6 @@ pub(super) async fn complete_task_attempt(
         execution_id: task.execution_id,
         task_status,
         execution_status,
+        spawned_reduce,
     }))
 }

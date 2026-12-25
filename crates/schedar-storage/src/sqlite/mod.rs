@@ -6,6 +6,7 @@ mod executions;
 mod jobs;
 mod logs;
 mod maintenance;
+mod mapreduce;
 mod migrate;
 mod namespaces;
 mod rows;
@@ -35,8 +36,9 @@ use crate::traits::{
     CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
     CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
     ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage,
-    UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SpawnSubtasksRequest,
+    SpawnSubtasksResult, Storage, UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest,
+    UpsertSecret,
 };
 
 #[derive(Clone)]
@@ -433,5 +435,12 @@ impl Storage for SqliteStore {
         req: CompleteAlertDeliveryRequest,
     ) -> StorageResult<bool> {
         alerts::complete_alert_delivery(self, req).await
+    }
+
+    async fn spawn_subtasks(
+        &self,
+        req: SpawnSubtasksRequest,
+    ) -> StorageResult<SpawnSubtasksResult> {
+        mapreduce::spawn_subtasks(self, req).await
     }
 }

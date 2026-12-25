@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use schedar_core::{
-    compute_initial_next_fire_at, DispatchMode, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
+    compute_initial_next_fire_at, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
     DEFAULT_WORKER_GROUP,
 };
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
@@ -77,7 +77,6 @@ pub async fn create_job(
         Some(req.misfire_grace_ms),
         Some(req.max_misfire_catchup),
         Some(req.shard_total),
-        Some(req.dispatch_mode),
     )?;
 
     let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
@@ -194,7 +193,6 @@ pub async fn update_job(
         req.misfire_grace_ms,
         req.max_misfire_catchup,
         req.shard_total,
-        req.dispatch_mode,
     )?;
 
     let next_fire_at_update = compute_updated_next_fire_at(&existing, &req)?;
@@ -405,7 +403,6 @@ pub async fn trigger_job(
     Ok((StatusCode::CREATED, Json(execution)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_job_limits(
     max_attempts: Option<i32>,
     timeout_ms: Option<i64>,
@@ -413,7 +410,6 @@ fn validate_job_limits(
     misfire_grace_ms: Option<i32>,
     max_misfire_catchup: Option<i32>,
     shard_total: Option<i32>,
-    dispatch_mode: Option<DispatchMode>,
 ) -> ApiResult<()> {
     if let Some(attempts) = max_attempts {
         if attempts < 1 {
@@ -444,11 +440,6 @@ fn validate_job_limits(
         if shards < 1 {
             return Err(ApiError::bad_request("shard_total must be >= 1"));
         }
-    }
-    if dispatch_mode == Some(DispatchMode::MapReduce) {
-        return Err(ApiError::bad_request(
-            "map_reduce dispatch_mode is not yet supported",
-        ));
     }
     Ok(())
 }

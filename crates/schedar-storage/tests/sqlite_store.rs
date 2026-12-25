@@ -9,8 +9,8 @@ use schedar_storage::{
     AlertDeliveryFilter, AuditLogFilter, CompleteAlertDeliveryRequest, CompleteTaskRequest,
     CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, FireScheduleRequest,
     FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk, RegisterWorkerRequest, RevokeReason,
-    SqliteStore, Storage, StorageBackend, StorageError, UpdateJob, UpsertSchedulerNodeRequest,
-    UpsertSecret,
+    SpawnSubtasksRequest, SqliteStore, Storage, StorageBackend, StorageError, SubtaskSpecInput,
+    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1475,4 +1475,180 @@ async fn alert_channels_outbox_enqueue_and_retry_backoff() {
     let exhausted = deliveries.iter().find(|d| d.id == d_id).unwrap();
     assert_eq!(exhausted.status, AlertDeliveryStatus::Failed);
     assert_eq!(exhausted.attempt_count, 2);
+}
+
+#[tokio::test]
+async fn map_reduce_spawns_idempotently_and_fans_in_reduce() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let mut job_req = sample_job(ns.id, "mr-job");
+    job_req.dispatch_mode = DispatchMode::MapReduce;
+    job_req.executor_config = json!({
+        "script": "echo map",
+        "reduce_config": { "script": "echo reduce" }
+    });
+    let job = store.create_job(job_req).await.unwrap();
+    let (exec, tasks) = store
+        .trigger_job_manual(job.id, json!({ "batch": 42 }), None)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_role, TaskRole::MapRoot);
+    assert_eq!(tasks[0].node_key, "map_root");
+
+    let (w, _) = store
+        .upsert_worker_register(RegisterWorkerRequest {
+            worker_key: "w-mr".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec!["linux".to_string()],
+            executors: vec![ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.2.0".to_string(),
+            max_slots: 8,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+
+    let root_claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let root_att = root_claimed[0].attempt.id;
+
+    let spawn_req = SpawnSubtasksRequest {
+        parent_task_instance_id: tasks[0].id,
+        parent_attempt_id: root_att,
+        batch_id: "b1".to_string(),
+        subtasks: vec![
+            SubtaskSpecInput {
+                node_key: "part-0".to_string(),
+                params_json: json!({ "v": 10 }),
+                executor_config: None,
+                priority: None,
+            },
+            SubtaskSpecInput {
+                node_key: "part-1".to_string(),
+                params_json: json!({ "v": 20 }),
+                executor_config: None,
+                priority: None,
+            },
+        ],
+    };
+    let s1 = store.spawn_subtasks(spawn_req.clone()).await.unwrap();
+    assert_eq!(s1.created_task_instance_ids.len(), 2);
+    assert!(!s1.deduplicated);
+    let s2 = store.spawn_subtasks(spawn_req).await.unwrap();
+    assert!(s2.deduplicated);
+    assert_eq!(s2.created_task_instance_ids, s1.created_task_instance_ids);
+
+    // Finish BOTH subtasks BEFORE map_root finishes; reduce must wait for map_root.
+    let sub_claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            4,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_claimed.len(), 2);
+    for (idx, sc) in sub_claimed.iter().enumerate() {
+        let r = store
+            .complete_task_attempt(CompleteTaskRequest {
+                task_instance_id: sc.task_instance.id,
+                attempt_id: sc.attempt.id,
+                status: TaskAttemptStatus::Succeeded,
+                exit_code: Some(0),
+                error_code: None,
+                error_message: None,
+                output_json: Some(json!({ "sum": (idx + 1) * 10 })),
+                metrics_json: None,
+                finished_at: Utc::now(),
+                retry_ready_at: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!r.spawned_reduce);
+    }
+
+    // Complete map_root -> triggers reduce fan-in!
+    let root_done = store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: tasks[0].id,
+            attempt_id: root_att,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: Some(json!({ "split": 2 })),
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(root_done.spawned_reduce);
+    assert!(!root_done.execution_status.is_terminal());
+
+    let detail = store.get_execution_detail(exec.id).await.unwrap().unwrap();
+    let reduce = detail
+        .tasks
+        .iter()
+        .find(|t| t.task_role == TaskRole::Reduce)
+        .expect("reduce task created");
+    assert_eq!(reduce.executor_config["script"], "echo reduce");
+    assert_eq!(reduce.params_json["subtask_results"].as_array().unwrap().len(), 2);
+    assert_eq!(reduce.params_json["map_root_output"]["split"], 2);
+
+    // Complete reduce -> execution succeeds.
+    let red_claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(red_claimed[0].task_instance.id, reduce.id);
+    let red_done = store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: reduce.id,
+            attempt_id: red_claimed[0].attempt.id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: Some(json!({ "total": 30 })),
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(red_done.execution_status, ExecutionStatus::Succeeded);
 }

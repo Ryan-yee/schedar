@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::grpc::auth::validate_bearer_token;
 use crate::grpc::handlers::{
     handle_dispatch_ack, handle_drain, handle_heartbeat, handle_log_batch, handle_register,
-    handle_task_completed, handle_task_started, send_reply,
+    handle_spawn_subtasks, handle_task_completed, handle_task_started,
 };
 use crate::grpc::{GrpcConfig, WorkerGrpcService};
 use crate::hub::ControlHub;
@@ -165,20 +165,11 @@ pub(crate) async fn dispatch_worker_message(
             }
         }
         v1::worker_message::Payload::SpawnSubtasks(spawn) => {
-            if registered_worker_id.is_none() {
+            if let Some(worker_id) = *registered_worker_id {
+                handle_spawn_subtasks(storage, hub, tx, worker_id, spawn).await;
+            } else {
                 tracing::warn!("ignoring SpawnSubtasks from unregistered worker stream");
-                return;
             }
-            let _ = send_reply(
-                tx,
-                v1::scheduler_message::Payload::SpawnSubtasksAck(v1::SpawnSubtasksAck {
-                    batch_id: spawn.batch_id,
-                    accepted: false,
-                    error_message: "SpawnSubtasks is not supported in v0.1".to_string(),
-                    created_task_instance_ids: Vec::new(),
-                }),
-            )
-            .await;
         }
     }
 }

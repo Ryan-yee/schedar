@@ -202,6 +202,29 @@ pub struct CompleteTaskResult {
     pub execution_id: Uuid,
     pub task_status: TaskInstanceStatus,
     pub execution_status: ExecutionStatus,
+    pub spawned_reduce: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtaskSpecInput {
+    pub node_key: String,
+    pub params_json: serde_json::Value,
+    pub executor_config: Option<serde_json::Value>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnSubtasksRequest {
+    pub parent_task_instance_id: Uuid,
+    pub parent_attempt_id: Uuid,
+    pub batch_id: String,
+    pub subtasks: Vec<SubtaskSpecInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnSubtasksResult {
+    pub created_task_instance_ids: Vec<Uuid>,
+    pub deduplicated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -676,5 +699,16 @@ pub trait Storage: Send + Sync + 'static {
         _req: CompleteAlertDeliveryRequest,
     ) -> StorageResult<bool> {
         Ok(false)
+    }
+
+    // --- Dynamic MapReduce ---
+
+    async fn spawn_subtasks(
+        &self,
+        _req: SpawnSubtasksRequest,
+    ) -> StorageResult<SpawnSubtasksResult> {
+        Err(StorageError::Internal(
+            "dynamic MapReduce subtasks are not supported by this storage implementation".into(),
+        ))
     }
 }

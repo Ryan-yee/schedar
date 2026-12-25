@@ -6,6 +6,7 @@ use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
+use super::mapreduce::maybe_spawn_reduce_tx;
 
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
@@ -19,6 +20,17 @@ pub(super) async fn recompute_execution_status_tx(
     now_ms: i64,
     error_message: Option<&str>,
 ) -> StorageResult<ExecutionStatus> {
+    let (status, _) =
+        recompute_execution_status_with_reduce_tx(tx, execution_id, now_ms, error_message).await?;
+    Ok(status)
+}
+
+pub(super) async fn recompute_execution_status_with_reduce_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution_id: Uuid,
+    now_ms: i64,
+    error_message: Option<&str>,
+) -> StorageResult<(ExecutionStatus, bool)> {
     let exec_row = sqlx::query(
         "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = ?",
     )
@@ -40,6 +52,8 @@ pub(super) async fn recompute_execution_status_tx(
         .try_get::<Option<i64>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+
+    let spawned_reduce = maybe_spawn_reduce_tx(tx, execution_id, cancel_requested, now_ms).await?;
 
     let task_rows = sqlx::query("SELECT status FROM task_instances WHERE execution_id = ?")
         .bind(execution_id.to_string())
@@ -106,7 +120,7 @@ pub(super) async fn recompute_execution_status_tx(
         }
     }
 
-    Ok(new_status)
+    Ok((new_status, spawned_reduce))
 }
 
 pub(super) async fn promote_next_queued_execution_tx(

@@ -6,8 +6,8 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
-
 use super::events::notify_cancel_tasks_tx;
+use super::mapreduce::maybe_spawn_reduce_tx;
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
 use crate::common::{compute_execution_status, parse_enum};
@@ -19,6 +19,16 @@ pub(super) async fn recompute_execution_status_tx(
     execution_id: Uuid,
     error_message: Option<&str>,
 ) -> StorageResult<ExecutionStatus> {
+    let (status, _) =
+        recompute_execution_status_with_reduce_tx(tx, execution_id, error_message).await?;
+    Ok(status)
+}
+
+pub(super) async fn recompute_execution_status_with_reduce_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    execution_id: Uuid,
+    error_message: Option<&str>,
+) -> StorageResult<(ExecutionStatus, bool)> {
     let exec_row = sqlx::query(
         "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = $1 FOR UPDATE",
     )
@@ -40,6 +50,8 @@ pub(super) async fn recompute_execution_status_tx(
         .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+
+    let spawned_reduce = maybe_spawn_reduce_tx(tx, execution_id, cancel_requested).await?;
 
     let task_rows = sqlx::query("SELECT status FROM task_instances WHERE execution_id = $1")
         .bind(execution_id)
@@ -111,7 +123,7 @@ pub(super) async fn recompute_execution_status_tx(
         }
     }
 
-    Ok(new_status)
+    Ok((new_status, spawned_reduce))
 }
 
 pub(super) async fn promote_next_queued_execution_tx(

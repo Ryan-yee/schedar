@@ -22,6 +22,7 @@ use crate::traits::{
 const NO_ELIGIBLE_WORKERS_MSG: &str = "no online workers matched broadcast target";
 
 struct TaskSpec {
+    node_key: &'static str,
     task_role: TaskRole,
     shard_index: i32,
     shard_total: i32,
@@ -109,6 +110,7 @@ async fn insert_job_execution_and_tasks(
             let total = job.shard_total.max(1);
             (0..total)
                 .map(|idx| TaskSpec {
+                    node_key: "main",
                     task_role: TaskRole::Shard,
                     shard_index: idx,
                     shard_total: total,
@@ -125,6 +127,7 @@ async fn insert_job_execution_and_tasks(
             if workers.is_empty() {
                 broadcast_failed = true;
                 vec![TaskSpec {
+                    node_key: "main",
                     task_role: TaskRole::Broadcast,
                     shard_index: 0,
                     shard_total: 1,
@@ -140,6 +143,7 @@ async fn insert_job_execution_and_tasks(
                     .into_iter()
                     .enumerate()
                     .map(|(idx, worker_id)| TaskSpec {
+                        node_key: "main",
                         task_role: TaskRole::Broadcast,
                         shard_index: idx as i32,
                         shard_total: total,
@@ -152,7 +156,19 @@ async fn insert_job_execution_and_tasks(
                     .collect()
             }
         }
-        DispatchMode::Normal | DispatchMode::MapReduce => vec![TaskSpec {
+        DispatchMode::MapReduce => vec![TaskSpec {
+            node_key: "map_root",
+            task_role: TaskRole::MapRoot,
+            shard_index: 0,
+            shard_total: 1,
+            pinned_worker_id: None,
+            status: initial_task_status,
+            error_code: None,
+            error_message: None,
+            finished_at: None,
+        }],
+        DispatchMode::Normal => vec![TaskSpec {
+            node_key: "main",
             task_role: TaskRole::Normal,
             shard_index: 0,
             shard_total: 1,
@@ -178,12 +194,12 @@ async fn insert_job_execution_and_tasks(
                 retry_max_backoff_ms, error_code, error_message, finished_at
             )
             VALUES (
-                $1, $2, $3, 'main', NULL, NULL,
-                $4, $5, $6, $7,
-                $8, $9, $10, $11,
-                $12, $13, $14, $15,
-                $16, 0, $17, $18, $19,
-                $20, $21, $22, $23
+                $1, $2, $3, $4, NULL, NULL,
+                $5, $6, $7, $8,
+                $9, $10, $11, $12,
+                $13, $14, $15, $16,
+                $17, 0, $18, $19, $20,
+                $21, $22, $23, $24
             )
             RETURNING *
             "#,
@@ -191,6 +207,7 @@ async fn insert_job_execution_and_tasks(
         .bind(task_id)
         .bind(exec_id)
         .bind(job.namespace_id)
+        .bind(spec.node_key)
         .bind(spec.task_role.as_str())
         .bind(spec.shard_index)
         .bind(spec.shard_total)

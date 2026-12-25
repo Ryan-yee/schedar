@@ -547,6 +547,65 @@ async fn standalone_full_lifecycle_e2e() {
         "expected redacted secret output, got: {sec_log_text:?}"
     );
 
+    // 8b. Dynamic MapReduce: map_root spawns 3 subtasks via ::schedar:spawn:: -> reduce sums outputs.
+    let (mr_job_status, mr_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            serde_json::json!({
+                "namespace": "default",
+                "name": "e2e-mapreduce",
+                "enabled": true,
+                "schedule_kind": "none",
+                "dispatch_mode": "map_reduce",
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": "echo '::schedar:spawn::{\"batch_id\":\"e2e-b1\",\"subtasks\":[{\"node_key\":\"m0\",\"params\":{\"n\":2},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":2}\"}},{\"node_key\":\"m1\",\"params\":{\"n\":3},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":3}\"}},{\"node_key\":\"m2\",\"params\":{\"n\":5},\"executor_config\":{\"script\":\"echo ::schedar:output::{\\\"v\\\":5}\"}}]}'; echo '::schedar:output::{\"spawned\":3}'",
+                    "reduce_config": {
+                        "script": "echo \"reduced_params=$SCHEDAR_PARAMS_JSON\""
+                    }
+                },
+                "target_group": "default",
+                "timeout_ms": 15000,
+                "max_attempts": 1
+            }),
+        )
+        .await;
+    assert_eq!(
+        mr_job_status,
+        reqwest::StatusCode::CREATED,
+        "create map_reduce job: {mr_job}"
+    );
+    let mr_job_id = mr_job["id"].as_str().expect("mr job id").to_string();
+    let mr_exec_id = harness.trigger_job(&mr_job_id).await;
+    let mr_detail = harness
+        .wait_for_execution_status(&mr_exec_id, "succeeded")
+        .await;
+    let mr_tasks = mr_detail["tasks"].as_array().expect("mr tasks array");
+    assert_eq!(
+        mr_tasks.len(),
+        5,
+        "expected map_root + 3 subtasks + reduce, got: {mr_tasks:?}"
+    );
+    assert!(mr_tasks.iter().any(|t| t["task_role"] == "map_root"));
+    assert_eq!(
+        mr_tasks
+            .iter()
+            .filter(|t| t["task_role"] == "map_subtask")
+            .count(),
+        3
+    );
+    let reduce_task = mr_tasks
+        .iter()
+        .find(|t| t["task_role"] == "reduce")
+        .expect("reduce task");
+    assert_eq!(
+        reduce_task["params_json"]["subtask_results"]
+            .as_array()
+            .expect("subtask_results")
+            .len(),
+        3
+    );
+
     // 9. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
     harness.shutdown().await;
 }

@@ -19,8 +19,9 @@ use crate::traits::{
     CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
     CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
     ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent,
-    UpdateAlertChannel, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SpawnSubtasksRequest,
+    SpawnSubtasksResult, Storage, StorageEvent, UpdateAlertChannel, UpdateJob,
+    UpsertSchedulerNodeRequest, UpsertSecret,
 };
 
 /// Concrete storage backend selected from a database URL scheme.
@@ -376,5 +377,12 @@ impl Storage for StorageBackend {
         req: CompleteAlertDeliveryRequest,
     ) -> StorageResult<bool> {
         delegate!(self, s => s.complete_alert_delivery(req).await)
+    }
+
+    async fn spawn_subtasks(
+        &self,
+        req: SpawnSubtasksRequest,
+    ) -> StorageResult<SpawnSubtasksResult> {
+        delegate!(self, s => s.spawn_subtasks(req).await)
     }
 }
