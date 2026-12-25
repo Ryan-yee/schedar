@@ -63,6 +63,18 @@ When modifying `ui/`, commit the updated `ui/dist/` artifacts only if your chang
 
 ---
 
+### Frontend Development (Optional)
+
+Pre-built assets live in `ui/dist/`, so Node.js is only required when modifying the Web UI:
+
+```bash
+cd ui && npm install
+npm run dev      # Vite dev server with proxy for /api, /healthz, /readyz, and /metrics
+npm run build    # Type-check and rebuild ui/dist/; re-run `cargo build --bin schedar` to embed
+```
+
+---
+
 ## Pull Request Checklist
 
 - [ ] Changes stay minimal and respect crate dependency boundaries.
@@ -71,3 +83,16 @@ When modifying `ui/`, commit the updated `ui/dist/` artifacts only if your chang
 - [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and relevant `cargo test` commands pass.
 - [ ] Public English documentation is updated if CLI flags, endpoints, config, or protocol behavior changed.
 - [ ] Commit messages follow Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`).
+
+---
+
+## Releases
+
+Pushing a `v*` SemVer tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which validates the tag against `Cargo.toml`, builds the embedded UI, produces Linux/macOS (`amd64`/`arm64`) archives with checksums, extracts notes from [`CHANGELOG.md`](./CHANGELOG.md), publishes a GitHub Release, and pushes multi-arch container images to GHCR.
+
+Before tagging a release, update `[workspace.package] version` in [`Cargo.toml`](./Cargo.toml) and add the corresponding section to [`CHANGELOG.md`](./CHANGELOG.md), then push the tag:
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin main --tags
+```

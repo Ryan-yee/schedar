@@ -31,6 +31,28 @@ The `schedar` binary acts as the composition root:
 
 ---
 
+## Workspace Layout
+
+Schedar is organized as a layered Rust workspace with strict one-way dependencies across 8 crates:
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `schedar-core` | Pure domain models, enums, state machine rules, Cron/DST math, retry backoff, and shared constants (zero I/O) |
+| `schedar-proto` | `worker.proto` code generation and conversions between protobuf messages and `schedar-core` types |
+| `schedar-storage` | `Storage` trait and mirrored SQLite / PostgreSQL implementations with embedded SQL migrations |
+| `schedar-scheduler` | Two-stage trigger engine, local-stream dispatcher, lease reaper, worker registry, `ControlHub`/`LogHub`, and gRPC server |
+| `schedar-worker` | Bidirectional gRPC connection loop, slot reconciliation, redacted log buffer, and `shell`/`http` executors |
+| `schedar-api` | Axum REST/SSE API, OpenAPI generation, Prometheus metrics, `SchedulerBridge`, and `rust-embed` UI serving |
+| `schedar-cli` | `schedarctl` CLI client (HTTP/SSE only) |
+| `schedar` | Composition root wiring dependencies, listeners, CLI modes, and graceful shutdown |
+
+Shared top-level directories:
+- `proto/` — Single source of truth for the gRPC / Protobuf worker contract.
+- `migrations/` — Independent SQL migration sets for `sqlite/` and `postgres/`.
+- `ui/` — Vite + React + TypeScript frontend compiled into `ui/dist/` and embedded into the `schedar` binary.
+
+---
+
 ## Core Design Invariants
 
 1. **Three-layer execution model**: Every run progresses through `Execution -> TaskInstance -> TaskAttempt`. Retries create new attempts under the same task instance instead of mutating previous execution records.
