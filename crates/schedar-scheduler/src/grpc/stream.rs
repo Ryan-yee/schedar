@@ -26,6 +26,7 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 impl WorkerService for WorkerGrpcService {
     type ConnectStream = ReceiverStream<Result<v1::SchedulerMessage, Status>>;
 
+    #[allow(clippy::result_large_err)]
     async fn connect(
         &self,
         request: Request<Streaming<v1::WorkerMessage>>,

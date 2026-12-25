@@ -76,8 +76,6 @@ impl WorkerConfig {
     }
 
     /// Validates configuration invariants before starting the worker runtime.
-    // Preserves public `WorkerError::GrpcStatus(tonic::Status)` without breaking callers.
-    #[allow(clippy::result_large_err)]
     pub fn validate(&self) -> Result<(), WorkerError> {
         if self.server_addr.trim().is_empty() {
             return Err(WorkerError::InvalidConfig(

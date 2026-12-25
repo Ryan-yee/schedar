@@ -120,7 +120,7 @@ impl WorkerAgent {
                             }
                         }
                         Ok(None) => return Ok(SessionOutcome::Disconnected),
-                        Err(status) => return Err(WorkerError::GrpcStatus(status)),
+                        Err(status) => return Err(WorkerError::from(status)),
                     }
                 }
 
@@ -162,8 +162,6 @@ impl WorkerAgent {
         }
     }
 
-    // Preserves public `WorkerError::GrpcStatus(tonic::Status)` without breaking callers.
-    #[allow(clippy::result_large_err)]
     fn build_connect_request(
         &self,
         wire_rx: mpsc::Receiver<v1::WorkerMessage>,
@@ -198,7 +196,7 @@ impl WorkerAgent {
                 match msg? {
                     Some(frame) => match frame.payload {
                         Some(v1::scheduler_message::Payload::RegisterAck(ack)) => Ok(Some(ack)),
-                        other => Err(WorkerError::GrpcStatus(tonic::Status::internal(format!(
+                        other => Err(WorkerError::from(tonic::Status::internal(format!(
                             "expected RegisterAck as first frame, got {other:?}"
                         )))),
                     },

@@ -10,7 +10,7 @@ pub enum WorkerError {
     Transport(#[from] tonic::transport::Error),
 
     #[error("gRPC status error: {0}")]
-    GrpcStatus(#[from] tonic::Status),
+    GrpcStatus(#[from] Box<tonic::Status>),
 
     #[error("registration rejected by scheduler: {0}")]
     RegistrationRejected(String),
@@ -23,4 +23,24 @@ pub enum WorkerError {
 
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+impl From<tonic::Status> for WorkerError {
+    fn from(status: tonic::Status) -> Self {
+        Self::GrpcStatus(Box::new(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkerError;
+
+    #[test]
+    fn worker_error_size_is_under_clippy_limit() {
+        assert!(
+            std::mem::size_of::<WorkerError>() < 128,
+            "WorkerError size {} must be < 128 bytes",
+            std::mem::size_of::<WorkerError>()
+        );
+    }
 }

@@ -70,8 +70,6 @@ pub struct WorkerAgent {
 
 impl WorkerAgent {
     /// Creates a new `WorkerAgent` after validating `config`.
-    // Preserves public `WorkerError::GrpcStatus(tonic::Status)` without breaking callers.
-    #[allow(clippy::result_large_err)]
     pub fn new(config: WorkerConfig) -> Result<Self, WorkerError> {
         config.validate()?;
         Ok(Self {
