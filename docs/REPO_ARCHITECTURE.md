@@ -37,11 +37,13 @@ schedar/
 ├── migrations/                 # 双后端独立演进的 SQL 迁移脚本（编译期嵌入）
 │   ├── postgres/0001_init.sql
 │   └── sqlite/0001_init.sql
-├── ui/                         # 零 CDN 离线内嵌 Web UI 静态资源
-│   └── dist/
-│       ├── index.html
-│       ├── styles.css
-│       └── app.js
+├── ui/                         # Vite + React + TypeScript 前端工程（构建产物内嵌至 schedar-api）
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vite.config.ts          # dev proxy -> http://127.0.0.1:8080；outDir: dist
+│   ├── index.html
+│   ├── src/                    # api/ components/ hooks/ styles/ types/ utils/
+│   └── dist/                   # 构建产物（rust-embed 嵌入单二进制）
 ├── docs/                       # 架构 RFC、仓库架构与开发规范
 │   ├── README.md
 │   ├── DEVELOPMENT.md

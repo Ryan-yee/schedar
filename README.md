@@ -104,7 +104,17 @@ cargo run --bin schedarctl -- --server http://127.0.0.1:8080 executions cancel <
 顶层共享契约与资产目录：
 - `proto/`：gRPC / Protobuf 契约单一事实源
 - `migrations/`：`postgres/` 与 `sqlite/` 独立演进的 SQL 迁移脚本
-- `ui/dist/`：零 CDN 离线内嵌 Web UI 静态资源
+- `ui/`：**Vite + React + TypeScript** 前端工程（开发期 `npm run dev` 热更新并代理 `/api`；构建产物输出至 `ui/dist/`，经 `rust-embed` 内嵌进单二进制）
+
+### 前端开发（可选）
+
+普通使用与 `cargo build` 无需安装 Node.js（仓库已包含预构建的 `ui/dist/`）。如需修改 Web UI：
+
+```bash
+cd ui && npm install
+npm run dev      # 启动 Vite 开发服务器（代理 /api、/healthz、/readyz、/metrics 到 http://127.0.0.1:8080）
+npm run build    # TypeScript 检查并构建到 ui/dist/，随后执行 cargo build --bin schedar 重新内嵌
+```
 
 ---
 

@@ -72,7 +72,7 @@ async fn health_metrics_openapi_and_embedded_ui() {
     assert_eq!(doc["info"]["title"], "Schedar Control Plane API");
     assert!(doc["paths"]["/api/v1/jobs"].is_object());
 
-    // Embedded Web UI index.html and app.js
+    // Embedded Web UI index.html and Vite hashed JS bundle
     let resp = app
         .clone()
         .oneshot(Request::get("/").body(Body::empty()).unwrap())
@@ -86,10 +86,38 @@ async fn health_metrics_openapi_and_embedded_ui() {
         .to_str()
         .unwrap()
         .contains("text/html"));
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-cache"
+    );
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let script_marker = "src=\"";
+    let start = html
+        .find(script_marker)
+        .expect("index.html should reference a JS bundle")
+        + script_marker.len();
+    let end = start + html[start..].find('"').expect("closing quote");
+    let raw_src = &html[start..end];
+    let asset_path = format!(
+        "/{}",
+        raw_src.trim_start_matches("./").trim_start_matches('/')
+    );
 
     let resp = app
         .clone()
-        .oneshot(Request::get("/app.js").body(Body::empty()).unwrap())
+        .oneshot(Request::get(&asset_path).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -100,6 +128,40 @@ async fn health_metrics_openapi_and_embedded_ui() {
         .to_str()
         .unwrap()
         .contains("javascript"));
+    assert!(resp
+        .headers()
+        .get("cache-control")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("immutable"));
+
+    // Missing static asset returns 404 (not SPA HTML)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/assets/does-not-exist.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Client-side route falls back to index.html
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/jobs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
 
     // Unknown API path returns JSON 404 (not SPA HTML)
     let resp = app

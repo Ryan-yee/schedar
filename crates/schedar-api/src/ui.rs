@@ -33,6 +33,12 @@ pub async fn static_handler(uri: Uri) -> Response {
         return asset_response(requested, asset.data.into_owned());
     }
 
+    // Return 404 for missing static asset paths instead of serving index.html.
+    let last_segment = raw_path.rsplit('/').next().unwrap_or(raw_path);
+    if raw_path.starts_with("assets/") || last_segment.contains('.') {
+        return (StatusCode::NOT_FOUND, "Asset not found").into_response();
+    }
+
     // SPA fallback for client-side routes without a file extension.
     if let Some(index) = UiAssets::get("index.html") {
         return asset_response("index.html", index.data.into_owned());
@@ -45,6 +51,8 @@ fn asset_response(path: &str, body: Vec<u8>) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let cache_control = if path == "index.html" {
         "no-cache"
+    } else if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
     } else {
         "public, max-age=300"
     };
