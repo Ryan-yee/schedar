@@ -199,20 +199,18 @@ where
         let mut collector = FieldCollector::new();
         attrs.record(&mut collector);
 
-        let (trace_id, parent_span_id) = match collector
-            .traceparent
-            .as_deref()
-            .and_then(parse_traceparent)
-        {
-            Some(tc) => (tc.trace_id_hex(), Some(tc.span_id_hex())),
-            None => match span
-                .parent()
-                .and_then(|p| p.extensions().get::<SpanData>().map(|d| (d.trace_id.clone(), d.span_id.clone())))
-            {
-                Some((tid, pid)) => (tid, Some(pid)),
-                None => (random_hex::<16>(), None),
-            },
-        };
+        let (trace_id, parent_span_id) =
+            match collector.traceparent.as_deref().and_then(parse_traceparent) {
+                Some(tc) => (tc.trace_id_hex(), Some(tc.span_id_hex())),
+                None => match span.parent().and_then(|p| {
+                    p.extensions()
+                        .get::<SpanData>()
+                        .map(|d| (d.trace_id.clone(), d.span_id.clone()))
+                }) {
+                    Some((tid, pid)) => (tid, Some(pid)),
+                    None => (random_hex::<16>(), None),
+                },
+            };
 
         let mut attrs_out = collector.attrs;
         attrs_out.push(OtlpKeyValue {
@@ -257,11 +255,7 @@ where
     }
 }
 
-async fn run_exporter_loop(
-    url: String,
-    service_name: String,
-    mut rx: mpsc::Receiver<OtlpSpan>,
-) {
+async fn run_exporter_loop(url: String, service_name: String, mut rx: mpsc::Receiver<OtlpSpan>) {
     let client = match Client::builder().timeout(Duration::from_secs(5)).build() {
         Ok(c) => c,
         Err(_) => return,

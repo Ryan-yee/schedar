@@ -164,8 +164,14 @@ pub(crate) async fn execute(ctx: &ExecutorContext) -> ExecutionResult {
     );
     env_map.insert("SCHEDAR_PARAMS_JSON".to_string(), ctx.params_json.clone());
     env_map.insert("SCHEDAR_TASK_ROLE".to_string(), ctx.task_role.clone());
-    env_map.insert("SCHEDAR_SHARD_INDEX".to_string(), ctx.shard_index.to_string());
-    env_map.insert("SCHEDAR_SHARD_TOTAL".to_string(), ctx.shard_total.to_string());
+    env_map.insert(
+        "SCHEDAR_SHARD_INDEX".to_string(),
+        ctx.shard_index.to_string(),
+    );
+    env_map.insert(
+        "SCHEDAR_SHARD_TOTAL".to_string(),
+        ctx.shard_total.to_string(),
+    );
     if !ctx.traceparent.is_empty() {
         env_map.insert("SCHEDAR_TRACEPARENT".to_string(), ctx.traceparent.clone());
         env_map.insert("TRACEPARENT".to_string(), ctx.traceparent.clone());
@@ -452,7 +458,8 @@ mod tests {
     #[tokio::test]
     async fn docker_executor_runs_mock_cli_and_captures_output_marker() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("schedar-docker-test-{}", uuid::Uuid::now_v7()));
+        let dir =
+            std::env::temp_dir().join(format!("schedar-docker-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("mock-docker");
         std::fs::write(

@@ -29,7 +29,9 @@ async fn load_attempt_log_chunks(
     after_seq: Option<i64>,
     limit: i64,
 ) -> crate::error::ApiResult<Vec<TaskLogChunk>> {
-    let chunks = storage.list_log_chunks(attempt_id, after_seq, limit).await?;
+    let chunks = storage
+        .list_log_chunks(attempt_id, after_seq, limit)
+        .await?;
     if !chunks.is_empty() {
         return Ok(chunks);
     }

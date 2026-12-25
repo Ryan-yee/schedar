@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 
-use super::{parse_grpc_tls_config, parse_log_archive_config, run_control_plane, ControlPlaneConfig};
+use super::{
+    parse_grpc_tls_config, parse_log_archive_config, run_control_plane, ControlPlaneConfig,
+};
 use crate::cli::ServerArgs;
 
 pub async fn run(args: ServerArgs) -> Result<()> {

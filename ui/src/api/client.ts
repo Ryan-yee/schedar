@@ -1,4 +1,7 @@
 import type {
+  AlertChannel,
+  AlertChannelPayload,
+  AlertDelivery,
   ApiKey,
   AuditLog,
   AuthMeResponse,
@@ -13,6 +16,7 @@ import type {
   Role,
   SecretMetadata,
   StatsResponse,
+  TestAlertChannelResponse,
   Worker,
 } from '../types/api';
 
@@ -137,6 +141,30 @@ export const api = {
   listAuditLogs: (namespace: string, limit = 100) =>
     apiRequest<ListResponse<AuditLog>>(
       `api/v1/audit-logs?namespace=${encodeURIComponent(namespace)}&limit=${encodeURIComponent(limit)}`
+    ),
+  listAlertChannels: (namespace: string) =>
+    apiRequest<ListResponse<AlertChannel>>(
+      `api/v1/alerts/channels?namespace=${encodeURIComponent(namespace)}`
+    ),
+  createAlertChannel: (payload: AlertChannelPayload) =>
+    apiRequest<AlertChannel>('api/v1/alerts/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateAlertChannel: (id: string, payload: Partial<AlertChannelPayload>) =>
+    apiRequest<AlertChannel>(`api/v1/alerts/channels/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteAlertChannel: (id: string) =>
+    apiRequest<void>(`api/v1/alerts/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testAlertChannel: (id: string) =>
+    apiRequest<TestAlertChannelResponse>(`api/v1/alerts/channels/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+  listAlertDeliveries: (namespace: string, limit = 100) =>
+    apiRequest<ListResponse<AlertDelivery>>(
+      `api/v1/alerts/deliveries?namespace=${encodeURIComponent(namespace)}&limit=${encodeURIComponent(limit)}`
     ),
 };
 

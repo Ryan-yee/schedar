@@ -204,10 +204,9 @@ fn encode_payload(config: &GrpcConfig) -> Result<Vec<u8>, String> {
         "json" => serde_json::to_vec(&config.payload)
             .map_err(|err| format!("failed to serialize gRPC JSON payload: {err}")),
         "raw_base64" => {
-            let b64 = config
-                .payload
-                .as_str()
-                .ok_or_else(|| "raw_base64 codec requires 'payload' to be a base64 string".to_string())?;
+            let b64 = config.payload.as_str().ok_or_else(|| {
+                "raw_base64 codec requires 'payload' to be a base64 string".to_string()
+            })?;
             BASE64_STANDARD
                 .decode(b64.trim())
                 .map_err(|err| format!("invalid base64 payload: {err}"))
@@ -518,7 +517,10 @@ mod tests {
             resolve_path("pkg.Svc", "Run").unwrap().as_str(),
             "/pkg.Svc/Run"
         );
-        assert_eq!(resolve_path("", "/pkg.Svc/Run").unwrap().as_str(), "/pkg.Svc/Run");
+        assert_eq!(
+            resolve_path("", "/pkg.Svc/Run").unwrap().as_str(),
+            "/pkg.Svc/Run"
+        );
         assert!(resolve_path("", "Run").is_err());
         assert!(resolve_path("pkg.Svc", "").is_err());
     }
@@ -549,8 +551,9 @@ mod tests {
                     type Response = Vec<u8>;
                     type Future = std::pin::Pin<
                         Box<
-                            dyn std::future::Future<Output = Result<tonic::Response<Vec<u8>>, Status>>
-                                + Send,
+                            dyn std::future::Future<
+                                    Output = Result<tonic::Response<Vec<u8>>, Status>,
+                                > + Send,
                         >,
                     >;
                     fn call(&mut self, req: Request<Vec<u8>>) -> Self::Future {
@@ -601,7 +604,11 @@ mod tests {
 
         let res = execute(&ctx).await;
         server.abort();
-        assert_eq!(res.status, schedar_proto::v1::TaskTerminalStatus::Succeeded, "{res:?}");
+        assert_eq!(
+            res.status,
+            schedar_proto::v1::TaskTerminalStatus::Succeeded,
+            "{res:?}"
+        );
         let parsed: Value = serde_json::from_str(&res.output_json).unwrap();
         assert_eq!(parsed["grpc_status"], "OK");
         assert_eq!(parsed["body"]["echo"]["hello"], "grpc");

@@ -157,7 +157,9 @@ pub(super) async fn spawn_subtasks(
         .bind(now_ms)
         .execute(&mut *tx)
         .await
-        .map_err(|e| StorageError::Conflict(format!("duplicate subtask node_key `{node_key}`: {e}")))?;
+        .map_err(|e| {
+            StorageError::Conflict(format!("duplicate subtask node_key `{node_key}`: {e}"))
+        })?;
 
         created_ids.push(task_id);
     }

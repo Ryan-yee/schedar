@@ -86,7 +86,10 @@ pub enum AlertsCommand {
         #[arg(long)]
         url: String,
         /// Comma-separated events (`execution_failed,execution_timed_out,retry_exhausted`).
-        #[arg(long, default_value = "execution_failed,execution_timed_out,retry_exhausted")]
+        #[arg(
+            long,
+            default_value = "execution_failed,execution_timed_out,retry_exhausted"
+        )]
         events: String,
         /// Optional signing secret.
         #[arg(long)]
@@ -308,7 +311,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     config["secret"] = serde_json::Value::String(sec);
                 }
                 let ch = client
-                    .create_alert_channel(&namespace, &name, &kind, &event_list, config, max_retries)
+                    .create_alert_channel(
+                        &namespace,
+                        &name,
+                        &kind,
+                        &event_list,
+                        config,
+                        max_retries,
+                    )
                     .await?;
                 output::print_alert_channel(&ch, json)?;
             }

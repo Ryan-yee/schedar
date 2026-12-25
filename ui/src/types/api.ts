@@ -1,11 +1,11 @@
-export type ViewId = 'overview' | 'jobs' | 'executions' | 'workers' | 'security';
+export type ViewId = 'overview' | 'jobs' | 'executions' | 'workers' | 'alerts' | 'security';
 export type Role = 'viewer' | 'operator' | 'admin';
 
 export type ScheduleKind = 'cron' | 'once' | 'none';
 export type MisfirePolicy = 'ignore' | 'fire_once' | 'fire_all';
 export type ConcurrencyPolicy = 'allow' | 'forbid' | 'replace' | 'queue';
-export type DispatchMode = 'normal' | 'broadcast' | 'shard';
-export type ExecutorType = 'shell' | 'http';
+export type DispatchMode = 'normal' | 'broadcast' | 'shard' | 'map_reduce';
+export type ExecutorType = 'shell' | 'http' | 'grpc' | 'docker' | 'k8s_job';
 export type ExecutionStatus =
   | 'pending'
   | 'running'
@@ -126,6 +126,7 @@ export interface Execution {
   trigger_kind: string;
   scheduled_time: string | null;
   status: ExecutionStatus;
+  traceparent?: string | null;
   error_message: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -146,6 +147,7 @@ export interface TaskInstance {
   status: TaskInstanceStatus;
   attempt_count: number;
   max_attempts: number;
+  output_json?: unknown;
   error_code: string | null;
   error_message: string | null;
   started_at: string | null;
@@ -160,8 +162,10 @@ export interface TaskAttempt {
   worker_id: string | null;
   status: TaskAttemptStatus;
   exit_code: number | null;
+  output_json?: unknown;
   error_code: string | null;
   error_message: string | null;
+  log_uri?: string | null;
   log_bytes: number;
   log_truncated: boolean;
   dispatched_at: string | null;
@@ -251,4 +255,54 @@ export interface AuditLog {
   resource_id: string | null;
   detail_json: Record<string, unknown>;
   created_at: string;
+}
+
+export type AlertChannelKind = 'webhook' | 'feishu' | 'slack' | 'dingtalk';
+export type AlertEventKind = 'execution_failed' | 'execution_timed_out' | 'retry_exhausted';
+export type AlertDeliveryStatus = 'pending' | 'delivering' | 'succeeded' | 'failed';
+
+export interface AlertChannel {
+  id: string;
+  namespace_id: string;
+  name: string;
+  kind: AlertChannelKind;
+  enabled: boolean;
+  events: AlertEventKind[];
+  config_json: Record<string, unknown>;
+  max_retries: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertChannelPayload {
+  namespace?: string;
+  name: string;
+  kind: AlertChannelKind;
+  enabled: boolean;
+  events: AlertEventKind[];
+  config_json: Record<string, unknown>;
+  max_retries: number;
+}
+
+export interface AlertDelivery {
+  id: string;
+  channel_id: string;
+  namespace_id: string;
+  event_kind: AlertEventKind;
+  execution_id: string;
+  task_instance_id: string | null;
+  status: AlertDeliveryStatus;
+  attempt_count: number;
+  max_attempts: number;
+  next_attempt_at: string;
+  last_http_status: number | null;
+  last_error: string | null;
+  delivered_at: string | null;
+  created_at: string;
+}
+
+export interface TestAlertChannelResponse {
+  delivered: boolean;
+  http_status: number | null;
+  error: string | null;
 }

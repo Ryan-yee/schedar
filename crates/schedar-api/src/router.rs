@@ -58,7 +58,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::put(handlers::update_alert_channel)
                 .delete(handlers::delete_alert_channel),
         )
-        .route("/alerts/channels/:id/test", post(handlers::test_alert_channel))
+        .route(
+            "/alerts/channels/:id/test",
+            post(handlers::test_alert_channel),
+        )
         .route("/alerts/deliveries", get(handlers::list_alert_deliveries));
 
     Router::new()

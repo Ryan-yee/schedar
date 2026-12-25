@@ -21,9 +21,8 @@ fn row_to_alert_channel(row: &SqliteRow) -> StorageResult<AlertChannel> {
     let kind: String = row.try_get("kind")?;
     let enabled: i64 = row.try_get("enabled")?;
     let events_raw: String = row.try_get("events")?;
-    let event_strs: Vec<String> = serde_json::from_str(&events_raw).map_err(|e| {
-        StorageError::Internal(format!("invalid alert_channels.events JSON: {e}"))
-    })?;
+    let event_strs: Vec<String> = serde_json::from_str(&events_raw)
+        .map_err(|e| StorageError::Internal(format!("invalid alert_channels.events JSON: {e}")))?;
     let events = event_strs
         .iter()
         .map(|s| parse_enum("alert_channels.events", s))
@@ -53,9 +52,15 @@ fn row_to_alert_delivery(row: &SqliteRow) -> StorageResult<AlertDelivery> {
     Ok(AlertDelivery {
         id: parse_uuid("alert_deliveries.id", row.try_get("id")?)?,
         channel_id: parse_uuid("alert_deliveries.channel_id", row.try_get("channel_id")?)?,
-        namespace_id: parse_uuid("alert_deliveries.namespace_id", row.try_get("namespace_id")?)?,
+        namespace_id: parse_uuid(
+            "alert_deliveries.namespace_id",
+            row.try_get("namespace_id")?,
+        )?,
         event_kind: parse_enum("alert_deliveries.event_kind", &event_kind)?,
-        execution_id: parse_uuid("alert_deliveries.execution_id", row.try_get("execution_id")?)?,
+        execution_id: parse_uuid(
+            "alert_deliveries.execution_id",
+            row.try_get("execution_id")?,
+        )?,
         task_instance_id: parse_opt_uuid(
             "alert_deliveries.task_instance_id",
             row.try_get("task_instance_id")?,
@@ -70,7 +75,10 @@ fn row_to_alert_delivery(row: &SqliteRow) -> StorageResult<AlertDelivery> {
         )?,
         last_http_status: last_http_status.map(|v| v as i32),
         last_error: row.try_get("last_error")?,
-        delivered_at: opt_ms_to_dt("alert_deliveries.delivered_at", row.try_get("delivered_at")?)?,
+        delivered_at: opt_ms_to_dt(
+            "alert_deliveries.delivered_at",
+            row.try_get("delivered_at")?,
+        )?,
         created_at: ms_to_dt("alert_deliveries.created_at", row.try_get("created_at")?)?,
         updated_at: ms_to_dt("alert_deliveries.updated_at", row.try_get("updated_at")?)?,
     })

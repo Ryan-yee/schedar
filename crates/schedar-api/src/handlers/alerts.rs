@@ -33,7 +33,9 @@ fn validate_channel_config(config: &serde_json::Value) -> ApiResult<()> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("alert channel config_json requires a non-empty 'url'"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request("alert channel config_json requires a non-empty 'url'")
+        })?;
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(ApiError::bad_request(
             "alert channel url must start with http:// or https://",
@@ -225,7 +227,9 @@ pub async fn delete_alert_channel(
 ) -> ApiResult<StatusCode> {
     let deleted = state.storage.delete_alert_channel(id).await?;
     if !deleted {
-        return Err(ApiError::not_found(format!("alert channel `{id}` not found")));
+        return Err(ApiError::not_found(format!(
+            "alert channel `{id}` not found"
+        )));
     }
     record_audit(
         &state,

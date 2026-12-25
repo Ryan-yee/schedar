@@ -354,9 +354,13 @@ impl S3ArchiveStore {
         );
         let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.region);
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
+        let string_to_sign =
+            format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{req_hash}");
 
-        let k_date = hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), date_stamp.as_bytes());
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.secret_key).as_bytes(),
+            date_stamp.as_bytes(),
+        );
         let k_region = hmac_sha256(&k_date, self.region.as_bytes());
         let k_service = hmac_sha256(&k_region, b"s3");
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -511,7 +515,10 @@ mod tests {
         assert_eq!(decoded, chunks);
 
         // Path traversal rejected.
-        assert!(store.put_object("../escape.txt", b"no".to_vec()).await.is_err());
+        assert!(store
+            .put_object("../escape.txt", b"no".to_vec())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -553,11 +560,13 @@ mod tests {
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                         .await;
                 } else {
-                    let data = obj_c.lock().unwrap().get(&path).cloned().unwrap_or_default();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        data.len()
-                    );
+                    let data = obj_c
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or_default();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len());
                     let _ = socket.write_all(resp.as_bytes()).await;
                     let _ = socket.write_all(&data).await;
                 }

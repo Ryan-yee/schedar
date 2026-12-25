@@ -1313,7 +1313,10 @@ async fn alert_channels_outbox_enqueue_and_retry_backoff() {
             name: "ops-webhook".to_string(),
             kind: AlertChannelKind::Webhook,
             enabled: true,
-            events: vec![AlertEventKind::ExecutionFailed, AlertEventKind::RetryExhausted],
+            events: vec![
+                AlertEventKind::ExecutionFailed,
+                AlertEventKind::RetryExhausted,
+            ],
             config_json: json!({ "url": "http://127.0.0.1:9999/hook", "secret": "s3cr3t" }),
             max_retries: 2,
         })
@@ -1617,7 +1620,13 @@ async fn map_reduce_spawns_idempotently_and_fans_in_reduce() {
         .find(|t| t.task_role == TaskRole::Reduce)
         .expect("reduce task created");
     assert_eq!(reduce.executor_config["script"], "echo reduce");
-    assert_eq!(reduce.params_json["subtask_results"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        reduce.params_json["subtask_results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(reduce.params_json["map_root_output"]["split"], 2);
 
     // Complete reduce -> execution succeeds.

@@ -83,7 +83,8 @@ fn build_job_manifest(config: &K8sJobConfig, job_name: &str, ctx: &ExecutorConte
         serde_json::json!({ "name": "SCHEDAR_SHARD_TOTAL", "value": ctx.shard_total.to_string() }),
     ];
     if !ctx.traceparent.is_empty() {
-        env_list.push(serde_json::json!({ "name": "SCHEDAR_TRACEPARENT", "value": ctx.traceparent }));
+        env_list
+            .push(serde_json::json!({ "name": "SCHEDAR_TRACEPARENT", "value": ctx.traceparent }));
         env_list.push(serde_json::json!({ "name": "TRACEPARENT", "value": ctx.traceparent }));
     }
     for (k, v) in &config.env {
@@ -211,7 +212,9 @@ fn build_k8s_client(config: &K8sJobConfig) -> Result<Client, String> {
 }
 
 async fn delete_job(client: &Client, api_server: &str, ns: &str, name: &str, token: Option<&str>) {
-    let url = format!("{api_server}/apis/batch/v1/namespaces/{ns}/jobs/{name}?propagationPolicy=Background");
+    let url = format!(
+        "{api_server}/apis/batch/v1/namespaces/{ns}/jobs/{name}?propagationPolicy=Background"
+    );
     let mut req = client.delete(&url);
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
@@ -227,7 +230,8 @@ async fn fetch_pod_logs(
     token: Option<&str>,
     ctx: &ExecutorContext,
 ) {
-    let list_url = format!("{api_server}/api/v1/namespaces/{ns}/pods?labelSelector=job-name%3D{job_name}");
+    let list_url =
+        format!("{api_server}/api/v1/namespaces/{ns}/pods?labelSelector=job-name%3D{job_name}");
     let mut req = client.get(&list_url);
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
@@ -514,7 +518,11 @@ mod tests {
 
         let res = execute(&ctx).await;
         server.abort();
-        assert_eq!(res.status, schedar_proto::v1::TaskTerminalStatus::Succeeded, "{res:?}");
+        assert_eq!(
+            res.status,
+            schedar_proto::v1::TaskTerminalStatus::Succeeded,
+            "{res:?}"
+        );
         assert!(created.load(Ordering::SeqCst));
         assert!(deleted.load(Ordering::SeqCst));
     }

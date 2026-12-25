@@ -36,7 +36,9 @@ fn default_empty_obj() -> Value {
 }
 
 /// Parses a `SpawnMarkerSubtask` list from an output JSON object (`subtasks` or `body.subtasks`).
-pub(crate) fn extract_subtasks_from_output(output_json: &str) -> Option<(Option<String>, Vec<v1::SubtaskSpec>)> {
+pub(crate) fn extract_subtasks_from_output(
+    output_json: &str,
+) -> Option<(Option<String>, Vec<v1::SubtaskSpec>)> {
     let trimmed = output_json.trim();
     if trimmed.is_empty() {
         return None;
@@ -101,10 +103,7 @@ impl MarkerCollector {
     ) {
         let mut lines = Vec::new();
         {
-            let mut st = self
-                .inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             st.line_buf.extend_from_slice(chunk);
             while let Some(pos) = st.line_buf.iter().position(|&b| b == b'\n') {
                 let mut line_bytes: Vec<u8> = st.line_buf.drain(..=pos).collect();
@@ -132,10 +131,7 @@ impl MarkerCollector {
         log: &AttemptLogHandle,
     ) {
         let leftover = {
-            let mut st = self
-                .inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if st.line_buf.is_empty() {
                 None
             } else {
@@ -160,10 +156,7 @@ impl MarkerCollector {
     ) {
         let trimmed = line.trim_start();
         if let Some(json_part) = trimmed.strip_prefix(OUTPUT_MARKER) {
-            let mut st = self
-                .inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             st.last_output = Some(json_part.trim().to_string());
             return;
         }

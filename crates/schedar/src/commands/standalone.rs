@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 
-use super::{parse_log_archive_config, run_control_plane, ControlPlaneConfig, EmbeddedWorkerConfig};
+use super::{
+    parse_log_archive_config, run_control_plane, ControlPlaneConfig, EmbeddedWorkerConfig,
+};
 use crate::cli::StandaloneArgs;
 
 pub async fn run(args: StandaloneArgs) -> Result<()> {

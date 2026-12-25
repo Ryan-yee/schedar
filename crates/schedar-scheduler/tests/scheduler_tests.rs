@@ -848,7 +848,11 @@ async fn alert_dispatcher_delivers_webhook_and_records_success() {
 
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     let raw = received.lock().unwrap().clone();
-    assert!(raw.to_ascii_lowercase().contains("x-schedar-signature-256: sha256="), "raw: {raw}");
+    assert!(
+        raw.to_ascii_lowercase()
+            .contains("x-schedar-signature-256: sha256="),
+        "raw: {raw}"
+    );
     assert!(raw.contains("bc-fail"), "raw: {raw}");
 
     let deliveries = store

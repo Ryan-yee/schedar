@@ -46,7 +46,9 @@ pub fn prepare_alert_request(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CoreError::InvalidArgument("alert channel config requires a non-empty 'url'".into()))?;
+        .ok_or_else(|| {
+            CoreError::InvalidArgument("alert channel config requires a non-empty 'url'".into())
+        })?;
 
     let secret = channel
         .config_json
@@ -56,7 +58,9 @@ pub fn prepare_alert_request(
         .filter(|s| !s.is_empty());
 
     match channel.kind {
-        AlertChannelKind::Webhook => prepare_webhook(raw_url, &channel.config_json, secret, payload),
+        AlertChannelKind::Webhook => {
+            prepare_webhook(raw_url, &channel.config_json, secret, payload)
+        }
         AlertChannelKind::Feishu => prepare_feishu(raw_url, secret, payload, now),
         AlertChannelKind::Slack => prepare_slack(raw_url, payload),
         AlertChannelKind::Dingtalk => prepare_dingtalk(raw_url, secret, payload, now),
@@ -69,7 +73,10 @@ pub fn redact_alert_channel_config(config: &serde_json::Value) -> serde_json::Va
     if let Some(obj) = cloned.as_object_mut() {
         if let Some(secret) = obj.get("secret").and_then(|v| v.as_str()) {
             if !secret.trim().is_empty() {
-                obj.insert("secret".to_string(), serde_json::Value::String("***".to_string()));
+                obj.insert(
+                    "secret".to_string(),
+                    serde_json::Value::String("***".to_string()),
+                );
             }
         }
     }
@@ -113,12 +120,14 @@ fn prepare_webhook(
         }
     }
 
-    let body = serde_json::to_value(payload)
-        .map_err(|err| CoreError::InvalidArgument(format!("failed to serialize alert payload: {err}")))?;
+    let body = serde_json::to_value(payload).map_err(|err| {
+        CoreError::InvalidArgument(format!("failed to serialize alert payload: {err}"))
+    })?;
 
     if let Some(sec) = secret {
-        let raw_bytes = serde_json::to_vec(&body)
-            .map_err(|err| CoreError::InvalidArgument(format!("failed to encode alert body: {err}")))?;
+        let raw_bytes = serde_json::to_vec(&body).map_err(|err| {
+            CoreError::InvalidArgument(format!("failed to encode alert body: {err}"))
+        })?;
         let sig = hex::encode(hmac_sha256_bytes(sec.as_bytes(), &raw_bytes));
         headers.push((
             "X-Schedar-Signature-256".to_string(),
@@ -139,7 +148,11 @@ fn prepare_feishu(
     payload: &AlertEventPayload,
     now: DateTime<Utc>,
 ) -> Result<PreparedAlertRequest, CoreError> {
-    let title = format!("[Schedar] {} - {}", event_title(payload.event), payload.job_name);
+    let title = format!(
+        "[Schedar] {} - {}",
+        event_title(payload.event),
+        payload.job_name
+    );
     let template = match payload.event {
         AlertEventKind::ExecutionTimedOut => "orange",
         AlertEventKind::ExecutionFailed | AlertEventKind::RetryExhausted => "red",
@@ -212,7 +225,11 @@ fn prepare_slack(
     url: &str,
     payload: &AlertEventPayload,
 ) -> Result<PreparedAlertRequest, CoreError> {
-    let title = format!("[Schedar] {} - {}", event_title(payload.event), payload.job_name);
+    let title = format!(
+        "[Schedar] {} - {}",
+        event_title(payload.event),
+        payload.job_name
+    );
     let err_text = payload
         .error_message
         .as_deref()
@@ -274,7 +291,11 @@ fn prepare_dingtalk(
     payload: &AlertEventPayload,
     now: DateTime<Utc>,
 ) -> Result<PreparedAlertRequest, CoreError> {
-    let title = format!("[Schedar] {} - {}", event_title(payload.event), payload.job_name);
+    let title = format!(
+        "[Schedar] {} - {}",
+        event_title(payload.event),
+        payload.job_name
+    );
     let err_text = payload
         .error_message
         .as_deref()
@@ -308,7 +329,8 @@ fn prepare_dingtalk(
     let final_url = if let Some(sec) = secret {
         let ts_ms = now.timestamp_millis();
         let to_sign = format!("{ts_ms}\n{sec}");
-        let sign_b64 = BASE64_STANDARD.encode(hmac_sha256_bytes(sec.as_bytes(), to_sign.as_bytes()));
+        let sign_b64 =
+            BASE64_STANDARD.encode(hmac_sha256_bytes(sec.as_bytes(), to_sign.as_bytes()));
         let sep = if url.contains('?') { '&' } else { '?' };
         format!(
             "{url}{sep}timestamp={ts_ms}&sign={}",
@@ -439,10 +461,7 @@ mod tests {
         );
         let sreq = prepare_alert_request(&slack, &payload, now).unwrap();
         assert!(sreq.body["blocks"].is_array());
-        assert!(sreq.body["text"]
-            .as_str()
-            .unwrap()
-            .contains("nightly-etl"));
+        assert!(sreq.body["text"].as_str().unwrap().contains("nightly-etl"));
 
         let dingtalk = sample_channel(
             AlertChannelKind::Dingtalk,

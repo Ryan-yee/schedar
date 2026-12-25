@@ -769,9 +769,8 @@ async fn alert_channel_crud_redacts_secret_and_enforces_rbac() {
 #[tokio::test]
 async fn log_api_reads_back_archived_logs_after_db_purge() {
     let dir = tempfile::TempDir::new().unwrap();
-    let archive = Arc::new(
-        schedar_storage::LocalFileArchiveStore::new(dir.path().to_path_buf()).unwrap(),
-    );
+    let archive =
+        Arc::new(schedar_storage::LocalFileArchiveStore::new(dir.path().to_path_buf()).unwrap());
     let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
         .await
         .unwrap();
@@ -883,7 +882,10 @@ async fn log_api_reads_back_archived_logs_after_db_purge() {
     )
     .await
     .unwrap();
-    assert!(store.mark_attempt_logs_archived(att_id, &uri).await.unwrap());
+    assert!(store
+        .mark_attempt_logs_archived(att_id, &uri)
+        .await
+        .unwrap());
     assert!(store
         .list_log_chunks(att_id, None, 100)
         .await

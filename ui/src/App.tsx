@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError, getStoredToken, setStoredToken } from './api/client';
+import { AlertsView } from './components/AlertsView';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ExecutionDrawer } from './components/ExecutionDrawer';
 import { ExecutionsView } from './components/ExecutionsView';
@@ -35,6 +36,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   jobs: 'Jobs',
   executions: 'Executions',
   workers: 'Workers',
+  alerts: 'Alerts',
   security: 'Security',
 };
 
@@ -311,6 +313,8 @@ export function App() {
           ) : null}
 
           {view === 'workers' ? <WorkersView workers={workers} /> : null}
+
+          {view === 'alerts' ? <AlertsView namespace={namespace} toast={toast} /> : null}
 
           {view === 'security' ? (
             <SecurityView namespace={namespace} authMe={authMe} toast={toast} />

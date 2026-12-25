@@ -170,7 +170,8 @@ impl WorkerAgent {
                 && result.status == v1::TaskTerminalStatus::Succeeded
                 && !spawn_client.has_spawned()
             {
-                if let Some((opt_batch, specs)) = extract_subtasks_from_output(&result.output_json) {
+                if let Some((opt_batch, specs)) = extract_subtasks_from_output(&result.output_json)
+                {
                     let batch_id = opt_batch
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("output-{attempt_id}"));

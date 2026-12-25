@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::log_buffer::AttemptLogHandle;
 
-pub(crate) type PendingSpawnsMap = Arc<Mutex<HashMap<String, oneshot::Sender<v1::SpawnSubtasksAck>>>>;
+pub(crate) type PendingSpawnsMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<v1::SpawnSubtasksAck>>>>;
 
 /// Handle allowing an executing task to send `SpawnSubtasks` frames and await `SpawnSubtasksAck`.
 #[derive(Clone)]
@@ -67,14 +68,14 @@ impl SpawnSubtasksClient {
             map.insert(batch_id.clone(), ack_tx);
         }
 
-        let msg = crate::runtime::wrap_worker_message(
-            v1::worker_message::Payload::SpawnSubtasks(v1::SpawnSubtasks {
+        let msg = crate::runtime::wrap_worker_message(v1::worker_message::Payload::SpawnSubtasks(
+            v1::SpawnSubtasks {
                 parent_task_instance_id: self.parent_task_instance_id.clone(),
                 parent_attempt_id: self.parent_attempt_id.clone(),
                 batch_id: batch_id.clone(),
                 subtasks,
-            }),
-        );
+            },
+        ));
 
         if self.control_tx.send(msg).await.is_err() {
             let mut map = self

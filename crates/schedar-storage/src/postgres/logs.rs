@@ -124,13 +124,12 @@ pub(super) async fn mark_attempt_logs_archived(
     log_uri: &str,
 ) -> StorageResult<bool> {
     let mut tx = store.pool().begin().await?;
-    let res = sqlx::query(
-        "UPDATE task_attempts SET log_uri = $1 WHERE id = $2 AND log_uri IS NULL",
-    )
-    .bind(log_uri)
-    .bind(attempt_id)
-    .execute(&mut *tx)
-    .await?;
+    let res =
+        sqlx::query("UPDATE task_attempts SET log_uri = $1 WHERE id = $2 AND log_uri IS NULL")
+            .bind(log_uri)
+            .bind(attempt_id)
+            .execute(&mut *tx)
+            .await?;
     if res.rows_affected() == 0 {
         tx.commit().await?;
         return Ok(false);
