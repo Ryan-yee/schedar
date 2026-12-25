@@ -1,0 +1,87 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/schedar-core",
+    "crates/schedar-proto",
+    "crates/schedar-storage",
+    "crates/schedar-scheduler",
+    "crates/schedar-api",
+    "crates/schedar-worker",
+    "crates/schedar-cli",
+    "crates/schedar",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+schedar-core = { path = "crates/schedar-core" }
+schedar-proto = { path = "crates/schedar-proto" }
+schedar-storage = { path = "crates/schedar-storage" }
+schedar-scheduler = { path = "crates/schedar-scheduler" }
+schedar-api = { path = "crates/schedar-api" }
+schedar-worker = { path = "crates/schedar-worker" }
+schedar-cli = { path = "crates/schedar-cli" }
+
+# Async runtime & utilities
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["time", "rt"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# gRPC / Protobuf
+tonic = "0.12"
+tonic-build = "0.12"
+prost = "0.13"
+
+# HTTP / OpenAPI / UI embedding
+axum = { version = "0.7", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+rust-embed = "8"
+mime_guess = "2"
+http-body-util = "0.1"
+
+# Database
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "sqlite",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "migrate",
+] }
+
+# Serialization, IDs, time & cron
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+croner = "2"
+
+# Error handling & observability
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
+
+# CLI & HTTP client
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# Misc / worker utilities / testing
+rand = "0.8"
+aho-corasick = "1"
+base64 = "0.22"
+libc = "0.2"
+tempfile = "3"

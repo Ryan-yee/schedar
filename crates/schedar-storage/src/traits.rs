@@ -1,0 +1,468 @@
+//! Unified async `Storage` trait, DTOs, and error types for Schedar v0.1.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use schedar_core::{
+    ClusterStats, ConcurrencyPolicy, CoreError, DispatchMode, Execution, ExecutionStatus,
+    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, ScheduleKind, SchedulerNode,
+    TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk,
+    Worker, WorkerStatus,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Unified storage error type shared by SQLite and PostgreSQL implementations.
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+
+    #[error("migration error: {0}")]
+    Migration(#[from] sqlx::migrate::MigrateError),
+
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("domain validation error: {0}")]
+    Core(#[from] CoreError),
+
+    #[error("not found: {entity} `{id}`")]
+    NotFound { entity: &'static str, id: String },
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("internal storage error: {0}")]
+    Internal(String),
+}
+
+pub type StorageResult<T> = Result<T, StorageError>;
+
+// ============================================================================
+// Request / Filter / Result DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateNamespace {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateJob {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    pub executor_type: ExecutorType,
+    pub executor_config: serde_json::Value,
+    pub default_params: serde_json::Value,
+    pub secret_refs: Vec<String>,
+    pub dispatch_mode: DispatchMode,
+    pub shard_total: i32,
+    pub target_group: String,
+    pub target_tags: Vec<String>,
+    pub priority: i32,
+    pub timeout_ms: i64,
+    pub max_attempts: i32,
+    pub retry_backoff_ms: i64,
+    pub retry_backoff_factor: f64,
+    pub retry_max_backoff_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateJob {
+    pub description: Option<String>,
+    pub enabled: Option<bool>,
+
+    pub schedule_kind: Option<ScheduleKind>,
+    /// Outer `Option`: `None` = keep existing, `Some(val)` = set column to `val`.
+    pub cron_expr: Option<Option<String>>,
+    pub timezone: Option<String>,
+    pub run_at: Option<Option<DateTime<Utc>>>,
+    pub next_fire_at: Option<Option<DateTime<Utc>>>,
+    pub misfire_policy: Option<MisfirePolicy>,
+    pub misfire_grace_ms: Option<i32>,
+    pub max_misfire_catchup: Option<i32>,
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+
+    pub executor_type: Option<ExecutorType>,
+    pub executor_config: Option<serde_json::Value>,
+    pub default_params: Option<serde_json::Value>,
+    pub secret_refs: Option<Vec<String>>,
+    pub dispatch_mode: Option<DispatchMode>,
+    pub shard_total: Option<i32>,
+    pub target_group: Option<String>,
+    pub target_tags: Option<Vec<String>>,
+    pub priority: Option<i32>,
+    pub timeout_ms: Option<i64>,
+    pub max_attempts: Option<i32>,
+    pub retry_backoff_ms: Option<i64>,
+    pub retry_backoff_factor: Option<f64>,
+    pub retry_max_backoff_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobFilter {
+    pub namespace_id: Option<Uuid>,
+    pub enabled: Option<bool>,
+    pub name_contains: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Subset of `jobs` fields returned by `claim_due_jobs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedJob {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub next_fire_at: DateTime<Utc>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireScheduleRequest {
+    pub job_id: Uuid,
+    pub expected_next_fire_at: DateTime<Utc>,
+    pub scheduled_time: DateTime<Utc>,
+    pub new_next_fire_at: Option<DateTime<Utc>>,
+    /// When `true` (e.g. `ScheduleKind::Once`), sets `enabled = false` and clears `next_fire_at`.
+    pub disable_job: bool,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FireScheduleResult {
+    Fired {
+        execution: Execution,
+        task_instance: TaskInstance,
+    },
+    SkippedConcurrency {
+        next_fire_at: Option<DateTime<Utc>>,
+    },
+    AlreadyFired {
+        next_fire_at: Option<DateTime<Utc>>,
+    },
+    NotDueOrDisabled,
+    StaleNextFireAt,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecutionFilter {
+    pub namespace_id: Option<Uuid>,
+    pub target_kind: Option<TargetKind>,
+    pub target_id: Option<Uuid>,
+    pub status: Option<ExecutionStatus>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionDetail {
+    pub execution: Execution,
+    pub tasks: Vec<TaskInstance>,
+    pub attempts: Vec<TaskAttempt>,
+}
+
+/// Active attempt impacted by `request_cancel_execution` so the scheduler can push `CancelTask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelAffectedTask {
+    pub worker_id: Option<Uuid>,
+    pub attempt_id: Uuid,
+    pub task_instance_id: Uuid,
+}
+
+/// Claimed task bundled with its newly created `TaskAttempt` and execution metadata for gRPC push.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchedTaskRecord {
+    pub task_instance: TaskInstance,
+    pub attempt: TaskAttempt,
+    pub namespace_name: String,
+    pub traceparent: Option<String>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteTaskRequest {
+    pub task_instance_id: Uuid,
+    pub attempt_id: Uuid,
+    /// Terminal attempt status (`Succeeded`, `Failed`, `Canceled`, or `TimedOut`).
+    pub status: TaskAttemptStatus,
+    pub exit_code: Option<i32>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub output_json: Option<serde_json::Value>,
+    pub metrics_json: Option<serde_json::Value>,
+    pub finished_at: DateTime<Utc>,
+    /// Pre-computed next `ready_at` timestamp when transitioning to `retry_wait`.
+    pub retry_ready_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteTaskResult {
+    pub task_instance_id: Uuid,
+    pub execution_id: Uuid,
+    pub task_status: TaskInstanceStatus,
+    pub execution_status: ExecutionStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterWorkerRequest {
+    pub worker_key: String,
+    pub worker_group: String,
+    pub hostname: String,
+    pub ip_addr: String,
+    pub tags: Vec<String>,
+    pub executors: Vec<ExecutorType>,
+    pub capabilities: Vec<String>,
+    pub version: String,
+    pub max_slots: i32,
+    pub used_slots: i32,
+    pub connected_scheduler: String,
+    pub active_attempt_ids: Vec<Uuid>,
+    pub lease_ttl_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeReason {
+    Canceled,
+    LeaseLost,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAttempt {
+    pub attempt_id: Uuid,
+    pub task_instance_id: Option<Uuid>,
+    pub reason: RevokeReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapExpiredResult {
+    pub task_instance_id: Uuid,
+    pub execution_id: Uuid,
+    pub task_status: TaskInstanceStatus,
+    pub execution_status: ExecutionStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedRetry {
+    pub task_instance_id: Uuid,
+    pub target_group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewLogChunk {
+    pub seq: i64,
+    pub stream: LogStream,
+    pub data: Vec<u8>,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertSchedulerNodeRequest {
+    pub id: String,
+    pub advertise_addr: String,
+    pub status: WorkerStatus,
+    pub version: String,
+}
+
+// ============================================================================
+// Unified Storage Trait
+// ============================================================================
+
+#[async_trait]
+pub trait Storage: Send + Sync + 'static {
+    // --- Schema & Namespaces ---
+
+    async fn migrate(&self) -> StorageResult<()>;
+
+    async fn ensure_default_namespace(&self) -> StorageResult<Namespace>;
+
+    async fn list_namespaces(&self) -> StorageResult<Vec<Namespace>>;
+
+    async fn create_namespace(&self, req: CreateNamespace) -> StorageResult<Namespace>;
+
+    async fn get_namespace_by_name(&self, name: &str) -> StorageResult<Option<Namespace>>;
+
+    // --- Jobs ---
+
+    async fn create_job(&self, req: CreateJob) -> StorageResult<Job>;
+
+    async fn get_job(&self, job_id: Uuid) -> StorageResult<Option<Job>>;
+
+    async fn list_jobs(&self, filter: JobFilter) -> StorageResult<Vec<Job>>;
+
+    async fn update_job(&self, job_id: Uuid, req: UpdateJob) -> StorageResult<Job>;
+
+    async fn delete_job(&self, job_id: Uuid) -> StorageResult<bool>;
+
+    async fn set_job_enabled(
+        &self,
+        job_id: Uuid,
+        enabled: bool,
+        next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Job>;
+
+    // --- Trigger Engine ---
+
+    async fn claim_due_jobs(
+        &self,
+        scheduler_id: &str,
+        prefetch_window_secs: i64,
+        claim_ttl_secs: i64,
+        limit: i64,
+    ) -> StorageResult<Vec<ClaimedJob>>;
+
+    /// Atomically fires a scheduled job slot with `concurrency_policy` enforcement (`allow`/`forbid`),
+    /// idempotent schedule slot insertion, initial `TaskInstance` creation, and `next_fire_at` advance.
+    async fn fire_job_schedule(&self, req: FireScheduleRequest)
+        -> StorageResult<FireScheduleResult>;
+
+    /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`.
+    async fn trigger_job_manual(
+        &self,
+        job_id: Uuid,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, TaskInstance)>;
+
+    // --- Executions ---
+
+    async fn get_execution(&self, execution_id: Uuid) -> StorageResult<Option<Execution>>;
+
+    async fn list_executions(&self, filter: ExecutionFilter) -> StorageResult<Vec<Execution>>;
+
+    async fn get_execution_detail(
+        &self,
+        execution_id: Uuid,
+    ) -> StorageResult<Option<ExecutionDetail>>;
+
+    /// Marks an execution as canceling/canceled and returns active attempts to notify via gRPC.
+    async fn request_cancel_execution(
+        &self,
+        execution_id: Uuid,
+    ) -> StorageResult<Vec<CancelAffectedTask>>;
+
+    // --- Task Dispatch & Fencing ---
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_ready_tasks_for_worker(
+        &self,
+        worker_id: Uuid,
+        scheduler_id: &str,
+        worker_group: &str,
+        executors: &[ExecutorType],
+        tags: &[String],
+        limit: i64,
+        dispatch_ack_timeout_secs: i64,
+    ) -> StorageResult<Vec<DispatchedTaskRecord>>;
+
+    /// Rolls a worker-rejected task back to `ready` without consuming `attempt_count`.
+    async fn reject_dispatched_task(
+        &self,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+    ) -> StorageResult<bool>;
+
+    /// Marks a dispatched task/attempt as `running`, fenced by `current_attempt_id`.
+    async fn mark_task_started(
+        &self,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+        started_at: DateTime<Utc>,
+    ) -> StorageResult<bool>;
+
+    /// Commits a terminal attempt result fenced by `current_attempt_id`.
+    /// Handles `retry_wait` vs terminal task state and updates the parent `Execution` status.
+    /// Returns `None` if fenced out (stale attempt or already terminal).
+    async fn complete_task_attempt(
+        &self,
+        req: CompleteTaskRequest,
+    ) -> StorageResult<Option<CompleteTaskResult>>;
+
+    // --- Workers ---
+
+    /// Upserts a worker registration and adopts valid `active_attempt_ids`.
+    /// Returns `(worker, revoke_attempt_ids)`.
+    async fn upsert_worker_register(
+        &self,
+        req: RegisterWorkerRequest,
+    ) -> StorageResult<(Worker, Vec<Uuid>)>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn heartbeat_worker(
+        &self,
+        worker_id: Uuid,
+        scheduler_id: &str,
+        used_slots: i32,
+        max_slots: i32,
+        metrics_json: serde_json::Value,
+        active_attempt_ids: &[Uuid],
+        lease_ttl_secs: i64,
+    ) -> StorageResult<Vec<RevokeAttempt>>;
+
+    async fn set_worker_status(
+        &self,
+        worker_id: Uuid,
+        status: WorkerStatus,
+    ) -> StorageResult<Option<Worker>>;
+
+    async fn list_workers(&self) -> StorageResult<Vec<Worker>>;
+
+    // --- Lease Reaper & Retries ---
+
+    /// Transitions expired `dispatched`/`running` tasks to `retry_wait`/`failed`/`canceled`,
+    /// marks their attempts as `lost`, and updates parent `Execution` status.
+    async fn reap_expired_leases(&self, limit: i64) -> StorageResult<Vec<ReapExpiredResult>>;
+
+    /// Promotes due `retry_wait` tasks back to `ready`.
+    async fn promote_due_retries(&self, limit: i64) -> StorageResult<Vec<PromotedRetry>>;
+
+    // --- Logs ---
+
+    /// Persists log chunks idempotently for an attempt and returns the highest acknowledged `seq`.
+    async fn append_log_chunks(
+        &self,
+        attempt_id: Uuid,
+        chunks: &[NewLogChunk],
+    ) -> StorageResult<i64>;
+
+    async fn list_log_chunks(
+        &self,
+        attempt_id: Uuid,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>>;
+
+    // --- Cluster Metadata & Stats ---
+
+    async fn upsert_scheduler_node(
+        &self,
+        req: UpsertSchedulerNodeRequest,
+    ) -> StorageResult<SchedulerNode>;
+
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats>;
+}

@@ -1,0 +1,9 @@
+[package]
+name = "schedar-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+schedar-core = { workspace = true }
+schedar-proto = { workspace = true }

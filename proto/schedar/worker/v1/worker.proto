@@ -1,0 +1,282 @@
+syntax = "proto3";
+
+package schedar.worker.v1;
+
+option go_package = "github.com/schedar-io/schedar/proto/schedar/worker/v1;workerv1";
+
+service WorkerService {
+  // 持久双向流：复用连接完成注册、心跳、派发、日志、取消与动态子任务
+  rpc Connect(stream WorkerMessage) returns (stream SchedulerMessage);
+}
+
+// ============================================================
+// 顶层信封
+// ============================================================
+
+message WorkerMessage {
+  string message_id = 1;
+  int64 timestamp_ms = 2;
+
+  oneof payload {
+    RegisterRequest register = 10;
+    Heartbeat heartbeat = 11;
+    DispatchAck dispatch_ack = 12;
+    TaskStarted task_started = 13;
+    TaskProgress task_progress = 14;
+    LogBatch log_batch = 15;
+    TaskCompleted task_completed = 16;
+    SpawnSubtasks spawn_subtasks = 17;
+    DrainRequest drain = 18;
+  }
+}
+
+message SchedulerMessage {
+  string message_id = 1;
+  int64 timestamp_ms = 2;
+
+  oneof payload {
+    RegisterAck register_ack = 10;
+    HeartbeatAck heartbeat_ack = 11;
+    DispatchTask dispatch_task = 12;
+    CancelTask cancel_task = 13;
+    SpawnSubtasksAck spawn_subtasks_ack = 14;
+    LogAck log_ack = 15;
+    DrainAck drain_ack = 16;
+    GoAway go_away = 17;
+  }
+}
+
+// ============================================================
+// 枚举（与 RFC-0002 数据库 CHECK 约束保持严格一致）
+// ============================================================
+
+enum TaskRole {
+  TASK_ROLE_UNSPECIFIED = 0;
+  TASK_ROLE_NORMAL = 1;
+  TASK_ROLE_BROADCAST = 2;
+  TASK_ROLE_SHARD = 3;
+  TASK_ROLE_MAP_ROOT = 4;
+  TASK_ROLE_MAP_SUBTASK = 5;
+  TASK_ROLE_REDUCE = 6;
+}
+
+enum ExecutorType {
+  EXECUTOR_TYPE_UNSPECIFIED = 0;
+  EXECUTOR_TYPE_SHELL = 1;
+  EXECUTOR_TYPE_HTTP = 2;
+  EXECUTOR_TYPE_GRPC = 3;
+  EXECUTOR_TYPE_DOCKER = 4;
+  EXECUTOR_TYPE_K8S_JOB = 5;
+  EXECUTOR_TYPE_SDK = 6;
+}
+
+enum TaskTerminalStatus {
+  TASK_TERMINAL_STATUS_UNSPECIFIED = 0;
+  TASK_TERMINAL_STATUS_SUCCEEDED = 1;
+  TASK_TERMINAL_STATUS_FAILED = 2;
+  TASK_TERMINAL_STATUS_CANCELED = 3;
+  TASK_TERMINAL_STATUS_TIMED_OUT = 4;
+}
+
+enum DispatchRejectReason {
+  DISPATCH_REJECT_REASON_UNSPECIFIED = 0;
+  DISPATCH_REJECT_REASON_NO_AVAILABLE_SLOTS = 1;
+  DISPATCH_REJECT_REASON_DRAINING = 2;
+  DISPATCH_REJECT_REASON_UNSUPPORTED_EXECUTOR = 3;
+  DISPATCH_REJECT_REASON_DUPLICATE_ATTEMPT = 4;
+  DISPATCH_REJECT_REASON_INTERNAL_ERROR = 5;
+}
+
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  CANCEL_REASON_USER_CANCELED = 1;
+  CANCEL_REASON_TIMEOUT = 2;
+  CANCEL_REASON_CONCURRENCY_REPLACED = 3;
+  CANCEL_REASON_LEASE_LOST = 4;
+  CANCEL_REASON_WORKFLOW_ABORTED = 5;
+}
+
+enum LogStream {
+  LOG_STREAM_UNSPECIFIED = 0;
+  LOG_STREAM_STDOUT = 1;
+  LOG_STREAM_STDERR = 2;
+  LOG_STREAM_SYSTEM = 3;
+}
+
+// ============================================================
+// 注册、心跳与生命周期消息
+// ============================================================
+
+message ResourceMetrics {
+  double cpu_usage_ratio = 1;      // 0.0 ~ 1.0
+  uint64 memory_used_bytes = 2;
+  uint64 memory_total_bytes = 3;
+  double load_avg_1m = 4;
+}
+
+message RegisterRequest {
+  string protocol_version = 1;     // 例如 "1.0"
+  string worker_key = 2;           // 稳定 Worker 标识
+  string worker_group = 3;         // 默认 "default"
+  string hostname = 4;
+  string ip_addr = 5;
+  string version = 6;              // Worker 二进制/SDK 版本
+  repeated string tags = 7;
+  repeated ExecutorType executors = 8;
+  repeated string capabilities = 9; // 例如 ["exec:shell", "exec:http", "feature:map_reduce"]
+  uint32 max_slots = 10;
+  uint32 used_slots = 11;
+  repeated string active_attempt_ids = 12; // 重连时上报在途任务以触发领养
+}
+
+message RegisterAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  string worker_id = 3;            // 分配/匹配的 UUIDv7
+  string scheduler_id = 4;
+  uint32 heartbeat_interval_ms = 5; // 默认 10000
+  uint32 lease_ttl_ms = 6;          // 默认 30000
+  repeated string revoke_attempt_ids = 7; // 重连校验后无效或已取消的 attempt
+}
+
+message Heartbeat {
+  uint32 used_slots = 1;
+  uint32 max_slots = 2;
+  repeated string active_attempt_ids = 3;
+  ResourceMetrics metrics = 4;
+}
+
+message HeartbeatAck {
+  int64 server_time_ms = 1;
+  repeated string revoke_attempt_ids = 2; // 要求 Worker 立刻终止的僵尸/已取消任务
+}
+
+message DrainRequest {
+  string reason = 1;
+}
+
+message DrainAck {
+  bool accepted = 1;
+}
+
+message GoAway {
+  string reason = 1;
+  uint32 reconnect_delay_ms = 2;   // 建议带抖动的重连等待时间
+}
+
+// ============================================================
+// 任务派发、执行与取消消息
+// ============================================================
+
+message DispatchTask {
+  string task_instance_id = 1;
+  string execution_id = 2;
+  string attempt_id = 3;           // Fencing 唯一标识
+  uint32 attempt_no = 4;
+  string namespace = 5;
+  string node_key = 6;
+  TaskRole task_role = 7;
+  uint32 shard_index = 8;
+  uint32 shard_total = 9;
+  ExecutorType executor_type = 10;
+  string executor_config_json = 11;
+  string params_json = 12;
+  map<string, string> resolved_secrets = 13; // 仅内存使用，严禁写入日志
+  int64 timeout_ms = 14;
+  string traceparent = 15;         // W3C Trace Context
+  string idempotency_key = 16;     // 供业务幂等使用，默认 "{task_instance_id}:{attempt_no}"
+}
+
+message DispatchAck {
+  string attempt_id = 1;
+  string task_instance_id = 2;
+  bool accepted = 3;
+  DispatchRejectReason reason = 4;
+  string detail = 5;
+}
+
+message TaskStarted {
+  string attempt_id = 1;
+  string task_instance_id = 2;
+  int64 started_at_ms = 3;
+}
+
+message TaskProgress {
+  string attempt_id = 1;
+  string task_instance_id = 2;
+  uint32 percent = 3;              // 0 ~ 100
+  string message = 4;
+}
+
+message TaskExecutionMetrics {
+  int64 duration_ms = 1;
+  uint64 stdout_bytes = 2;
+  uint64 stderr_bytes = 3;
+  uint64 dropped_log_chunks = 4;
+}
+
+message TaskCompleted {
+  string attempt_id = 1;
+  string task_instance_id = 2;
+  TaskTerminalStatus status = 3;
+  optional int32 exit_code = 4;
+  string error_code = 5;
+  string error_message = 6;
+  string output_json = 7;
+  int64 finished_at_ms = 8;
+  TaskExecutionMetrics metrics = 9;
+}
+
+message CancelTask {
+  string attempt_id = 1;
+  string task_instance_id = 2;
+  CancelReason reason = 3;
+  uint32 grace_period_ms = 4;      // 默认 10000（SIGTERM -> SIGKILL 宽限期）
+}
+
+// ============================================================
+// 日志流消息
+// ============================================================
+
+message LogChunk {
+  int64 seq = 1;
+  LogStream stream = 2;
+  int64 timestamp_ms = 3;
+  bytes data = 4;
+}
+
+message LogBatch {
+  string attempt_id = 1;
+  int64 seq_start = 2;
+  repeated LogChunk chunks = 3;
+}
+
+message LogAck {
+  string attempt_id = 1;
+  int64 acked_seq = 2;
+}
+
+// ============================================================
+// 动态子任务孵化（MapReduce，v0.2）
+// ============================================================
+
+message SubtaskSpec {
+  string node_key = 1;
+  string params_json = 2;
+  string executor_config_json = 3; // 可选覆写
+  int32 priority = 4;
+}
+
+message SpawnSubtasks {
+  string parent_task_instance_id = 1;
+  string parent_attempt_id = 2;
+  string batch_id = 3;             // 幂等批号，避免重试导致重复创建子任务
+  repeated SubtaskSpec subtasks = 4;
+}
+
+message SpawnSubtasksAck {
+  string batch_id = 1;
+  bool accepted = 2;
+  string error_message = 3;
+  repeated string created_task_instance_ids = 4;
+}

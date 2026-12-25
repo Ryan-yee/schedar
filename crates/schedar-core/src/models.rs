@@ -1,0 +1,439 @@
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::error::CoreError;
+
+macro_rules! string_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $( $variant:ident => $str_val:literal ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $( $variant, )+
+        }
+
+        impl $name {
+            pub const fn as_str(&self) -> &'static str {
+                match self {
+                    $( Self::$variant => $str_val, )+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = CoreError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $( $str_val => Ok(Self::$variant), )+
+                    other => Err(CoreError::InvalidEnumValue {
+                        kind: stringify!($name),
+                        value: other.to_string(),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Target entity kind referenced by an execution.
+    pub enum TargetKind {
+        Job => "job",
+        Workflow => "workflow",
+    }
+}
+
+string_enum! {
+    /// How an execution was initiated.
+    pub enum TriggerKind {
+        Schedule => "schedule",
+        Manual => "manual",
+        Backfill => "backfill",
+        Api => "api",
+        Rerun => "rerun",
+    }
+}
+
+string_enum! {
+    /// Scheduling mode for a job or workflow.
+    pub enum ScheduleKind {
+        Cron => "cron",
+        Once => "once",
+        None => "none",
+    }
+}
+
+string_enum! {
+    /// Behavior when a scheduled fire time is missed beyond `misfire_grace_ms`.
+    pub enum MisfirePolicy {
+        Ignore => "ignore",
+        FireOnce => "fire_once",
+        FireAll => "fire_all",
+    }
+}
+
+string_enum! {
+    /// Behavior when an execution is triggered while another is still active.
+    pub enum ConcurrencyPolicy {
+        Allow => "allow",
+        Forbid => "forbid",
+        Replace => "replace",
+        Queue => "queue",
+    }
+}
+
+string_enum! {
+    /// Task fan-out / dispatch mode.
+    pub enum DispatchMode {
+        Normal => "normal",
+        Broadcast => "broadcast",
+        Shard => "shard",
+        MapReduce => "map_reduce",
+    }
+}
+
+string_enum! {
+    /// Role of a concrete `TaskInstance` within an execution.
+    pub enum TaskRole {
+        Normal => "normal",
+        Broadcast => "broadcast",
+        Shard => "shard",
+        MapRoot => "map_root",
+        MapSubtask => "map_subtask",
+        Reduce => "reduce",
+    }
+}
+
+string_enum! {
+    /// Executor backend used to run a task instance.
+    pub enum ExecutorType {
+        Shell => "shell",
+        Http => "http",
+        Grpc => "grpc",
+        Docker => "docker",
+        K8sJob => "k8s_job",
+        Sdk => "sdk",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of an `Execution`.
+    pub enum ExecutionStatus {
+        Pending => "pending",
+        Running => "running",
+        Canceling => "canceling",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Canceled => "canceled",
+        TimedOut => "timed_out",
+        Skipped => "skipped",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of a `TaskInstance`.
+    pub enum TaskInstanceStatus {
+        Blocked => "blocked",
+        Ready => "ready",
+        Dispatched => "dispatched",
+        Running => "running",
+        RetryWait => "retry_wait",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Canceled => "canceled",
+        TimedOut => "timed_out",
+        Skipped => "skipped",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of a `TaskAttempt`.
+    pub enum TaskAttemptStatus {
+        Dispatched => "dispatched",
+        Running => "running",
+        Succeeded => "succeeded",
+        Failed => "failed",
+        TimedOut => "timed_out",
+        Canceled => "canceled",
+        Lost => "lost",
+    }
+}
+
+string_enum! {
+    /// Health / availability status of a Worker or Scheduler node.
+    pub enum WorkerStatus {
+        Online => "online",
+        Draining => "draining",
+        Offline => "offline",
+    }
+}
+
+string_enum! {
+    /// Log output stream kind.
+    pub enum LogStream {
+        Stdout => "stdout",
+        Stderr => "stderr",
+        System => "system",
+    }
+}
+
+/// Logical isolation boundary for jobs, workflows, executions, and secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Namespace {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Single-task job definition matching RFC-0002 `jobs` table.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Job {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+
+    // Schedule configuration
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    // Execution and routing configuration
+    pub executor_type: ExecutorType,
+    pub executor_config: serde_json::Value,
+    pub default_params: serde_json::Value,
+    pub secret_refs: Vec<String>,
+    pub dispatch_mode: DispatchMode,
+    pub shard_total: i32,
+    pub target_group: String,
+    pub target_tags: Vec<String>,
+    pub priority: i32,
+    pub timeout_ms: i64,
+    pub max_attempts: i32,
+    pub retry_backoff_ms: i64,
+    pub retry_backoff_factor: f64,
+    pub retry_max_backoff_ms: i64,
+
+    // Trigger prefetch claim lease
+    pub claim_owner: Option<String>,
+    pub claim_until: Option<DateTime<Utc>>,
+    pub last_fired_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Unified execution instance for both jobs and workflows.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Execution {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub target_kind: TargetKind,
+    pub target_id: Uuid,
+    pub workflow_version: Option<i32>,
+    pub parent_execution_id: Option<Uuid>,
+    pub trigger_kind: TriggerKind,
+    pub scheduled_time: Option<DateTime<Utc>>,
+    pub status: ExecutionStatus,
+    pub params_json: serde_json::Value,
+    pub context_json: serde_json::Value,
+    pub timeout_ms: Option<i64>,
+    pub traceparent: Option<String>,
+    pub error_message: Option<String>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Concrete schedulable task instance inside an execution.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TaskInstance {
+    pub id: Uuid,
+    pub execution_id: Uuid,
+    pub namespace_id: Uuid,
+    pub node_key: String,
+    pub parent_task_id: Option<Uuid>,
+    pub spawn_batch_id: Option<String>,
+
+    pub task_role: TaskRole,
+    pub shard_index: i32,
+    pub shard_total: i32,
+    pub pinned_worker_id: Option<Uuid>,
+
+    pub executor_type: ExecutorType,
+    pub executor_config: serde_json::Value,
+    pub params_json: serde_json::Value,
+    pub secret_refs: Vec<String>,
+    pub target_group: String,
+    pub target_tags: Vec<String>,
+    pub priority: i32,
+    pub timeout_ms: i64,
+
+    pub status: TaskInstanceStatus,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+    pub retry_backoff_ms: i64,
+    pub retry_backoff_factor: f64,
+    pub retry_max_backoff_ms: i64,
+
+    pub current_attempt_id: Option<Uuid>,
+    pub leased_worker_id: Option<Uuid>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub ready_at: DateTime<Utc>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub output_json: Option<serde_json::Value>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Individual dispatch/execution attempt of a `TaskInstance`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TaskAttempt {
+    pub id: Uuid,
+    pub task_instance_id: Uuid,
+    pub execution_id: Uuid,
+    pub attempt_no: i32,
+    pub worker_id: Option<Uuid>,
+    pub scheduler_id: String,
+    pub status: TaskAttemptStatus,
+    pub exit_code: Option<i32>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub output_json: Option<serde_json::Value>,
+    pub metrics_json: Option<serde_json::Value>,
+    pub log_uri: Option<String>,
+    pub log_bytes: i64,
+    pub log_truncated: bool,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub dispatched_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted chunk of task attempt output logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskLogChunk {
+    pub attempt_id: Uuid,
+    pub seq: i64,
+    pub stream: LogStream,
+    pub data: Vec<u8>,
+    pub ts: DateTime<Utc>,
+}
+
+/// Registered worker/agent node.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Worker {
+    pub id: Uuid,
+    pub worker_key: String,
+    pub worker_group: String,
+    pub hostname: String,
+    pub ip_addr: String,
+    pub tags: Vec<String>,
+    pub executors: Vec<ExecutorType>,
+    pub capabilities: Vec<String>,
+    pub version: String,
+    pub max_slots: i32,
+    pub used_slots: i32,
+    pub status: WorkerStatus,
+    pub connected_scheduler: Option<String>,
+    pub last_heartbeat_at: DateTime<Utc>,
+    pub metrics_json: serde_json::Value,
+    pub registered_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Registered scheduler control-plane node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SchedulerNode {
+    pub id: String,
+    pub advertise_addr: String,
+    pub status: WorkerStatus,
+    pub version: String,
+    pub started_at: DateTime<Utc>,
+    pub last_heartbeat_at: DateTime<Utc>,
+}
+
+/// Aggregate cluster statistics for dashboard and status APIs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ClusterStats {
+    pub total_jobs: i64,
+    pub enabled_jobs: i64,
+    pub pending_executions: i64,
+    pub running_executions: i64,
+    pub ready_tasks: i64,
+    pub running_tasks: i64,
+    pub retry_wait_tasks: i64,
+    pub online_workers: i64,
+    pub draining_workers: i64,
+    pub total_worker_slots: i64,
+    pub used_worker_slots: i64,
+    pub online_schedulers: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_serde_and_str_roundtrip() {
+        assert_eq!(ExecutorType::K8sJob.as_str(), "k8s_job");
+        assert_eq!(
+            serde_json::to_string(&ExecutorType::K8sJob).unwrap(),
+            "\"k8s_job\""
+        );
+        assert_eq!(
+            ExecutorType::from_str("k8s_job").unwrap(),
+            ExecutorType::K8sJob
+        );
+
+        assert_eq!(TaskRole::MapSubtask.as_str(), "map_subtask");
+        assert_eq!(
+            serde_json::to_string(&TaskRole::MapSubtask).unwrap(),
+            "\"map_subtask\""
+        );
+
+        assert_eq!(DispatchMode::MapReduce.as_str(), "map_reduce");
+        assert_eq!(
+            DispatchMode::from_str("map_reduce").unwrap(),
+            DispatchMode::MapReduce
+        );
+
+        assert_eq!(MisfirePolicy::FireOnce.as_str(), "fire_once");
+        assert_eq!(ExecutionStatus::TimedOut.as_str(), "timed_out");
+        assert_eq!(TaskInstanceStatus::RetryWait.as_str(), "retry_wait");
+        assert_eq!(TaskAttemptStatus::Lost.as_str(), "lost");
+        assert_eq!(LogStream::System.as_str(), "system");
+        assert!(ExecutorType::from_str("unknown").is_err());
+    }
+}

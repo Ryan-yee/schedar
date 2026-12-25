@@ -1,0 +1,13 @@
+[package]
+name = "schedar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+schedar-api = { workspace = true }
+schedar-cli = { workspace = true }
+schedar-core = { workspace = true }
+schedar-scheduler = { workspace = true }
+schedar-storage = { workspace = true }
+schedar-worker = { workspace = true }
