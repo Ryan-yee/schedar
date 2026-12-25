@@ -5,6 +5,19 @@ All notable changes to **Schedar** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Broadcast & static shard dispatch**:
+  - `dispatch_mode = "shard"` expands jobs into `shard_total` independent `task_instances` with `SCHEDAR_SHARD_INDEX` / `SCHEDAR_SHARD_TOTAL` (and default `X-Schedar-Shard-Index` / `X-Schedar-Shard-Total` HTTP headers).
+  - `dispatch_mode = "broadcast"` fans out pinned `task_instances` to every fresh, online matching worker in the target group/tags (failing immediately with `NO_ELIGIBLE_WORKERS` when none match).
+- **Full misfire & concurrency policies**:
+  - `plan_schedule_fire` in `schedar-core` implements `ignore`, `fire_once`, and capped `fire_all` misfire catch-up with `misfire_grace_ms` and `max_misfire_catchup`.
+  - Concurrency policies now enforce `allow`, `forbid`, `replace` (cancels active executions with `CancelReason::ConcurrencyReplaced` and fires the latest slot), and `queue` (FIFO promotion of blocked executions on terminal transition, serialized via advisory locks on PostgreSQL).
+- **API & embedded UI support**:
+  - Validation for `misfire_grace_ms`, `max_misfire_catchup`, `shard_total`, and rejection of unimplemented `map_reduce` dispatch mode.
+  - Updated `JobModal`, `JobsView`, and `ExecutionDrawer` for misfire policy, `replace`/`queue` concurrency, and `shard`/`broadcast` dispatch visibility.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

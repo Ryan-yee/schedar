@@ -420,6 +420,18 @@ export function ExecutionDrawer({
                   <div className="task-card-sub">
                     <span>executor: {task.executor_type}</span>
                     <span>group: {task.target_group}</span>
+                    {task.task_role === 'shard' ? (
+                      <span>
+                        shard {task.shard_index + 1}/{task.shard_total}
+                      </span>
+                    ) : null}
+                    {task.task_role === 'broadcast' && task.pinned_worker_id ? (
+                      <span>
+                        worker:{' '}
+                        {workers.find((w) => w.id === task.pinned_worker_id)?.worker_key ??
+                          shortId(task.pinned_worker_id)}
+                      </span>
+                    ) : null}
                     <span>
                       attempts: {task.attempt_count} / {task.max_attempts}
                     </span>

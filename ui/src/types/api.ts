@@ -1,7 +1,9 @@
 export type ViewId = 'overview' | 'jobs' | 'executions' | 'workers';
 
 export type ScheduleKind = 'cron' | 'once' | 'none';
-export type ConcurrencyPolicy = 'allow' | 'forbid';
+export type MisfirePolicy = 'ignore' | 'fire_once' | 'fire_all';
+export type ConcurrencyPolicy = 'allow' | 'forbid' | 'replace' | 'queue';
+export type DispatchMode = 'normal' | 'broadcast' | 'shard';
 export type ExecutorType = 'shell' | 'http';
 export type ExecutionStatus =
   | 'pending'
@@ -71,9 +73,14 @@ export interface Job {
   timezone: string;
   run_at: string | null;
   next_fire_at: string | null;
+  misfire_policy: MisfirePolicy;
+  misfire_grace_ms: number;
+  max_misfire_catchup: number;
   concurrency_policy: ConcurrencyPolicy;
   executor_type: ExecutorType;
   executor_config: Record<string, unknown>;
+  dispatch_mode: DispatchMode;
+  shard_total: number;
   target_group: string;
   target_tags: string[];
   timeout_ms: number;
@@ -93,9 +100,14 @@ export interface JobPayload {
   cron_expr: string | null;
   timezone: string;
   run_at: string | null;
+  misfire_policy: MisfirePolicy;
+  misfire_grace_ms: number;
+  max_misfire_catchup: number;
   concurrency_policy: ConcurrencyPolicy;
   executor_type: ExecutorType;
   executor_config: Record<string, unknown>;
+  dispatch_mode: DispatchMode;
+  shard_total: number;
   target_group: string;
   target_tags: string[];
   timeout_ms: number;
@@ -123,6 +135,9 @@ export interface TaskInstance {
   execution_id: string;
   node_key: string;
   task_role: string;
+  shard_index: number;
+  shard_total: number;
+  pinned_worker_id: string | null;
   executor_type: string;
   target_group: string;
   status: TaskInstanceStatus;

@@ -67,9 +67,25 @@ Shared top-level directories:
 ## Core Subsystems
 
 ### Two-Stage Trigger Engine
-A background trigger loop queries due jobs inside a short prefetch window (`prefetch_window = 5s`), acquires a short-term claim lease (`claim_ttl = 15s`), and schedules exact wakeups in an in-memory `DelayQueue`. Cron evaluation uses `chrono-tz` to respect timezone rules and DST transitions. Concurrency policies (`allow` / `forbid`) and slot-level idempotency constraints prevent duplicate firings.
+A background trigger loop queries due jobs inside a short prefetch window (`prefetch_window = 5s`), acquires a short-term claim lease (`claim_ttl = 15s`), and schedules exact wakeups in an in-memory `DelayQueue`. Cron evaluation uses `chrono-tz` to respect timezone rules and DST transitions.
 
-### Local-Stream Dispatcher
+Misfire evaluation (`plan_schedule_fire` in `schedar-core`) handles slots exceeding `misfire_grace_ms`:
+- `ignore`: Skip the overdue slot and advance `next_fire_at` past now.
+- `fire_once`: Fire the single overdue slot and advance `next_fire_at` past now.
+- `fire_all`: Catch up missed slots up to `max_misfire_catchup` (skipping any remainder beyond the cap).
+
+Concurrency policies (`allow`, `forbid`, `replace`, `queue`) and slot-level idempotency constraints control overlapping executions:
+- `allow`: Always start a new execution.
+- `forbid`: Skip the slot while an active execution exists.
+- `replace`: Cancel active executions (`CancelReason::ConcurrencyReplaced`) and fire the latest slot.
+- `queue`: Enqueue new executions with `blocked` tasks and promote the oldest queued execution FIFO as soon as the active execution reaches a terminal state (serialized per job via transaction-level advisory lock on PostgreSQL).
+
+### Dispatch Expansion & Local-Stream Dispatcher
+On fire or manual trigger, jobs expand into `task_instances` based on `dispatch_mode`:
+- `normal`: 1 `task_role = 'normal'` instance.
+- `shard`: `shard_total` independent `task_role = 'shard'` instances (`shard_index = 0..shard_total`) claimed freely by eligible workers.
+- `broadcast`: 1 `task_role = 'broadcast'` instance pinned (`pinned_worker_id`) to each fresh, online matching worker (or an immediate `Failed` execution with `NO_ELIGIBLE_WORKERS` if none match).
+
 When a task instance is ready, the dispatcher matches connected workers by:
 - Exact `worker_group`
 - `executor_type` supported by the worker
@@ -91,6 +107,6 @@ On termination signals (`SIGINT` / `SIGTERM`), the scheduler sends `GoAway` fram
 
 ## Roadmap
 
-- **`v0.1` (Current)**: Single-binary `standalone` and split `server`/`worker` modes, SQLite and PostgreSQL storage, cron/once/manual scheduling, `shell` and `http` executors, REST/SSE API, `schedarctl`, and embedded React UI.
-- **`v0.2` (Planned)**: DAG workflows, MapReduce dynamic subtasks (`SpawnSubtasks`), additional executors (`grpc`, `docker`, `k8s_job`, `sdk`), and expanded RBAC/multi-tenant controls.
-- **`v0.3` (Planned)**: Distributed scheduler HA enhancements, cross-node dispatch routing, and richer observability/audit tooling.
+- **`v0.1`**: Single-binary `standalone` and split `server`/`worker` modes, SQLite and PostgreSQL storage, cron/once/manual scheduling, `shell` and `http` executors, REST/SSE API, `schedarctl`, and embedded React UI.
+- **`v0.2` (In progress)**: Broadcast and static shard dispatch, full misfire (`ignore` / `fire_once` / `fire_all`) and concurrency (`allow` / `forbid` / `replace` / `queue`) policies; planned: MapReduce dynamic subtasks (`SpawnSubtasks`), additional executors (`grpc`, `docker`, `k8s_job`, `sdk`), and expanded RBAC/multi-tenant controls.
+- **`v0.3` (Planned)**: DAG workflows, distributed scheduler HA enhancements, cross-node dispatch routing, and richer observability/audit tooling.

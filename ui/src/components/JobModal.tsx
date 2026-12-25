@@ -1,5 +1,13 @@
 import { type FormEvent, useEffect, useState } from 'react';
-import type { ConcurrencyPolicy, ExecutorType, Job, JobPayload, ScheduleKind } from '../types/api';
+import type {
+  ConcurrencyPolicy,
+  DispatchMode,
+  ExecutorType,
+  Job,
+  JobPayload,
+  MisfirePolicy,
+  ScheduleKind,
+} from '../types/api';
 import { toDatetimeLocalValue } from '../utils/format';
 import { IconClose } from './Icons';
 
@@ -40,8 +48,13 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
   const [cronExpr, setCronExpr] = useState('*/5 * * * *');
   const [timezone, setTimezone] = useState('UTC');
   const [runAt, setRunAt] = useState('');
+  const [misfirePolicy, setMisfirePolicy] = useState<MisfirePolicy>('fire_once');
+  const [misfireGraceMs, setMisfireGraceMs] = useState('60000');
+  const [maxMisfireCatchup, setMaxMisfireCatchup] = useState('100');
   const [concurrency, setConcurrency] = useState<ConcurrencyPolicy>('allow');
   const [executorType, setExecutorType] = useState<ExecutorType>('shell');
+  const [dispatchMode, setDispatchMode] = useState<DispatchMode>('normal');
+  const [shardTotal, setShardTotal] = useState('1');
   const [targetGroup, setTargetGroup] = useState('default');
   const [targetTags, setTargetTags] = useState('');
   const [rawMode, setRawMode] = useState(false);
@@ -99,9 +112,18 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
     setCronExpr(job?.cron_expr ?? '*/5 * * * *');
     setTimezone(job?.timezone ?? 'UTC');
     setRunAt(job?.run_at ? toDatetimeLocalValue(job.run_at) : '');
+    setMisfirePolicy(job?.misfire_policy ?? 'fire_once');
+    setMisfireGraceMs(String(job?.misfire_grace_ms ?? 60000));
+    setMaxMisfireCatchup(String(job?.max_misfire_catchup ?? 100));
     setConcurrency(job?.concurrency_policy ?? 'allow');
     const execType: ExecutorType = job?.executor_type === 'http' ? 'http' : 'shell';
     setExecutorType(execType);
+    const mode: DispatchMode =
+      job?.dispatch_mode === 'broadcast' || job?.dispatch_mode === 'shard'
+        ? job.dispatch_mode
+        : 'normal';
+    setDispatchMode(mode);
+    setShardTotal(String(Math.max(1, job?.shard_total ?? 1)));
     setTargetGroup(job?.target_group ?? 'default');
     setTargetTags(job ? job.target_tags.join(', ') : '');
     setTimeoutMs(String(job?.timeout_ms ?? 300000));
@@ -218,9 +240,14 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
         cron_expr: finalCron,
         timezone: timezone.trim() || 'UTC',
         run_at: finalRunAt,
+        misfire_policy: misfirePolicy,
+        misfire_grace_ms: Math.max(0, Number.parseInt(misfireGraceMs, 10) || 0),
+        max_misfire_catchup: Math.max(1, Number.parseInt(maxMisfireCatchup, 10) || 100),
         concurrency_policy: concurrency,
         executor_type: executorType,
         executor_config: executorConfig,
+        dispatch_mode: dispatchMode,
+        shard_total: dispatchMode === 'shard' ? Math.max(1, Number.parseInt(shardTotal, 10) || 1) : 1,
         target_group: targetGroup.trim() || 'default',
         target_tags: tags,
         timeout_ms: Math.max(1000, Number.parseInt(timeoutMs, 10) || 300000),
@@ -330,9 +357,49 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                 >
                   <option value="allow">allow</option>
                   <option value="forbid">forbid</option>
+                  <option value="replace">replace</option>
+                  <option value="queue">queue</option>
                 </select>
               </label>
             </div>
+
+            {scheduleKind !== 'none' ? (
+              <div className={misfirePolicy === 'fire_all' ? 'form-grid form-grid-3' : 'form-grid'}>
+                <label className="field">
+                  <span>Misfire Policy</span>
+                  <select
+                    value={misfirePolicy}
+                    onChange={(ev) => setMisfirePolicy(ev.target.value as MisfirePolicy)}
+                  >
+                    <option value="fire_once">fire_once</option>
+                    <option value="ignore">ignore</option>
+                    <option value="fire_all">fire_all</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Misfire Grace (ms)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1000}
+                    value={misfireGraceMs}
+                    onChange={(ev) => setMisfireGraceMs(ev.target.value)}
+                  />
+                </label>
+                {misfirePolicy === 'fire_all' ? (
+                  <label className="field">
+                    <span>Max Catchup</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={maxMisfireCatchup}
+                      onChange={(ev) => setMaxMisfireCatchup(ev.target.value)}
+                    />
+                  </label>
+                ) : null}
+              </div>
+            ) : null}
 
             {scheduleKind === 'cron' ? (
               <label className="field">
@@ -398,14 +465,52 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                 </select>
               </label>
               <label className="field">
-                <span>Target Group</span>
-                <input
-                  type="text"
-                  value={targetGroup}
-                  placeholder="default"
-                  onChange={(ev) => setTargetGroup(ev.target.value)}
-                />
+                <span>Dispatch Mode</span>
+                <select
+                  value={dispatchMode}
+                  onChange={(ev) => setDispatchMode(ev.target.value as DispatchMode)}
+                >
+                  <option value="normal">normal</option>
+                  <option value="shard">shard</option>
+                  <option value="broadcast">broadcast</option>
+                </select>
               </label>
+              {dispatchMode === 'shard' ? (
+                <label className="field">
+                  <span>Shard Count</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1024}
+                    value={shardTotal}
+                    onChange={(ev) => setShardTotal(ev.target.value)}
+                  />
+                </label>
+              ) : (
+                <label className="field">
+                  <span>Target Group</span>
+                  <input
+                    type="text"
+                    value={targetGroup}
+                    placeholder="default"
+                    onChange={(ev) => setTargetGroup(ev.target.value)}
+                  />
+                </label>
+              )}
+            </div>
+
+            <div className={dispatchMode === 'shard' ? 'form-grid' : undefined}>
+              {dispatchMode === 'shard' ? (
+                <label className="field">
+                  <span>Target Group</span>
+                  <input
+                    type="text"
+                    value={targetGroup}
+                    placeholder="default"
+                    onChange={(ev) => setTargetGroup(ev.target.value)}
+                  />
+                </label>
+              ) : null}
               <label className="field">
                 <span>Target Tags</span>
                 <input
