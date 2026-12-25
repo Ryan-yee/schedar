@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
-    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker,
-    WorkerStatus,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
+    TaskLogChunk, Worker, WorkerStatus,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -407,5 +407,25 @@ impl Storage for PostgresStore {
         req: SpawnSubtasksRequest,
     ) -> StorageResult<SpawnSubtasksResult> {
         mapreduce::spawn_subtasks(self, req).await
+    }
+
+    async fn get_task_attempt(&self, attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
+        logs::get_task_attempt(self, attempt_id).await
+    }
+
+    async fn list_archivable_attempts(
+        &self,
+        finished_before: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskAttempt>> {
+        logs::list_archivable_attempts(self, finished_before, limit).await
+    }
+
+    async fn mark_attempt_logs_archived(
+        &self,
+        attempt_id: Uuid,
+        log_uri: &str,
+    ) -> StorageResult<bool> {
+        logs::mark_attempt_logs_archived(self, attempt_id, log_uri).await
     }
 }

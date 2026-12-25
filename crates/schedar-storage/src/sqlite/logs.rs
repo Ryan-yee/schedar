@@ -1,9 +1,10 @@
 //! SQLite task log chunk storage and querying.
 
-use schedar_core::TaskLogChunk;
+use chrono::{DateTime, Utc};
+use schedar_core::{TaskAttempt, TaskLogChunk};
 use uuid::Uuid;
 
-use super::rows::row_to_log_chunk;
+use super::rows::{row_to_log_chunk, row_to_task_attempt};
 use super::SqliteStore;
 use crate::error::StorageResult;
 use crate::traits::NewLogChunk;
@@ -80,4 +81,66 @@ pub(super) async fn list_log_chunks(
     .await?;
 
     rows.iter().map(row_to_log_chunk).collect()
+}
+
+pub(super) async fn get_task_attempt(
+    store: &SqliteStore,
+    attempt_id: Uuid,
+) -> StorageResult<Option<TaskAttempt>> {
+    let row = sqlx::query("SELECT * FROM task_attempts WHERE id = ?")
+        .bind(attempt_id.to_string())
+        .fetch_optional(store.read_pool())
+        .await?;
+    row.as_ref().map(row_to_task_attempt).transpose()
+}
+
+pub(super) async fn list_archivable_attempts(
+    store: &SqliteStore,
+    finished_before: DateTime<Utc>,
+    limit: i64,
+) -> StorageResult<Vec<TaskAttempt>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM task_attempts
+        WHERE log_uri IS NULL
+          AND log_bytes > 0
+          AND finished_at IS NOT NULL
+          AND finished_at <= ?
+        ORDER BY finished_at ASC
+        LIMIT ?
+        "#,
+    )
+    .bind(finished_before.timestamp_millis())
+    .bind(limit)
+    .fetch_all(store.read_pool())
+    .await?;
+    rows.iter().map(row_to_task_attempt).collect()
+}
+
+pub(super) async fn mark_attempt_logs_archived(
+    store: &SqliteStore,
+    attempt_id: Uuid,
+    log_uri: &str,
+) -> StorageResult<bool> {
+    let mut tx = store.begin_immediate().await?;
+    let res = sqlx::query(
+        "UPDATE task_attempts SET log_uri = ? WHERE id = ? AND log_uri IS NULL",
+    )
+    .bind(log_uri)
+    .bind(attempt_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM task_log_chunks WHERE attempt_id = ?")
+        .bind(attempt_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }

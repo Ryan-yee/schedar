@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
-    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker,
-    WorkerStatus,
+    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
+    TaskLogChunk, Worker, WorkerStatus,
 };
 use uuid::Uuid;
 
@@ -384,5 +384,25 @@ impl Storage for StorageBackend {
         req: SpawnSubtasksRequest,
     ) -> StorageResult<SpawnSubtasksResult> {
         delegate!(self, s => s.spawn_subtasks(req).await)
+    }
+
+    async fn get_task_attempt(&self, attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
+        delegate!(self, s => s.get_task_attempt(attempt_id).await)
+    }
+
+    async fn list_archivable_attempts(
+        &self,
+        finished_before: DateTime<Utc>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskAttempt>> {
+        delegate!(self, s => s.list_archivable_attempts(finished_before, limit).await)
+    }
+
+    async fn mark_attempt_logs_archived(
+        &self,
+        attempt_id: Uuid,
+        log_uri: &str,
+    ) -> StorageResult<bool> {
+        delegate!(self, s => s.mark_attempt_logs_archived(attempt_id, log_uri).await)
     }
 }

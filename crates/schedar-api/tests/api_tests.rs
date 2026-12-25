@@ -765,3 +765,146 @@ async fn alert_channel_crud_redacts_secret_and_enforces_rbac() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn log_api_reads_back_archived_logs_after_db_purge() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let archive = Arc::new(
+        schedar_storage::LocalFileArchiveStore::new(dir.path().to_path_buf()).unwrap(),
+    );
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "arch-job".to_string(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".to_string(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo hi" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    let (exec, _tasks) = store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-arch".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.2.0".to_string(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let att_id = claimed[0].attempt.id;
+    store
+        .append_log_chunks(
+            att_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"archived hello\n".to_vec(),
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(schedar_storage::CompleteTaskRequest {
+            task_instance_id: claimed[0].task_instance.id,
+            attempt_id: att_id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now() - chrono::Duration::seconds(7200),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Archive and purge DB chunks.
+    let chunks = store.list_log_chunks(att_id, None, 100).await.unwrap();
+    let encoded = schedar_storage::encode_log_chunks_ndjson(&chunks).unwrap();
+    let uri = schedar_storage::LogArchiveStore::put_object(
+        archive.as_ref(),
+        &format!("logs/{}/{att_id}.ndjson", exec.id),
+        encoded,
+    )
+    .await
+    .unwrap();
+    assert!(store.mark_attempt_logs_archived(att_id, &uri).await.unwrap());
+    assert!(store
+        .list_log_chunks(att_id, None, 100)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // API serves archived log transparently.
+    let storage = Arc::new(store);
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage, bridge).with_log_archive(Some(archive)));
+    let resp = app
+        .oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], "archived hello\n");
+}

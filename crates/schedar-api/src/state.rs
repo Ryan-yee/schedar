@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use schedar_core::MasterKey;
-use schedar_storage::Storage;
+use schedar_storage::{LogArchiveStore, Storage};
 
 use crate::auth::AuthConfig;
 use crate::bridge::SchedulerBridge;
@@ -35,6 +35,7 @@ pub struct AppState {
     pub metrics: PrometheusHandle,
     pub auth: AuthConfig,
     pub secret_master_key: Option<Arc<MasterKey>>,
+    pub log_archive: Option<Arc<dyn LogArchiveStore>>,
 }
 
 impl AppState {
@@ -45,6 +46,7 @@ impl AppState {
             metrics: init_prometheus_handle(),
             auth: AuthConfig::disabled(),
             secret_master_key: None,
+            log_archive: None,
         }
     }
 
@@ -59,6 +61,7 @@ impl AppState {
             metrics,
             auth: AuthConfig::disabled(),
             secret_master_key: None,
+            log_archive: None,
         }
     }
 
@@ -69,6 +72,11 @@ impl AppState {
 
     pub fn with_secret_master_key(mut self, key: Option<Arc<MasterKey>>) -> Self {
         self.secret_master_key = key;
+        self
+    }
+
+    pub fn with_log_archive(mut self, archive: Option<Arc<dyn LogArchiveStore>>) -> Self {
+        self.log_archive = archive;
         self
     }
 }

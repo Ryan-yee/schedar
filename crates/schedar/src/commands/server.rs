@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use super::{parse_grpc_tls_config, run_control_plane, ControlPlaneConfig};
+use super::{parse_grpc_tls_config, parse_log_archive_config, run_control_plane, ControlPlaneConfig};
 use crate::cli::ServerArgs;
 
 pub async fn run(args: ServerArgs) -> Result<()> {
@@ -19,6 +19,14 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         admin_token: args.admin_token,
         auth_enabled: args.auth_enabled,
         grpc_tls,
+        log_archive: parse_log_archive_config(
+            args.log_archive_uri,
+            args.log_archive_s3_endpoint,
+            args.log_archive_s3_region,
+            args.log_archive_s3_access_key,
+            args.log_archive_s3_secret_key,
+        ),
+        log_archive_after_secs: args.log_archive_after_secs,
         embedded_worker: None,
     })
     .await

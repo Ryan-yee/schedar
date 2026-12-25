@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use futures::stream::Stream;
 use schedar_core::{TaskAttemptStatus, TaskLogChunk};
-use schedar_storage::Storage;
+use schedar_storage::{decode_log_chunks_ndjson, LogArchiveStore, Storage};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
@@ -21,6 +21,37 @@ use crate::dto::{
 };
 use crate::error::ApiResult;
 use crate::state::AppState;
+
+async fn load_attempt_log_chunks(
+    storage: &dyn Storage,
+    archive: Option<&dyn LogArchiveStore>,
+    attempt_id: Uuid,
+    after_seq: Option<i64>,
+    limit: i64,
+) -> crate::error::ApiResult<Vec<TaskLogChunk>> {
+    let chunks = storage.list_log_chunks(attempt_id, after_seq, limit).await?;
+    if !chunks.is_empty() {
+        return Ok(chunks);
+    }
+    let Some(archive_store) = archive else {
+        return Ok(chunks);
+    };
+    let Some(attempt) = storage.get_task_attempt(attempt_id).await? else {
+        return Ok(chunks);
+    };
+    let Some(log_uri) = attempt.log_uri else {
+        return Ok(chunks);
+    };
+    let raw = archive_store.get_object(&log_uri).await?;
+    let all = decode_log_chunks_ndjson(attempt_id, &raw)?;
+    let min_seq = after_seq.unwrap_or(0);
+    let filtered = all
+        .into_iter()
+        .filter(|c| c.seq > min_seq)
+        .take(limit.max(0) as usize)
+        .collect();
+    Ok(filtered)
+}
 
 #[utoipa::path(
     get,
@@ -44,13 +75,21 @@ pub async fn list_attempt_logs(
     } else {
         None
     };
-    let chunks = state.storage.list_log_chunks(id, after_seq, limit).await?;
+    let chunks = load_attempt_log_chunks(
+        &*state.storage,
+        state.log_archive.as_deref(),
+        id,
+        after_seq,
+        limit,
+    )
+    .await?;
     let items = chunks.into_iter().map(LogChunkDto::from).collect();
     Ok(Json(ListResponse::new(items)))
 }
 
 struct LogStreamState {
     storage: Arc<dyn Storage>,
+    archive: Option<Arc<dyn LogArchiveStore>>,
     attempt_id: Uuid,
     log_rx: Receiver<TaskLogChunk>,
     done_rx: Receiver<TaskAttemptStatus>,
@@ -78,10 +117,14 @@ async fn backfill_chunks(st: &mut LogStreamState) {
         } else {
             None
         };
-        match st
-            .storage
-            .list_log_chunks(st.attempt_id, after, PAGE_SIZE)
-            .await
+        match load_attempt_log_chunks(
+            &*st.storage,
+            st.archive.as_deref(),
+            st.attempt_id,
+            after,
+            PAGE_SIZE,
+        )
+        .await
         {
             Ok(chunks) => {
                 let count = chunks.len();
@@ -116,6 +159,7 @@ pub async fn stream_attempt_logs(
 
     let mut initial = LogStreamState {
         storage: state.storage.clone(),
+        archive: state.log_archive.clone(),
         attempt_id: id,
         log_rx,
         done_rx,

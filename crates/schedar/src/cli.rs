@@ -23,6 +23,19 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "info", env = "RUST_LOG")]
     pub log_level: String,
 
+    /// Optional OTLP/HTTP trace collector endpoint (e.g. `http://127.0.0.1:4318`).
+    #[arg(long, global = true, env = "SCHEDAR_OTLP_ENDPOINT")]
+    pub otlp_endpoint: Option<String>,
+
+    /// Service name attached to exported OTLP spans.
+    #[arg(
+        long,
+        global = true,
+        default_value = "schedar",
+        env = "SCHEDAR_OTLP_SERVICE_NAME"
+    )]
+    pub otlp_service_name: String,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -88,6 +101,34 @@ pub struct StandaloneArgs {
     /// Maximum concurrent task slots on the embedded worker.
     #[arg(long, default_value_t = 4, env = "SCHEDAR_MAX_SLOTS")]
     pub max_slots: u32,
+
+    /// Optional cold log archive URI (`file:///path` or `s3://bucket/prefix`).
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_URI")]
+    pub log_archive_uri: Option<String>,
+
+    /// Optional custom S3 endpoint URL for log archiving (MinIO, R2, LocalStack).
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_ENDPOINT")]
+    pub log_archive_s3_endpoint: Option<String>,
+
+    /// AWS region for S3 log archive SigV4 signing.
+    #[arg(
+        long,
+        default_value = "us-east-1",
+        env = "SCHEDAR_LOG_ARCHIVE_S3_REGION"
+    )]
+    pub log_archive_s3_region: String,
+
+    /// Access key ID for S3 log archive.
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_ACCESS_KEY")]
+    pub log_archive_s3_access_key: Option<String>,
+
+    /// Secret access key for S3 log archive.
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_SECRET_KEY")]
+    pub log_archive_s3_secret_key: Option<String>,
+
+    /// Minimum age in seconds after attempt completion before archiving logs.
+    #[arg(long, default_value_t = 3600, env = "SCHEDAR_LOG_ARCHIVE_AFTER_SECS")]
+    pub log_archive_after_secs: u64,
 }
 
 #[derive(Debug, Args)]
@@ -143,6 +184,34 @@ pub struct ServerArgs {
     /// Optional PEM CA bundle path requiring worker client certificates (mTLS).
     #[arg(long, env = "SCHEDAR_GRPC_CLIENT_CA")]
     pub grpc_client_ca: Option<String>,
+
+    /// Optional cold log archive URI (`file:///path` or `s3://bucket/prefix`).
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_URI")]
+    pub log_archive_uri: Option<String>,
+
+    /// Optional custom S3 endpoint URL for log archiving (MinIO, R2, LocalStack).
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_ENDPOINT")]
+    pub log_archive_s3_endpoint: Option<String>,
+
+    /// AWS region for S3 log archive SigV4 signing.
+    #[arg(
+        long,
+        default_value = "us-east-1",
+        env = "SCHEDAR_LOG_ARCHIVE_S3_REGION"
+    )]
+    pub log_archive_s3_region: String,
+
+    /// Access key ID for S3 log archive.
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_ACCESS_KEY")]
+    pub log_archive_s3_access_key: Option<String>,
+
+    /// Secret access key for S3 log archive.
+    #[arg(long, env = "SCHEDAR_LOG_ARCHIVE_S3_SECRET_KEY")]
+    pub log_archive_s3_secret_key: Option<String>,
+
+    /// Minimum age in seconds after attempt completion before archiving logs.
+    #[arg(long, default_value_t = 3600, env = "SCHEDAR_LOG_ARCHIVE_AFTER_SECS")]
+    pub log_archive_after_secs: u64,
 }
 
 #[derive(Debug, Args)]

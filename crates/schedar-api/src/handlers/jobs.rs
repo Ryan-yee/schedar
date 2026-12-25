@@ -2,12 +2,12 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use schedar_core::{
-    compute_initial_next_fire_at, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
-    DEFAULT_WORKER_GROUP,
+    compute_initial_next_fire_at, generate_traceparent, Execution, Job, ScheduleKind,
+    DEFAULT_NAMESPACE, DEFAULT_WORKER_GROUP,
 };
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
 use uuid::Uuid;
@@ -373,6 +373,7 @@ pub async fn trigger_job(
     State(state): State<AppState>,
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Execution>)> {
     let req: TriggerJobRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -385,9 +386,22 @@ pub async fn trigger_job(
             .map_err(|err| ApiError::bad_request(format!("invalid trigger payload: {err}")))?
     };
 
+    let traceparent = req
+        .traceparent
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(generate_traceparent);
+
     let (execution, _tasks) = state
         .storage
-        .trigger_job_manual(id, req.params, req.traceparent)
+        .trigger_job_manual(id, req.params, Some(traceparent))
         .await?;
     state.bridge.notify_task_ready();
     record_audit(

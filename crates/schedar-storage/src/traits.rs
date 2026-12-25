@@ -711,4 +711,26 @@ pub trait Storage: Send + Sync + 'static {
             "dynamic MapReduce subtasks are not supported by this storage implementation".into(),
         ))
     }
+
+    // --- Log Archiving ---
+
+    async fn get_task_attempt(&self, _attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
+        Ok(None)
+    }
+
+    async fn list_archivable_attempts(
+        &self,
+        _finished_before: DateTime<Utc>,
+        _limit: i64,
+    ) -> StorageResult<Vec<TaskAttempt>> {
+        Ok(Vec::new())
+    }
+
+    async fn mark_attempt_logs_archived(
+        &self,
+        _attempt_id: Uuid,
+        _log_uri: &str,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
 }

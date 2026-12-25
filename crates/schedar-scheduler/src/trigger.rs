@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use schedar_core::schedule::plan_schedule_fire;
-use schedar_core::{MisfirePolicy, ScheduleKind, TaskInstanceStatus};
+use schedar_core::{generate_traceparent, MisfirePolicy, ScheduleKind, TaskInstanceStatus};
 use schedar_proto::v1;
 use schedar_storage::{ClaimedJob, FireScheduleRequest, FireScheduleResult, Storage};
 use tokio_util::sync::CancellationToken;
@@ -183,7 +183,7 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
         scheduled_times: plan.slots_to_fire,
         new_next_fire_at: plan.next_fire_at,
         disable_job: plan.disable_job,
-        traceparent: None,
+        traceparent: Some(generate_traceparent()),
     };
 
     match storage.fire_job_schedule(req).await {

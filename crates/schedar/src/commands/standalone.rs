@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use super::{run_control_plane, ControlPlaneConfig, EmbeddedWorkerConfig};
+use super::{parse_log_archive_config, run_control_plane, ControlPlaneConfig, EmbeddedWorkerConfig};
 use crate::cli::StandaloneArgs;
 
 pub async fn run(args: StandaloneArgs) -> Result<()> {
@@ -17,6 +17,14 @@ pub async fn run(args: StandaloneArgs) -> Result<()> {
         admin_token: args.admin_token,
         auth_enabled: args.auth_enabled,
         grpc_tls: None,
+        log_archive: parse_log_archive_config(
+            args.log_archive_uri,
+            args.log_archive_s3_endpoint,
+            args.log_archive_s3_region,
+            args.log_archive_s3_access_key,
+            args.log_archive_s3_secret_key,
+        ),
+        log_archive_after_secs: args.log_archive_after_secs,
         embedded_worker: Some(EmbeddedWorkerConfig {
             worker_key: args.worker_key,
             worker_group: args.worker_group,

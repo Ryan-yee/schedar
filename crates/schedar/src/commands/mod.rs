@@ -12,7 +12,7 @@ use anyhow::{bail, Context as _, Result};
 use schedar_api::{build_router, AppState, AuthConfig, SchedulerBridge};
 use schedar_core::{ExecutorType, MasterKey};
 use schedar_scheduler::{SchedulerConfig, SchedulerService};
-use schedar_storage::Storage;
+use schedar_storage::{build_log_archive_store, LogArchiveConfig, Storage};
 use schedar_worker::{run_worker, WorkerConfig};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,8 @@ pub(crate) struct ControlPlaneConfig {
     pub admin_token: Option<String>,
     pub auth_enabled: bool,
     pub grpc_tls: Option<GrpcTlsConfig>,
+    pub log_archive: Option<LogArchiveConfig>,
+    pub log_archive_after_secs: u64,
     pub embedded_worker: Option<EmbeddedWorkerConfig>,
 }
 
@@ -112,6 +114,16 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     };
     sched_cfg.secret_master_key = secret_master_key.clone();
 
+    let log_archive = match cfg.log_archive {
+        Some(ref archive_cfg) => Some(
+            build_log_archive_store(archive_cfg)
+                .context("failed to initialize log archive store")?,
+        ),
+        None => None,
+    };
+    sched_cfg.log_archive = log_archive.clone();
+    sched_cfg.log_archive_after = Duration::from_secs(cfg.log_archive_after_secs);
+
     let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token);
     let tls_acceptor = match cfg.grpc_tls {
         Some(ref tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
@@ -126,7 +138,8 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     let bridge: Arc<dyn SchedulerBridge> = Arc::new(SchedulerHandleBridge(handle));
     let app_state = AppState::new(Arc::clone(&storage), bridge)
         .with_auth(auth_cfg.clone())
-        .with_secret_master_key(secret_master_key.clone());
+        .with_secret_master_key(secret_master_key.clone())
+        .with_log_archive(log_archive);
     let app = build_router(app_state);
 
     let server_shutdown = CancellationToken::new();
@@ -261,6 +274,24 @@ fn spawn_embedded_worker(
             .await
             .context("embedded worker error")
     })))
+}
+
+pub(crate) fn parse_log_archive_config(
+    uri: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: String,
+    s3_access_key: Option<String>,
+    s3_secret_key: Option<String>,
+) -> Option<LogArchiveConfig> {
+    let uri = normalize_optional_token(uri)?;
+    Some(LogArchiveConfig {
+        uri,
+        s3_endpoint: normalize_optional_token(s3_endpoint),
+        s3_region,
+        s3_access_key: normalize_optional_token(s3_access_key),
+        s3_secret_key: normalize_optional_token(s3_secret_key),
+        s3_path_style: false,
+    })
 }
 
 pub(crate) fn parse_grpc_tls_config(

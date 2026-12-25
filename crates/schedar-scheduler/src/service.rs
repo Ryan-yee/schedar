@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use crate::alerts::{dispatch_due_alerts, run_alert_dispatcher_loop, AlertDispatcherConfig};
+pub use crate::archiver::{archive_due_attempts, run_log_archiver_loop, LogArchiverConfig};
 pub use crate::config::SchedulerConfig;
 use crate::dispatcher::{run_dispatcher_loop, DispatcherConfig};
 pub use crate::error::SchedulerError;
@@ -232,6 +233,19 @@ impl SchedulerService {
             loop_token.clone(),
         ));
 
+        let archiver_handle = self.config.log_archive.clone().map(|archive| {
+            tokio::spawn(run_log_archiver_loop(
+                Arc::clone(&self.storage),
+                archive,
+                LogArchiverConfig {
+                    poll_interval: self.config.log_archive_interval,
+                    archive_after: self.config.log_archive_after,
+                    batch_size: 50,
+                },
+                loop_token.clone(),
+            ))
+        });
+
         shutdown.cancelled().await;
         tracing::info!(scheduler_id = %self.config.scheduler_id, "scheduler shutting down");
 
@@ -271,6 +285,9 @@ impl SchedulerService {
                 events_handle,
                 alerts_handle,
             );
+            if let Some(h) = archiver_handle {
+                let _ = h.await;
+            }
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), join_all).await;
 
