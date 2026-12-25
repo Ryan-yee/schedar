@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod executors;
 pub mod log_buffer;
+pub(crate) mod markers;
 pub mod runtime;
 mod tls;
 

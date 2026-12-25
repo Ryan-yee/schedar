@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
-use crate::executors::markers::MarkerCollector;
 use crate::executors::{ExecutionResult, ExecutorContext};
+use crate::markers::MarkerCollector;
 
 const READ_BUF_BYTES: usize = 8 * 1024;
 const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);

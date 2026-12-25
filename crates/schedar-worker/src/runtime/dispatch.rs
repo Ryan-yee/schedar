@@ -8,9 +8,9 @@ use schedar_proto::v1;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::executors::markers::extract_subtasks_from_output;
 use crate::executors::{execute_task, ExecutionResult, ExecutorContext, SpawnSubtasksClient};
 use crate::log_buffer::{AttemptLogHandle, LogBufferConfig, SecretRedactor};
+use crate::markers::extract_subtasks_from_output;
 
 use super::{lock_unpoisoned, wrap_worker_message, ActiveTask, WorkerAgent};
 

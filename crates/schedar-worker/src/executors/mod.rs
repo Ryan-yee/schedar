@@ -2,7 +2,6 @@ pub mod docker;
 pub mod grpc;
 pub mod http;
 pub mod k8s_job;
-pub(crate) mod markers;
 pub mod shell;
 
 use std::collections::HashMap;
