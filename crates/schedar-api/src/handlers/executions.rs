@@ -94,6 +94,7 @@ pub async fn cancel_execution(
     if !affected.is_empty() {
         state.bridge.dispatch_cancel(&affected).await;
     }
+    state.bridge.notify_task_ready();
     let execution = state
         .storage
         .get_execution(id)

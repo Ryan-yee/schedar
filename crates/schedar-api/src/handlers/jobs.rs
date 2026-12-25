@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use schedar_core::{
-    compute_initial_next_fire_at, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
+    compute_initial_next_fire_at, DispatchMode, Execution, Job, ScheduleKind, DEFAULT_NAMESPACE,
     DEFAULT_WORKER_GROUP,
 };
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
@@ -71,6 +71,10 @@ pub async fn create_job(
         Some(req.max_attempts),
         Some(req.timeout_ms),
         Some(req.retry_backoff_ms),
+        Some(req.misfire_grace_ms),
+        Some(req.max_misfire_catchup),
+        Some(req.shard_total),
+        Some(req.dispatch_mode),
     )?;
 
     let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
@@ -164,7 +168,15 @@ pub async fn update_job(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
 
-    validate_job_limits(req.max_attempts, req.timeout_ms, req.retry_backoff_ms)?;
+    validate_job_limits(
+        req.max_attempts,
+        req.timeout_ms,
+        req.retry_backoff_ms,
+        req.misfire_grace_ms,
+        req.max_misfire_catchup,
+        req.shard_total,
+        req.dispatch_mode,
+    )?;
 
     let next_fire_at_update = compute_updated_next_fire_at(&existing, &req)?;
     let cron_expr_update = req
@@ -311,7 +323,7 @@ pub async fn trigger_job(
             .map_err(|err| ApiError::bad_request(format!("invalid trigger payload: {err}")))?
     };
 
-    let (execution, _task) = state
+    let (execution, _tasks) = state
         .storage
         .trigger_job_manual(id, req.params, req.traceparent)
         .await?;
@@ -319,10 +331,15 @@ pub async fn trigger_job(
     Ok((StatusCode::CREATED, Json(execution)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_job_limits(
     max_attempts: Option<i32>,
     timeout_ms: Option<i64>,
     retry_backoff_ms: Option<i64>,
+    misfire_grace_ms: Option<i32>,
+    max_misfire_catchup: Option<i32>,
+    shard_total: Option<i32>,
+    dispatch_mode: Option<DispatchMode>,
 ) -> ApiResult<()> {
     if let Some(attempts) = max_attempts {
         if attempts < 1 {
@@ -338,6 +355,26 @@ fn validate_job_limits(
         if backoff < 0 {
             return Err(ApiError::bad_request("retry_backoff_ms must be >= 0"));
         }
+    }
+    if let Some(grace) = misfire_grace_ms {
+        if grace < 0 {
+            return Err(ApiError::bad_request("misfire_grace_ms must be >= 0"));
+        }
+    }
+    if let Some(catchup) = max_misfire_catchup {
+        if catchup < 1 {
+            return Err(ApiError::bad_request("max_misfire_catchup must be >= 1"));
+        }
+    }
+    if let Some(shards) = shard_total {
+        if shards < 1 {
+            return Err(ApiError::bad_request("shard_total must be >= 1"));
+        }
+    }
+    if dispatch_mode == Some(DispatchMode::MapReduce) {
+        return Err(ApiError::bad_request(
+            "map_reduce dispatch_mode is not yet supported",
+        ));
     }
     Ok(())
 }

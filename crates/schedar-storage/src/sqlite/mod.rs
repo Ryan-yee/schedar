@@ -182,7 +182,7 @@ impl Storage for SqliteStore {
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)> {
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         schedule::trigger_job_manual(self, job_id, params_json, traceparent).await
     }
 

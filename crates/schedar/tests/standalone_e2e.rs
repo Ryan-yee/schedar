@@ -426,6 +426,58 @@ async fn standalone_full_lifecycle_e2e() {
         .wait_for_execution_status(&sleep_exec_id, "canceled")
         .await;
 
-    // 7. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
+    // 7. Create and execute a static shard job (shard_total = 3) and verify all shard outputs.
+    let (shard_status, shard_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            json!({
+                "name": "e2e-shard",
+                "schedule_kind": "none",
+                "dispatch_mode": "shard",
+                "shard_total": 3,
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": r#"echo "shard-$SCHEDAR_SHARD_INDEX/$SCHEDAR_SHARD_TOTAL""#
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        shard_status,
+        reqwest::StatusCode::CREATED,
+        "create shard job: {shard_job}"
+    );
+    let shard_job_id = shard_job["id"].as_str().expect("shard job id").to_string();
+    let shard_exec_id = harness.trigger_job(&shard_job_id).await;
+    let shard_detail = harness
+        .wait_for_execution_status(&shard_exec_id, "succeeded")
+        .await;
+
+    let shard_tasks = shard_detail["tasks"].as_array().expect("shard tasks array");
+    assert_eq!(shard_tasks.len(), 3, "expected 3 shard tasks");
+    let shard_attempts = shard_detail["attempts"]
+        .as_array()
+        .expect("shard attempts array");
+    assert_eq!(shard_attempts.len(), 3, "expected 3 shard attempts");
+
+    let mut seen_outputs = Vec::new();
+    for att in shard_attempts {
+        let aid = att["id"].as_str().expect("shard attempt id");
+        let logs = harness
+            .get_json(&format!("/api/v1/attempts/{aid}/logs"))
+            .await;
+        let text = logs["items"]
+            .as_array()
+            .expect("shard logs items")
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        seen_outputs.push(text.trim().to_string());
+    }
+    seen_outputs.sort();
+    assert_eq!(seen_outputs, vec!["shard-0/3", "shard-1/3", "shard-2/3"]);
+
+    // 8. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
     harness.shutdown().await;
 }

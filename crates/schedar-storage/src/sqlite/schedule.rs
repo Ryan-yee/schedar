@@ -1,28 +1,76 @@
-//! SQLite job schedule claiming and execution firing operations.
+//! SQLite job schedule claiming, broadcast/shard expansion, and execution firing operations.
 
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    Execution, ExecutionStatus, Job, TargetKind, TaskInstance, TaskInstanceStatus, TaskRole,
-    TriggerKind,
+    ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, Job, TargetKind, TaskInstance,
+    TaskInstanceStatus, TaskRole, TriggerKind, LEASE_TTL_SECS,
 };
 use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
-use super::rows::{row_to_execution, row_to_job, row_to_task_instance};
+use super::executions::cancel_execution_tx;
+use super::rows::{row_to_execution, row_to_job, row_to_task_instance, row_to_worker};
 use super::SqliteStore;
-use crate::common::{ms_to_dt, parse_enum, parse_uuid};
+use crate::common::{ms_to_dt, parse_enum, parse_uuid, tags_match};
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{ClaimedJob, FireScheduleRequest, FireScheduleResult};
+use crate::traits::{CancelAffectedTask, ClaimedJob, FireScheduleRequest, FireScheduleResult};
 
-async fn insert_job_execution_and_task(
+const NO_ELIGIBLE_WORKERS_MSG: &str = "no online workers matched broadcast target";
+
+struct TaskSpec {
+    task_role: TaskRole,
+    shard_index: i32,
+    shard_total: i32,
+    pinned_worker_id: Option<Uuid>,
+    status: TaskInstanceStatus,
+    error_code: Option<&'static str>,
+    error_message: Option<&'static str>,
+    finished_at: Option<i64>,
+}
+
+async fn find_broadcast_workers(
+    tx: &mut Transaction<'_, Sqlite>,
+    job: &Job,
+    now_ms: i64,
+) -> StorageResult<Vec<Uuid>> {
+    let freshness_cutoff_ms = now_ms - LEASE_TTL_SECS.saturating_mul(2000);
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM workers
+        WHERE status = 'online'
+          AND worker_group = ?
+          AND last_heartbeat_at >= ?
+        ORDER BY worker_key ASC
+        "#,
+    )
+    .bind(&job.target_group)
+    .bind(freshness_cutoff_ms)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let worker = row_to_worker(&row)?;
+        if worker.executors.contains(&job.executor_type)
+            && tags_match(&job.target_tags, &worker.tags)
+        {
+            matched.push(worker.id);
+        }
+    }
+    Ok(matched)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_job_execution_and_tasks(
     tx: &mut Transaction<'_, Sqlite>,
     job: &Job,
     trigger_kind: TriggerKind,
     scheduled_time: Option<DateTime<Utc>>,
     params_json: serde_json::Value,
     traceparent: Option<String>,
+    initial_task_status: TaskInstanceStatus,
     now: DateTime<Utc>,
-) -> StorageResult<Option<(Execution, TaskInstance)>> {
+) -> StorageResult<Option<(Execution, Vec<TaskInstance>)>> {
     let now_ms = now.timestamp_millis();
     let exec_id = Uuid::now_v7();
     let params_str = serde_json::to_string(&params_json)?;
@@ -59,67 +107,200 @@ async fn insert_job_execution_and_task(
         return Ok(None);
     }
 
-    let task_id = Uuid::now_v7();
+    let mut broadcast_failed = false;
+    let specs: Vec<TaskSpec> = match job.dispatch_mode {
+        DispatchMode::Shard => {
+            let total = job.shard_total.max(1);
+            (0..total)
+                .map(|idx| TaskSpec {
+                    task_role: TaskRole::Shard,
+                    shard_index: idx,
+                    shard_total: total,
+                    pinned_worker_id: None,
+                    status: initial_task_status,
+                    error_code: None,
+                    error_message: None,
+                    finished_at: None,
+                })
+                .collect()
+        }
+        DispatchMode::Broadcast => {
+            let workers = find_broadcast_workers(tx, job, now_ms).await?;
+            if workers.is_empty() {
+                broadcast_failed = true;
+                vec![TaskSpec {
+                    task_role: TaskRole::Broadcast,
+                    shard_index: 0,
+                    shard_total: 1,
+                    pinned_worker_id: None,
+                    status: TaskInstanceStatus::Failed,
+                    error_code: Some("NO_ELIGIBLE_WORKERS"),
+                    error_message: Some(NO_ELIGIBLE_WORKERS_MSG),
+                    finished_at: Some(now_ms),
+                }]
+            } else {
+                let total = workers.len() as i32;
+                workers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, worker_id)| TaskSpec {
+                        task_role: TaskRole::Broadcast,
+                        shard_index: idx as i32,
+                        shard_total: total,
+                        pinned_worker_id: Some(worker_id),
+                        status: initial_task_status,
+                        error_code: None,
+                        error_message: None,
+                        finished_at: None,
+                    })
+                    .collect()
+            }
+        }
+        DispatchMode::Normal | DispatchMode::MapReduce => vec![TaskSpec {
+            task_role: TaskRole::Normal,
+            shard_index: 0,
+            shard_total: 1,
+            pinned_worker_id: None,
+            status: initial_task_status,
+            error_code: None,
+            error_message: None,
+            finished_at: None,
+        }],
+    };
+
     let executor_config_str = serde_json::to_string(&job.executor_config)?;
     let secret_refs_str = serde_json::to_string(&job.secret_refs)?;
     let target_tags_str = serde_json::to_string(&job.target_tags)?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO task_instances (
-            id, execution_id, namespace_id, node_key, parent_task_id, spawn_batch_id,
-            task_role, shard_index, shard_total, pinned_worker_id,
-            executor_type, executor_config, params_json, secret_refs,
-            target_group, target_tags, priority, timeout_ms,
-            status, attempt_count, max_attempts, retry_backoff_ms, retry_backoff_factor,
-            retry_max_backoff_ms, ready_at, created_at, updated_at
+    let mut tasks = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let task_id = Uuid::now_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO task_instances (
+                id, execution_id, namespace_id, node_key, parent_task_id, spawn_batch_id,
+                task_role, shard_index, shard_total, pinned_worker_id,
+                executor_type, executor_config, params_json, secret_refs,
+                target_group, target_tags, priority, timeout_ms,
+                status, attempt_count, max_attempts, retry_backoff_ms, retry_backoff_factor,
+                retry_max_backoff_ms, ready_at, error_code, error_message, finished_at,
+                created_at, updated_at
+            )
+            VALUES (
+                ?, ?, ?, 'main', '', NULL,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, 0, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?
+            )
+            "#,
         )
-        VALUES (
-            ?, ?, ?, 'main', '', NULL,
-            ?, 0, 1, NULL,
-            ?, ?, ?, ?,
-            ?, ?, ?, ?,
-            ?, 0, ?, ?, ?,
-            ?, ?, ?, ?
+        .bind(task_id.to_string())
+        .bind(exec_id.to_string())
+        .bind(job.namespace_id.to_string())
+        .bind(spec.task_role.as_str())
+        .bind(spec.shard_index)
+        .bind(spec.shard_total)
+        .bind(spec.pinned_worker_id.map(|id| id.to_string()))
+        .bind(job.executor_type.as_str())
+        .bind(&executor_config_str)
+        .bind(&params_str)
+        .bind(&secret_refs_str)
+        .bind(&job.target_group)
+        .bind(&target_tags_str)
+        .bind(job.priority)
+        .bind(job.timeout_ms)
+        .bind(spec.status.as_str())
+        .bind(job.max_attempts)
+        .bind(job.retry_backoff_ms)
+        .bind(job.retry_backoff_factor)
+        .bind(job.retry_max_backoff_ms)
+        .bind(now_ms)
+        .bind(spec.error_code)
+        .bind(spec.error_message)
+        .bind(spec.finished_at)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut **tx)
+        .await?;
+
+        let task_row = sqlx::query("SELECT * FROM task_instances WHERE id = ?")
+            .bind(task_id.to_string())
+            .fetch_one(&mut **tx)
+            .await?;
+        tasks.push(row_to_task_instance(&task_row)?);
+    }
+
+    if broadcast_failed {
+        sqlx::query(
+            r#"
+            UPDATE executions
+            SET status = 'failed',
+                error_message = ?,
+                finished_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            "#,
         )
-        "#,
-    )
-    .bind(task_id.to_string())
-    .bind(exec_id.to_string())
-    .bind(job.namespace_id.to_string())
-    .bind(TaskRole::Normal.as_str())
-    .bind(job.executor_type.as_str())
-    .bind(&executor_config_str)
-    .bind(&params_str)
-    .bind(&secret_refs_str)
-    .bind(&job.target_group)
-    .bind(&target_tags_str)
-    .bind(job.priority)
-    .bind(job.timeout_ms)
-    .bind(TaskInstanceStatus::Ready.as_str())
-    .bind(job.max_attempts)
-    .bind(job.retry_backoff_ms)
-    .bind(job.retry_backoff_factor)
-    .bind(job.retry_max_backoff_ms)
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(now_ms)
-    .execute(&mut **tx)
-    .await?;
+        .bind(NO_ELIGIBLE_WORKERS_MSG)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(exec_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    }
 
     let exec_row = sqlx::query("SELECT * FROM executions WHERE id = ?")
         .bind(exec_id.to_string())
         .fetch_one(&mut **tx)
         .await?;
-    let task_row = sqlx::query("SELECT * FROM task_instances WHERE id = ?")
-        .bind(task_id.to_string())
-        .fetch_one(&mut **tx)
-        .await?;
 
-    Ok(Some((
-        row_to_execution(&exec_row)?,
-        row_to_task_instance(&task_row)?,
-    )))
+    Ok(Some((row_to_execution(&exec_row)?, tasks)))
+}
+
+async fn update_job_after_fire(
+    tx: &mut Transaction<'_, Sqlite>,
+    job_id: Uuid,
+    next_enabled: bool,
+    next_fire_at: Option<DateTime<Utc>>,
+    update_last_fired: bool,
+    now_ms: i64,
+) -> StorageResult<()> {
+    if update_last_fired {
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET enabled = ?, next_fire_at = ?, last_fired_at = ?,
+                claim_owner = NULL, claim_until = NULL, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(if next_enabled { 1_i64 } else { 0_i64 })
+        .bind(next_fire_at.map(|t| t.timestamp_millis()))
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(job_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET enabled = ?, next_fire_at = ?,
+                claim_owner = NULL, claim_until = NULL, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(if next_enabled { 1_i64 } else { 0_i64 })
+        .bind(next_fire_at.map(|t| t.timestamp_millis()))
+        .bind(now_ms)
+        .bind(job_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn claim_due_jobs(
@@ -229,76 +410,169 @@ pub(super) async fn fire_job_schedule(
         (job.enabled, req.new_next_fire_at)
     };
 
-    if job.concurrency_policy == schedar_core::ConcurrencyPolicy::Forbid {
-        let has_active: i64 = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS (
-                SELECT 1 FROM executions
+    if req.scheduled_times.is_empty() {
+        update_job_after_fire(&mut tx, job.id, next_enabled, next_fire_at, false, now_ms).await?;
+        tx.commit().await?;
+        return Ok(FireScheduleResult::SkippedMisfire { next_fire_at });
+    }
+
+    let mut executions = Vec::new();
+    let mut tasks = Vec::new();
+    let mut canceled_attempts: Vec<CancelAffectedTask> = Vec::new();
+
+    match job.concurrency_policy {
+        ConcurrencyPolicy::Allow => {
+            for ts in req.scheduled_times {
+                if let Some((exec, mut created_tasks)) = insert_job_execution_and_tasks(
+                    &mut tx,
+                    &job,
+                    TriggerKind::Schedule,
+                    Some(ts),
+                    job.default_params.clone(),
+                    req.traceparent.clone(),
+                    TaskInstanceStatus::Ready,
+                    now,
+                )
+                .await?
+                {
+                    executions.push(exec);
+                    tasks.append(&mut created_tasks);
+                }
+            }
+        }
+        ConcurrencyPolicy::Forbid => {
+            let has_active: i64 = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM executions
+                    WHERE target_kind = 'job'
+                      AND target_id = ?
+                      AND status IN ('pending', 'running', 'canceling')
+                )
+                "#,
+            )
+            .bind(job.id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if has_active != 0 {
+                update_job_after_fire(&mut tx, job.id, next_enabled, next_fire_at, true, now_ms)
+                    .await?;
+                tx.commit().await?;
+                return Ok(FireScheduleResult::SkippedConcurrency { next_fire_at });
+            }
+
+            if let Some(&first_ts) = req.scheduled_times.first() {
+                if let Some((exec, mut created_tasks)) = insert_job_execution_and_tasks(
+                    &mut tx,
+                    &job,
+                    TriggerKind::Schedule,
+                    Some(first_ts),
+                    job.default_params.clone(),
+                    req.traceparent.clone(),
+                    TaskInstanceStatus::Ready,
+                    now,
+                )
+                .await?
+                {
+                    executions.push(exec);
+                    tasks.append(&mut created_tasks);
+                }
+            }
+        }
+        ConcurrencyPolicy::Replace => {
+            let active_ids: Vec<String> = sqlx::query_scalar(
+                r#"
+                SELECT id FROM executions
                 WHERE target_kind = 'job'
                   AND target_id = ?
                   AND status IN ('pending', 'running', 'canceling')
-            )
-            "#,
-        )
-        .bind(job.id.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if has_active != 0 {
-            sqlx::query(
-                r#"
-                UPDATE jobs
-                SET enabled = ?, next_fire_at = ?, last_fired_at = ?,
-                    claim_owner = NULL, claim_until = NULL, updated_at = ?
-                WHERE id = ?
+                ORDER BY created_at ASC
                 "#,
             )
-            .bind(if next_enabled { 1_i64 } else { 0_i64 })
-            .bind(next_fire_at.map(|t| t.timestamp_millis()))
-            .bind(now_ms)
-            .bind(now_ms)
             .bind(job.id.to_string())
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-            tx.commit().await?;
-            return Ok(FireScheduleResult::SkippedConcurrency { next_fire_at });
+
+            for active_id_str in active_ids {
+                let active_id = parse_uuid("executions.id", &active_id_str)?;
+                let mut affected = cancel_execution_tx(&mut tx, active_id, now_ms).await?;
+                canceled_attempts.append(&mut affected);
+            }
+
+            if let Some(&latest_ts) = req.scheduled_times.last() {
+                if let Some((exec, mut created_tasks)) = insert_job_execution_and_tasks(
+                    &mut tx,
+                    &job,
+                    TriggerKind::Schedule,
+                    Some(latest_ts),
+                    job.default_params.clone(),
+                    req.traceparent.clone(),
+                    TaskInstanceStatus::Ready,
+                    now,
+                )
+                .await?
+                {
+                    executions.push(exec);
+                    tasks.append(&mut created_tasks);
+                }
+            }
+        }
+        ConcurrencyPolicy::Queue => {
+            let mut has_active: bool = sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM executions
+                    WHERE target_kind = 'job'
+                      AND target_id = ?
+                      AND status IN ('pending', 'running', 'canceling')
+                )
+                "#,
+            )
+            .bind(job.id.to_string())
+            .fetch_one(&mut *tx)
+            .await?
+                != 0;
+
+            for ts in req.scheduled_times {
+                let initial_status = if has_active {
+                    TaskInstanceStatus::Blocked
+                } else {
+                    TaskInstanceStatus::Ready
+                };
+                if let Some((exec, mut created_tasks)) = insert_job_execution_and_tasks(
+                    &mut tx,
+                    &job,
+                    TriggerKind::Schedule,
+                    Some(ts),
+                    job.default_params.clone(),
+                    req.traceparent.clone(),
+                    initial_status,
+                    now,
+                )
+                .await?
+                {
+                    if !exec.status.is_terminal() {
+                        has_active = true;
+                    }
+                    executions.push(exec);
+                    tasks.append(&mut created_tasks);
+                }
+            }
         }
     }
 
-    let maybe_created = insert_job_execution_and_task(
-        &mut tx,
-        &job,
-        TriggerKind::Schedule,
-        Some(req.scheduled_time),
-        job.default_params.clone(),
-        req.traceparent,
-        now,
-    )
-    .await?;
-
-    sqlx::query(
-        r#"
-        UPDATE jobs
-        SET enabled = ?, next_fire_at = ?, last_fired_at = ?,
-            claim_owner = NULL, claim_until = NULL, updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(if next_enabled { 1_i64 } else { 0_i64 })
-    .bind(next_fire_at.map(|t| t.timestamp_millis()))
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(job.id.to_string())
-    .execute(&mut *tx)
-    .await?;
-
+    update_job_after_fire(&mut tx, job.id, next_enabled, next_fire_at, true, now_ms).await?;
     tx.commit().await?;
-    match maybe_created {
-        Some((execution, task_instance)) => Ok(FireScheduleResult::Fired {
-            execution,
-            task_instance,
-        }),
-        None => Ok(FireScheduleResult::AlreadyFired { next_fire_at }),
+
+    if executions.is_empty() {
+        Ok(FireScheduleResult::AlreadyFired { next_fire_at })
+    } else {
+        Ok(FireScheduleResult::Fired {
+            executions,
+            tasks,
+            canceled_attempts,
+        })
     }
 }
 
@@ -307,7 +581,7 @@ pub(super) async fn trigger_job_manual(
     job_id: Uuid,
     params_json: serde_json::Value,
     traceparent: Option<String>,
-) -> StorageResult<(Execution, TaskInstance)> {
+) -> StorageResult<(Execution, Vec<TaskInstance>)> {
     let now = Utc::now();
     let mut tx = store.begin_immediate().await?;
     let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
@@ -320,13 +594,14 @@ pub(super) async fn trigger_job_manual(
         })?;
     let job = row_to_job(&row)?;
 
-    let created = insert_job_execution_and_task(
+    let created = insert_job_execution_and_tasks(
         &mut tx,
         &job,
         TriggerKind::Manual,
         None,
         params_json,
         traceparent,
+        TaskInstanceStatus::Ready,
         now,
     )
     .await?

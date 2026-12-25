@@ -5,7 +5,7 @@ use chrono_tz::Tz;
 use croner::Cron;
 
 use crate::error::CoreError;
-use crate::models::ScheduleKind;
+use crate::models::{MisfirePolicy, ScheduleKind};
 
 /// Parses a cron expression (supports 5-field standard and 6-field with optional seconds).
 fn parse_cron(expr: &str) -> Result<Cron, CoreError> {
@@ -126,6 +126,110 @@ pub fn compute_initial_next_fire_at(
     }
 }
 
+/// Planned fire actions for a scheduled job slot after evaluating misfire policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisfirePlan {
+    pub slots_to_fire: Vec<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub disable_job: bool,
+    pub skipped_slots: usize,
+}
+
+/// Evaluates whether `expected_fire_at` missed its grace window relative to `now`
+/// and produces the exact slots to fire plus the next scheduled fire time.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_schedule_fire(
+    schedule_kind: ScheduleKind,
+    cron_expr: Option<&str>,
+    tz_name: &str,
+    expected_fire_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    misfire_policy: MisfirePolicy,
+    misfire_grace_ms: i32,
+    max_misfire_catchup: i32,
+) -> Result<MisfirePlan, CoreError> {
+    let lag_ms = (now - expected_fire_at).num_milliseconds();
+    let is_misfire = lag_ms > i64::from(misfire_grace_ms.max(0));
+
+    match schedule_kind {
+        ScheduleKind::None => Ok(MisfirePlan {
+            slots_to_fire: Vec::new(),
+            next_fire_at: None,
+            disable_job: false,
+            skipped_slots: 0,
+        }),
+        ScheduleKind::Once => {
+            if is_misfire && misfire_policy == MisfirePolicy::Ignore {
+                Ok(MisfirePlan {
+                    slots_to_fire: Vec::new(),
+                    next_fire_at: None,
+                    disable_job: true,
+                    skipped_slots: 1,
+                })
+            } else {
+                Ok(MisfirePlan {
+                    slots_to_fire: vec![expected_fire_at],
+                    next_fire_at: None,
+                    disable_job: true,
+                    skipped_slots: 0,
+                })
+            }
+        }
+        ScheduleKind::Cron => {
+            let expr = cron_expr.ok_or_else(|| {
+                CoreError::InvalidSchedule(
+                    "`cron_expr` is required when schedule_kind is `cron`".into(),
+                )
+            })?;
+
+            if !is_misfire {
+                let next = next_fire_time(expr, tz_name, expected_fire_at)?;
+                return Ok(MisfirePlan {
+                    slots_to_fire: vec![expected_fire_at],
+                    next_fire_at: Some(next),
+                    disable_job: false,
+                    skipped_slots: 0,
+                });
+            }
+
+            match misfire_policy {
+                MisfirePolicy::Ignore => Ok(MisfirePlan {
+                    slots_to_fire: Vec::new(),
+                    next_fire_at: Some(next_fire_time(expr, tz_name, now)?),
+                    disable_job: false,
+                    skipped_slots: 1,
+                }),
+                MisfirePolicy::FireOnce => Ok(MisfirePlan {
+                    slots_to_fire: vec![expected_fire_at],
+                    next_fire_at: Some(next_fire_time(expr, tz_name, now)?),
+                    disable_job: false,
+                    skipped_slots: 0,
+                }),
+                MisfirePolicy::FireAll => {
+                    let cap = max_misfire_catchup.max(1) as usize;
+                    let mut slots = Vec::new();
+                    let mut cursor = expected_fire_at;
+                    while cursor <= now && slots.len() < cap {
+                        slots.push(cursor);
+                        cursor = next_fire_time(expr, tz_name, cursor)?;
+                    }
+                    let (next_fire_at, skipped_slots) = if cursor <= now {
+                        (next_fire_time(expr, tz_name, now)?, 1)
+                    } else {
+                        (cursor, 0)
+                    };
+                    Ok(MisfirePlan {
+                        slots_to_fire: slots,
+                        next_fire_at: Some(next_fire_at),
+                        disable_job: false,
+                        skipped_slots,
+                    })
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +309,175 @@ mod tests {
             compute_initial_next_fire_at(ScheduleKind::None, None, "UTC", None, now).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn plan_schedule_fire_cron_normal_and_misfire_policies() {
+        let slot = utc("2026-06-15T10:00:00Z");
+
+        // Normal firing within grace window.
+        let normal = plan_schedule_fire(
+            ScheduleKind::Cron,
+            Some("*/5 * * * *"),
+            "UTC",
+            slot,
+            utc("2026-06-15T10:00:30Z"),
+            MisfirePolicy::Ignore,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert_eq!(normal.slots_to_fire, vec![slot]);
+        assert_eq!(normal.next_fire_at, Some(utc("2026-06-15T10:05:00Z")));
+        assert!(!normal.disable_job);
+        assert_eq!(normal.skipped_slots, 0);
+
+        // Late beyond grace window: 10:00, 10:05, 10:10, 10:15 are <= 10:17.
+        let late_now = utc("2026-06-15T10:17:00Z");
+
+        let ignored = plan_schedule_fire(
+            ScheduleKind::Cron,
+            Some("*/5 * * * *"),
+            "UTC",
+            slot,
+            late_now,
+            MisfirePolicy::Ignore,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert!(ignored.slots_to_fire.is_empty());
+        assert_eq!(ignored.next_fire_at, Some(utc("2026-06-15T10:20:00Z")));
+        assert!(!ignored.disable_job);
+        assert_eq!(ignored.skipped_slots, 1);
+
+        let fire_once = plan_schedule_fire(
+            ScheduleKind::Cron,
+            Some("*/5 * * * *"),
+            "UTC",
+            slot,
+            late_now,
+            MisfirePolicy::FireOnce,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert_eq!(fire_once.slots_to_fire, vec![slot]);
+        assert_eq!(fire_once.next_fire_at, Some(utc("2026-06-15T10:20:00Z")));
+        assert!(!fire_once.disable_job);
+        assert_eq!(fire_once.skipped_slots, 0);
+
+        let fire_all = plan_schedule_fire(
+            ScheduleKind::Cron,
+            Some("*/5 * * * *"),
+            "UTC",
+            slot,
+            late_now,
+            MisfirePolicy::FireAll,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            fire_all.slots_to_fire,
+            vec![
+                utc("2026-06-15T10:00:00Z"),
+                utc("2026-06-15T10:05:00Z"),
+                utc("2026-06-15T10:10:00Z"),
+                utc("2026-06-15T10:15:00Z"),
+            ]
+        );
+        assert_eq!(fire_all.next_fire_at, Some(utc("2026-06-15T10:20:00Z")));
+        assert_eq!(fire_all.skipped_slots, 0);
+
+        // FireAll capped at max_misfire_catchup = 2 skips remaining overdue slots.
+        let fire_all_capped = plan_schedule_fire(
+            ScheduleKind::Cron,
+            Some("*/5 * * * *"),
+            "UTC",
+            slot,
+            late_now,
+            MisfirePolicy::FireAll,
+            60_000,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            fire_all_capped.slots_to_fire,
+            vec![utc("2026-06-15T10:00:00Z"), utc("2026-06-15T10:05:00Z")]
+        );
+        assert_eq!(
+            fire_all_capped.next_fire_at,
+            Some(utc("2026-06-15T10:20:00Z"))
+        );
+        assert_eq!(fire_all_capped.skipped_slots, 1);
+    }
+
+    #[test]
+    fn plan_schedule_fire_once_and_none() {
+        let slot = utc("2026-06-15T10:00:00Z");
+
+        let once_normal = plan_schedule_fire(
+            ScheduleKind::Once,
+            None,
+            "UTC",
+            slot,
+            utc("2026-06-15T10:00:10Z"),
+            MisfirePolicy::Ignore,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert_eq!(once_normal.slots_to_fire, vec![slot]);
+        assert_eq!(once_normal.next_fire_at, None);
+        assert!(once_normal.disable_job);
+        assert_eq!(once_normal.skipped_slots, 0);
+
+        let once_ignored = plan_schedule_fire(
+            ScheduleKind::Once,
+            None,
+            "UTC",
+            slot,
+            utc("2026-06-15T10:05:00Z"),
+            MisfirePolicy::Ignore,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert!(once_ignored.slots_to_fire.is_empty());
+        assert_eq!(once_ignored.next_fire_at, None);
+        assert!(once_ignored.disable_job);
+        assert_eq!(once_ignored.skipped_slots, 1);
+
+        let once_fire_once = plan_schedule_fire(
+            ScheduleKind::Once,
+            None,
+            "UTC",
+            slot,
+            utc("2026-06-15T10:05:00Z"),
+            MisfirePolicy::FireOnce,
+            60_000,
+            10,
+        )
+        .unwrap();
+        assert_eq!(once_fire_once.slots_to_fire, vec![slot]);
+        assert!(once_fire_once.disable_job);
+        assert_eq!(once_fire_once.skipped_slots, 0);
+
+        let none_plan = plan_schedule_fire(
+            ScheduleKind::None,
+            None,
+            "UTC",
+            slot,
+            utc("2026-06-15T10:05:00Z"),
+            MisfirePolicy::FireAll,
+            0,
+            10,
+        )
+        .unwrap();
+        assert!(none_plan.slots_to_fire.is_empty());
+        assert_eq!(none_plan.next_fire_at, None);
+        assert!(!none_plan.disable_job);
+        assert_eq!(none_plan.skipped_slots, 0);
     }
 }

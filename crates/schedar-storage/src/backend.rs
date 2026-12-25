@@ -137,7 +137,7 @@ impl Storage for StorageBackend {
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)> {
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         delegate!(self, s => s.trigger_job_manual(job_id, params_json, traceparent).await)
     }
 

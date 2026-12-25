@@ -54,6 +54,9 @@ async fn reap_and_promote(storage: &dyn Storage, hub: &ControlHub, batch_size: i
         Ok(reaped) if !reaped.is_empty() => {
             metrics::counter!("schedar_lease_failovers_total").increment(reaped.len() as u64);
             tracing::warn!(count = reaped.len(), "reaped expired task leases");
+            if reaped.iter().any(|r| r.execution_status.is_terminal()) {
+                hub.notify_task_ready();
+            }
         }
         Ok(_) => {}
         Err(err) => {

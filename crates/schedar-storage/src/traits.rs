@@ -115,20 +115,23 @@ pub struct ClaimedJob {
 pub struct FireScheduleRequest {
     pub job_id: Uuid,
     pub expected_next_fire_at: DateTime<Utc>,
-    pub scheduled_time: DateTime<Utc>,
+    /// Scheduled slots to fire; empty signals `MisfirePolicy::Ignore` advance-only.
+    pub scheduled_times: Vec<DateTime<Utc>>,
     pub new_next_fire_at: Option<DateTime<Utc>>,
     /// When `true` (e.g. `ScheduleKind::Once`), sets `enabled = false` and clears `next_fire_at`.
     pub disable_job: bool,
     pub traceparent: Option<String>,
 }
 
-// Boxing the `Fired` payload would change the public enum API consumed by downstream crates.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FireScheduleResult {
     Fired {
-        execution: Execution,
-        task_instance: TaskInstance,
+        executions: Vec<Execution>,
+        tasks: Vec<TaskInstance>,
+        canceled_attempts: Vec<CancelAffectedTask>,
+    },
+    SkippedMisfire {
+        next_fire_at: Option<DateTime<Utc>>,
     },
     SkippedConcurrency {
         next_fire_at: Option<DateTime<Utc>>,
@@ -308,20 +311,21 @@ pub trait Storage: Send + Sync + 'static {
         limit: i64,
     ) -> StorageResult<Vec<ClaimedJob>>;
 
-    /// Atomically fires a scheduled job slot with `concurrency_policy` enforcement (`allow`/`forbid`),
-    /// idempotent schedule slot insertion, initial `TaskInstance` creation, and `next_fire_at` advance.
+    /// Atomically fires scheduled job slots with misfire/concurrency policy enforcement
+    /// (`allow`/`forbid`/`replace`/`queue`), idempotent slot insertion, broadcast/shard
+    /// `TaskInstance` expansion, and `next_fire_at` advance.
     async fn fire_job_schedule(
         &self,
         req: FireScheduleRequest,
     ) -> StorageResult<FireScheduleResult>;
 
-    /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`.
+    /// Manually triggers a job, creating an `Execution` and initial `ready` `TaskInstance`s.
     async fn trigger_job_manual(
         &self,
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)>;
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)>;
 
     // --- Executions ---
 

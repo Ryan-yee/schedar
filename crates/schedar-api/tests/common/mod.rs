@@ -247,7 +247,7 @@ impl Storage for MockStorage {
         job_id: Uuid,
         params_json: serde_json::Value,
         traceparent: Option<String>,
-    ) -> StorageResult<(Execution, TaskInstance)> {
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         let mut d = self.data.lock().unwrap();
         let job = d.jobs.get(&job_id).cloned().ok_or(StorageError::NotFound {
             entity: "job",
@@ -315,7 +315,7 @@ impl Storage for MockStorage {
         };
         d.executions.insert(exec.id, exec.clone());
         d.tasks.insert(task.id, task.clone());
-        Ok((exec, task))
+        Ok((exec, vec![task]))
     }
 
     async fn get_execution(&self, execution_id: Uuid) -> StorageResult<Option<Execution>> {

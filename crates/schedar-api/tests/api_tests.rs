@@ -392,3 +392,85 @@ async fn sse_log_stream_flushes_history_dedups_and_closes_on_done() {
     assert!(body.contains("event: done"));
     assert!(body.contains(r#""status":"succeeded""#));
 }
+
+#[tokio::test]
+async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(AppState::new(storage, bridge));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "shard-queue-job",
+                        "schedule_kind": "cron",
+                        "cron_expr": "*/5 * * * *",
+                        "misfire_policy": "fire_all",
+                        "misfire_grace_ms": 30000,
+                        "max_misfire_catchup": 5,
+                        "concurrency_policy": "queue",
+                        "dispatch_mode": "shard",
+                        "shard_total": 4,
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    assert_eq!(created["misfire_policy"], "fire_all");
+    assert_eq!(created["misfire_grace_ms"], 30000);
+    assert_eq!(created["max_misfire_catchup"], 5);
+    assert_eq!(created["concurrency_policy"], "queue");
+    assert_eq!(created["dispatch_mode"], "shard");
+    assert_eq!(created["shard_total"], 4);
+
+    // Reject unimplemented map_reduce dispatch_mode.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "mr-job",
+                        "schedule_kind": "none",
+                        "dispatch_mode": "map_reduce",
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Reject negative misfire_grace_ms.
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "bad-grace-job",
+                        "schedule_kind": "none",
+                        "misfire_grace_ms": -1,
+                        "executor_type": "shell",
+                        "executor_config": { "command": "echo", "args": ["ok"] }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

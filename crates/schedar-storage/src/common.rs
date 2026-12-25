@@ -123,6 +123,16 @@ pub(crate) fn validate_create_job(req: &CreateJob) -> StorageResult<()> {
             "shard_total must be >= 1".to_string(),
         ));
     }
+    if req.misfire_grace_ms < 0 {
+        return Err(StorageError::InvalidArgument(
+            "misfire_grace_ms must be >= 0".to_string(),
+        ));
+    }
+    if req.max_misfire_catchup < 1 {
+        return Err(StorageError::InvalidArgument(
+            "max_misfire_catchup must be >= 1".to_string(),
+        ));
+    }
     if req.retry_backoff_ms < 0 {
         return Err(StorageError::InvalidArgument(
             "retry_backoff_ms must be >= 0".to_string(),
@@ -294,6 +304,8 @@ pub(crate) fn apply_update_job(job: &mut Job, req: UpdateJob) -> StorageResult<(
     if job.timeout_ms <= 0
         || job.max_attempts < 1
         || job.shard_total < 1
+        || job.misfire_grace_ms < 0
+        || job.max_misfire_catchup < 1
         || job.retry_backoff_ms < 0
     {
         return Err(StorageError::InvalidArgument(

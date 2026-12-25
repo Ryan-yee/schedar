@@ -422,6 +422,7 @@ pub(crate) async fn handle_task_completed(
             hub.publish_task_done(attempt_id, status).await;
             if res.task_status == TaskInstanceStatus::RetryWait
                 || res.task_status == TaskInstanceStatus::Ready
+                || res.execution_status.is_terminal()
             {
                 hub.notify_task_ready();
             }

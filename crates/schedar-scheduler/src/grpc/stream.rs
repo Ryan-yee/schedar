@@ -275,7 +275,7 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
             _: Option<String>,
-        ) -> StorageResult<(Execution, TaskInstance)> {
+        ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
             Err(StorageError::Internal("unused".into()))
         }
         async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
