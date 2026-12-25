@@ -13,6 +13,7 @@ use schedar_storage::{CreateJob, JobFilter, UpdateJob};
 use uuid::Uuid;
 
 use super::namespaces::resolve_namespace_for_write;
+use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateJobRequest, JobListResponse, ListResponse, NamespaceQuery, TriggerJobRequest,
     UpdateJobRequest,
@@ -29,6 +30,7 @@ use crate::state::AppState;
 )]
 pub async fn list_jobs(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<Job>>> {
     let namespace_id = match query.namespace.as_deref().map(str::trim) {
@@ -61,6 +63,7 @@ pub async fn list_jobs(
 )]
 pub async fn create_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Json(req): Json<CreateJobRequest>,
 ) -> ApiResult<(StatusCode, Json<Job>)> {
     let name = req.name.trim();
@@ -124,6 +127,17 @@ pub async fn create_job(
         })
         .await?;
 
+    record_audit(
+        &state,
+        &principal,
+        Some(job.namespace_id),
+        "job.create",
+        "job",
+        Some(job.id.to_string()),
+        serde_json::json!({ "name": job.name, "dispatch_mode": job.dispatch_mode, "executor_type": job.executor_type }),
+    )
+    .await;
+
     Ok((StatusCode::CREATED, Json(job)))
 }
 
@@ -137,7 +151,11 @@ pub async fn create_job(
         (status = 404, description = "Job not found")
     )
 )]
-pub async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<Json<Job>> {
+pub async fn get_job(
+    State(state): State<AppState>,
+    _principal: RequireViewer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Job>> {
     let job = state
         .storage
         .get_job(id)
@@ -159,6 +177,7 @@ pub async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> Api
 )]
 pub async fn update_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateJobRequest>,
 ) -> ApiResult<Json<Job>> {
@@ -217,6 +236,17 @@ pub async fn update_job(
         )
         .await?;
 
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.update",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
+
     Ok(Json(updated))
 }
 
@@ -232,12 +262,23 @@ pub async fn update_job(
 )]
 pub async fn delete_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let deleted = state.storage.delete_job(id).await?;
     if !deleted {
         return Err(ApiError::not_found(format!("job `{id}` not found")));
     }
+    record_audit(
+        &state,
+        &principal,
+        None,
+        "job.delete",
+        "job",
+        Some(id.to_string()),
+        serde_json::json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -253,6 +294,7 @@ pub async fn delete_job(
 )]
 pub async fn enable_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
     let existing = state
@@ -276,6 +318,16 @@ pub async fn enable_job(
         .storage
         .set_job_enabled(id, true, next_fire_at)
         .await?;
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.enable",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -291,9 +343,20 @@ pub async fn enable_job(
 )]
 pub async fn disable_job(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
     let updated = state.storage.set_job_enabled(id, false, None).await?;
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "job.disable",
+        "job",
+        Some(updated.id.to_string()),
+        serde_json::json!({ "name": updated.name }),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -310,6 +373,7 @@ pub async fn disable_job(
 )]
 pub async fn trigger_job(
     State(state): State<AppState>,
+    RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Execution>)> {
@@ -328,6 +392,16 @@ pub async fn trigger_job(
         .trigger_job_manual(id, req.params, req.traceparent)
         .await?;
     state.bridge.notify_task_ready();
+    record_audit(
+        &state,
+        &principal,
+        Some(execution.namespace_id),
+        "job.trigger",
+        "execution",
+        Some(execution.id.to_string()),
+        serde_json::json!({ "job_id": id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(execution)))
 }
 

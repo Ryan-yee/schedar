@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use reqwest::Client;
 use schedar_api::{build_router, AppState, SchedulerBridge};
-use schedar_core::{ExecutorType, TaskAttemptStatus, TaskLogChunk};
+use schedar_core::{ExecutorType, MasterKey, TaskAttemptStatus, TaskLogChunk};
 use schedar_scheduler::{SchedulerConfig, SchedulerHandle, SchedulerService};
 use schedar_storage::CancelAffectedTask;
 use schedar_worker::{WorkerAgent, WorkerConfig};
@@ -110,12 +110,14 @@ impl E2eHarness {
         let http_addr = http_listener.local_addr().expect("http local_addr");
         let grpc_addr = grpc_listener.local_addr().expect("grpc local_addr");
 
+        let master_key = Arc::new(MasterKey::generate().expect("generate master key"));
         let sched_cfg = SchedulerConfig {
             scheduler_id: "e2e-scheduler".to_string(),
             advertise_addr: grpc_addr.to_string(),
             trigger_poll_interval: Duration::from_millis(100),
             dispatch_poll_interval: Duration::from_millis(100),
             reaper_interval: Duration::from_millis(500),
+            secret_master_key: Some(Arc::clone(&master_key)),
             ..Default::default()
         };
 
@@ -124,7 +126,9 @@ impl E2eHarness {
         let grpc_service = scheduler.grpc_service();
 
         let bridge: Arc<dyn SchedulerBridge> = Arc::new(E2eBridge(handle));
-        let app = build_router(AppState::new(Arc::clone(&storage), bridge));
+        let app = build_router(
+            AppState::new(Arc::clone(&storage), bridge).with_secret_master_key(Some(master_key)),
+        );
 
         let server_shutdown = CancellationToken::new();
         let worker_shutdown = CancellationToken::new();
@@ -478,6 +482,71 @@ async fn standalone_full_lifecycle_e2e() {
     seen_outputs.sort();
     assert_eq!(seen_outputs, vec!["shard-0/3", "shard-1/3", "shard-2/3"]);
 
-    // 8. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
+    // 8. End-to-end envelope-encrypted secret injection and worker log redaction.
+    let secret_val = "s3cr3t-e2e-token-98765";
+    let (sec_status, sec_body) = harness
+        .post_json(
+            "/api/v1/secrets",
+            json!({
+                "name": "E2E_SECRET",
+                "value": secret_val,
+                "description": "e2e secret"
+            }),
+        )
+        .await;
+    assert_eq!(
+        sec_status,
+        reqwest::StatusCode::CREATED,
+        "create secret: {sec_body}"
+    );
+    assert!(!sec_body.to_string().contains(secret_val));
+
+    let (sec_job_status, sec_job) = harness
+        .post_json(
+            "/api/v1/jobs",
+            json!({
+                "name": "e2e-secret-job",
+                "schedule_kind": "none",
+                "secret_refs": ["E2E_SECRET"],
+                "executor_type": "shell",
+                "executor_config": {
+                    "script": r#"echo "val=$E2E_SECRET""#
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        sec_job_status,
+        reqwest::StatusCode::CREATED,
+        "create secret job: {sec_job}"
+    );
+    let sec_job_id = sec_job["id"].as_str().expect("secret job id").to_string();
+    let sec_exec_id = harness.trigger_job(&sec_job_id).await;
+    let sec_detail = harness
+        .wait_for_execution_status(&sec_exec_id, "succeeded")
+        .await;
+    let sec_attempt_id = sec_detail["attempts"][0]["id"]
+        .as_str()
+        .expect("secret attempt id");
+    let sec_logs = harness
+        .get_json(&format!("/api/v1/attempts/{sec_attempt_id}/logs"))
+        .await;
+    let sec_log_text = sec_logs["items"]
+        .as_array()
+        .expect("secret logs array")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        !sec_log_text.contains(secret_val),
+        "secret leaked into logs: {sec_log_text:?}"
+    );
+    assert!(
+        sec_log_text.contains("val=***REDACTED***"),
+        "expected redacted secret output, got: {sec_log_text:?}"
+    );
+
+    // 9. Graceful shutdown of worker, scheduler, gRPC, and HTTP tasks.
     harness.shutdown().await;
 }

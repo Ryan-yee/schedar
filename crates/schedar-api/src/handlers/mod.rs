@@ -5,6 +5,7 @@ mod health;
 mod jobs;
 mod logs;
 mod namespaces;
+mod security;
 mod workers;
 
 pub use executions::*;
@@ -12,4 +13,5 @@ pub use health::*;
 pub use jobs::*;
 pub use logs::*;
 pub use namespaces::*;
+pub use security::*;
 pub use workers::*;

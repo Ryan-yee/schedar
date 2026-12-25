@@ -6,8 +6,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use http_body_util::BodyExt;
-use schedar_api::{build_router, AppState};
-use schedar_core::{new_id, LogStream, TaskAttemptStatus, TaskLogChunk};
+use schedar_api::{build_router, AppState, AuthConfig};
+use schedar_core::{new_id, LogStream, MasterKey, TaskAttemptStatus, TaskLogChunk};
 use schedar_storage::{NewLogChunk, Storage};
 use tower::ServiceExt;
 
@@ -473,4 +473,195 @@ async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn auth_rbac_secrets_api_keys_and_audit_logs() {
+    let storage = Arc::new(MockStorage::default());
+    storage.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let master_key = Arc::new(MasterKey::generate().unwrap());
+
+    let app = build_router(
+        AppState::new(storage, bridge)
+            .with_auth(AuthConfig::new(true, Some("admin-bootstrap".to_string())))
+            .with_secret_master_key(Some(master_key)),
+    );
+
+    // 1. Probes remain public; API routes require Bearer token.
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/jobs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Bootstrap admin creates viewer and operator API keys.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"viewer-key","role":"viewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let viewer_token = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"op-key","role":"operator"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let op_token = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    // 3. Admin creates secret (response must never leak plaintext value) and job.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/secrets")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"DB_PASS","value":"super-secret-xyz","description":"db"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let secret_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!secret_text.contains("super-secret-xyz"));
+    assert!(secret_text.contains("DB_PASS"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("authorization", "Bearer admin-bootstrap")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{
+                        "name": "sec-job",
+                        "schedule_kind": "none",
+                        "secret_refs": ["DB_PASS"],
+                        "executor_type": "shell",
+                        "executor_config": { "script": "echo ok" }
+                    }"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let job_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    // 4. Viewer can read jobs and auth/me, but cannot trigger or create jobs.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/me")
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["role"], "viewer");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/trigger"))
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/audit-logs")
+                .header("authorization", format!("Bearer {viewer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Operator can trigger jobs, but cannot create jobs or read audit logs.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/jobs/{job_id}/trigger"))
+                .header("authorization", format!("Bearer {op_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("authorization", format!("Bearer {op_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"denied","schedule_kind":"none","executor_type":"shell","executor_config":{"script":"echo"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 6. Admin can inspect audit logs covering all mutations.
+    let resp = app
+        .oneshot(
+            Request::get("/api/v1/audit-logs")
+                .header("authorization", "Bearer admin-bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let logs = read_json(resp).await;
+    let items = logs["items"].as_array().unwrap();
+    assert!(items.iter().any(|l| l["action"] == "secret.upsert"));
+    assert!(items.iter().any(|l| l["action"] == "job.create"));
+    assert!(items.iter().any(|l| l["action"] == "job.trigger"));
+    assert!(items.iter().any(|l| l["action"] == "api_key.create"));
 }

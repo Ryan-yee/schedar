@@ -65,6 +65,18 @@ pub struct StandaloneArgs {
     #[arg(long, env = "SCHEDAR_WORKER_TOKEN")]
     pub worker_token: Option<String>,
 
+    /// Optional 32-byte master key (64-char hex or base64) for AES-256-GCM secret encryption.
+    #[arg(long, env = "SCHEDAR_SECRET_MASTER_KEY")]
+    pub secret_master_key: Option<String>,
+
+    /// Optional bootstrap admin bearer token for control-plane REST API authentication.
+    #[arg(long, env = "SCHEDAR_ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
+
+    /// Enforce authentication and RBAC on control-plane REST API routes.
+    #[arg(long, env = "SCHEDAR_AUTH_ENABLED")]
+    pub auth_enabled: bool,
+
     /// Logical key identifying the embedded worker.
     #[arg(long, default_value = "local-worker", env = "SCHEDAR_WORKER_KEY")]
     pub worker_key: String,
@@ -107,6 +119,30 @@ pub struct ServerArgs {
     /// Optional shared bearer token required for worker gRPC authentication.
     #[arg(long, env = "SCHEDAR_WORKER_TOKEN")]
     pub worker_token: Option<String>,
+
+    /// Optional 32-byte master key (64-char hex or base64) for AES-256-GCM secret encryption.
+    #[arg(long, env = "SCHEDAR_SECRET_MASTER_KEY")]
+    pub secret_master_key: Option<String>,
+
+    /// Optional bootstrap admin bearer token for control-plane REST API authentication.
+    #[arg(long, env = "SCHEDAR_ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
+
+    /// Enforce authentication and RBAC on control-plane REST API routes.
+    #[arg(long, env = "SCHEDAR_AUTH_ENABLED")]
+    pub auth_enabled: bool,
+
+    /// Optional PEM certificate path enabling TLS on the gRPC worker endpoint.
+    #[arg(long, env = "SCHEDAR_GRPC_TLS_CERT")]
+    pub grpc_tls_cert: Option<String>,
+
+    /// Optional PEM private key path enabling TLS on the gRPC worker endpoint.
+    #[arg(long, env = "SCHEDAR_GRPC_TLS_KEY")]
+    pub grpc_tls_key: Option<String>,
+
+    /// Optional PEM CA bundle path requiring worker client certificates (mTLS).
+    #[arg(long, env = "SCHEDAR_GRPC_CLIENT_CA")]
+    pub grpc_client_ca: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -134,6 +170,22 @@ pub struct WorkerArgs {
     /// Optional bearer token for gRPC authentication.
     #[arg(long, env = "SCHEDAR_WORKER_TOKEN")]
     pub token: Option<String>,
+
+    /// Optional PEM CA certificate bundle to verify the scheduler gRPC server certificate.
+    #[arg(long, env = "SCHEDAR_TLS_CA")]
+    pub tls_ca: Option<String>,
+
+    /// Optional PEM client certificate path for mTLS.
+    #[arg(long, env = "SCHEDAR_TLS_CERT")]
+    pub tls_cert: Option<String>,
+
+    /// Optional PEM client private key path for mTLS.
+    #[arg(long, env = "SCHEDAR_TLS_KEY")]
+    pub tls_key: Option<String>,
+
+    /// Optional TLS server name (SNI) override.
+    #[arg(long, env = "SCHEDAR_TLS_DOMAIN")]
+    pub tls_domain: Option<String>,
 
     /// Comma-separated list of supported executors.
     #[arg(long, default_value = "shell,http", env = "SCHEDAR_WORKER_EXECUTORS")]

@@ -24,4 +24,7 @@ pub enum CoreError {
 
     #[error("no next fire time found for cron expression `{expr}` in timezone `{timezone}`")]
     NoNextFireTime { expr: String, timezone: String },
+
+    #[error("crypto error: {0}")]
+    Crypto(String),
 }

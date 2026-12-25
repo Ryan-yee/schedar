@@ -5,8 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskInstance,
-    TaskLogChunk, Worker, WorkerStatus,
+    ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode,
+    SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker, WorkerStatus,
 };
 use uuid::Uuid;
 
@@ -14,11 +14,11 @@ use crate::error::{StorageError, StorageResult};
 use crate::postgres::PostgresStore;
 use crate::sqlite::SqliteStore;
 use crate::traits::{
-    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent, UpdateJob,
-    UpsertSchedulerNodeRequest,
+    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
+    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent,
+    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 
 /// Concrete storage backend selected from a database URL scheme.
@@ -281,5 +281,49 @@ impl Storage for StorageBackend {
 
     async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
         delegate!(self, s => s.get_cluster_stats().await)
+    }
+
+    async fn upsert_secret(&self, req: UpsertSecret) -> StorageResult<SecretMetadata> {
+        delegate!(self, s => s.upsert_secret(req).await)
+    }
+
+    async fn list_secrets(&self, namespace_id: Option<Uuid>) -> StorageResult<Vec<SecretMetadata>> {
+        delegate!(self, s => s.list_secrets(namespace_id).await)
+    }
+
+    async fn delete_secret(&self, namespace_id: Uuid, name: &str) -> StorageResult<bool> {
+        delegate!(self, s => s.delete_secret(namespace_id, name).await)
+    }
+
+    async fn get_secrets_by_names(
+        &self,
+        namespace_id: Uuid,
+        names: &[String],
+    ) -> StorageResult<Vec<SecretRecord>> {
+        delegate!(self, s => s.get_secrets_by_names(namespace_id, names).await)
+    }
+
+    async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {
+        delegate!(self, s => s.create_api_key(req).await)
+    }
+
+    async fn list_api_keys(&self) -> StorageResult<Vec<ApiKey>> {
+        delegate!(self, s => s.list_api_keys().await)
+    }
+
+    async fn revoke_api_key(&self, id: Uuid) -> StorageResult<bool> {
+        delegate!(self, s => s.revoke_api_key(id).await)
+    }
+
+    async fn authenticate_api_key(&self, key_hash: &str) -> StorageResult<Option<ApiKey>> {
+        delegate!(self, s => s.authenticate_api_key(key_hash).await)
+    }
+
+    async fn append_audit_log(&self, req: NewAuditLog) -> StorageResult<AuditLog> {
+        delegate!(self, s => s.append_audit_log(req).await)
+    }
+
+    async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
+        delegate!(self, s => s.list_audit_logs(filter).await)
     }
 }

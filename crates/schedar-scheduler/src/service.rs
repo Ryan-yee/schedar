@@ -187,6 +187,7 @@ impl SchedulerService {
                 scheduler_id: self.config.scheduler_id.clone(),
                 poll_interval: self.config.dispatch_poll_interval,
                 dispatch_ack_timeout_secs: self.config.dispatch_ack_timeout_secs,
+                secret_master_key: self.config.secret_master_key.clone(),
             },
             loop_token.clone(),
         ));

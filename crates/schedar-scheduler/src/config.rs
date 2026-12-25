@@ -1,10 +1,11 @@
 //! Configuration for the Schedar scheduler engine.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use schedar_core::{
-    new_id, CLAIM_TTL_SECS, DISPATCH_ACK_TIMEOUT_SECS, HEARTBEAT_INTERVAL_SECS, LEASE_TTL_SECS,
-    PREFETCH_WINDOW_SECS,
+    new_id, MasterKey, CLAIM_TTL_SECS, DISPATCH_ACK_TIMEOUT_SECS, HEARTBEAT_INTERVAL_SECS,
+    LEASE_TTL_SECS, PREFETCH_WINDOW_SECS,
 };
 
 /// Configuration for the Schedar scheduler engine.
@@ -14,6 +15,7 @@ pub struct SchedulerConfig {
     pub advertise_addr: String,
     pub version: String,
     pub worker_token: Option<String>,
+    pub secret_master_key: Option<Arc<MasterKey>>,
     pub prefetch_window_secs: i64,
     pub claim_ttl_secs: i64,
     pub trigger_poll_interval: Duration,
@@ -36,6 +38,7 @@ impl Default for SchedulerConfig {
             advertise_addr: "127.0.0.1:50051".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             worker_token: None,
+            secret_master_key: None,
             prefetch_window_secs: PREFETCH_WINDOW_SECS,
             claim_ttl_secs: CLAIM_TTL_SECS,
             trigger_poll_interval: Duration::from_millis(500),

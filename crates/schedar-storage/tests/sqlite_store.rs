@@ -1,12 +1,14 @@
 use chrono::{Duration, Utc};
 use schedar_core::{
-    ConcurrencyPolicy, DispatchMode, ExecutionStatus, ExecutorType, LogStream, MisfirePolicy,
+    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DispatchMode,
+    EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role,
     ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
 };
 use schedar_storage::{
-    CompleteTaskRequest, CreateJob, CreateNamespace, FireScheduleRequest, FireScheduleResult,
-    JobFilter, NewLogChunk, RegisterWorkerRequest, RevokeReason, SqliteStore, Storage,
-    StorageBackend, StorageError, UpdateJob, UpsertSchedulerNodeRequest,
+    AuditLogFilter, CompleteTaskRequest, CreateApiKey, CreateJob, CreateNamespace,
+    FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    RegisterWorkerRequest, RevokeReason, SqliteStore, Storage, StorageBackend, StorageError,
+    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1188,4 +1190,112 @@ async fn mark_stale_workers_offline_only_affects_expired_heartbeats() {
     // Running again is a no-op because stale workers are already offline.
     let offlined_again = store.mark_stale_workers_offline(60).await.unwrap();
     assert!(offlined_again.is_empty());
+}
+
+#[tokio::test]
+async fn secrets_api_keys_and_audit_logs_lifecycle() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let master_key = MasterKey::generate().unwrap();
+
+    // Upsert encrypted secret and decrypt back via get_secrets_by_names.
+    let aad = secret_aad(ns.id, "API_SECRET");
+    let enc = encrypt_secret(&master_key, 1, &aad, b"top-secret-value").unwrap();
+    let meta = store
+        .upsert_secret(UpsertSecret {
+            namespace_id: ns.id,
+            name: "API_SECRET".to_string(),
+            description: "external API secret".to_string(),
+            key_version: enc.key_version,
+            encrypted_dek: enc.encrypted_dek,
+            dek_nonce: enc.dek_nonce,
+            ciphertext: enc.ciphertext,
+            data_nonce: enc.data_nonce,
+        })
+        .await
+        .unwrap();
+    assert_eq!(meta.name, "API_SECRET");
+
+    let list = store.list_secrets(Some(ns.id)).await.unwrap();
+    assert_eq!(list.len(), 1);
+    let recs = store
+        .get_secrets_by_names(ns.id, &["API_SECRET".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(recs.len(), 1);
+    let plain = decrypt_secret(
+        &master_key,
+        &aad,
+        &EnvelopeCiphertext {
+            key_version: recs[0].metadata.key_version,
+            encrypted_dek: recs[0].encrypted_dek.clone(),
+            dek_nonce: recs[0].dek_nonce.clone(),
+            ciphertext: recs[0].ciphertext.clone(),
+            data_nonce: recs[0].data_nonce.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(plain, b"top-secret-value");
+
+    assert!(store.delete_secret(ns.id, "API_SECRET").await.unwrap());
+    assert!(!store.delete_secret(ns.id, "API_SECRET").await.unwrap());
+
+    // API keys: create, authenticate, reject expired, revoke.
+    let (_tok, prefix, hash) = generate_api_key().unwrap();
+    let key = store
+        .create_api_key(CreateApiKey {
+            name: "ci-bot".to_string(),
+            key_prefix: prefix,
+            key_hash: hash.clone(),
+            role: Role::Operator,
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(key.enabled);
+    let authed = store.authenticate_api_key(&hash).await.unwrap().unwrap();
+    assert_eq!(authed.id, key.id);
+    assert!(authed.last_used_at.is_some());
+
+    let (_tok2, prefix2, hash2) = generate_api_key().unwrap();
+    store
+        .create_api_key(CreateApiKey {
+            name: "expired-bot".to_string(),
+            key_prefix: prefix2,
+            key_hash: hash2.clone(),
+            role: Role::Viewer,
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: Some(Utc::now() - Duration::seconds(10)),
+        })
+        .await
+        .unwrap();
+    assert!(store.authenticate_api_key(&hash2).await.unwrap().is_none());
+
+    assert!(store.revoke_api_key(key.id).await.unwrap());
+    assert!(store.authenticate_api_key(&hash).await.unwrap().is_none());
+
+    // Audit logs.
+    store
+        .append_audit_log(NewAuditLog {
+            namespace_id: Some(ns.id),
+            actor: "bootstrap-admin".to_string(),
+            role: Role::Admin,
+            action: "secret.upsert".to_string(),
+            resource_type: "secret".to_string(),
+            resource_id: Some(meta.id.to_string()),
+            detail_json: json!({ "name": "API_SECRET" }),
+        })
+        .await
+        .unwrap();
+    let logs = store
+        .list_audit_logs(AuditLogFilter {
+            namespace_id: Some(ns.id),
+            action: Some("secret.upsert".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].actor, "bootstrap-admin");
 }

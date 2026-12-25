@@ -13,6 +13,10 @@ pub async fn run(args: StandaloneArgs) -> Result<()> {
         advertise_addr: None,
         scheduler_id: args.scheduler_id,
         worker_token: args.worker_token,
+        secret_master_key: args.secret_master_key,
+        admin_token: args.admin_token,
+        auth_enabled: args.auth_enabled,
+        grpc_tls: None,
         embedded_worker: Some(EmbeddedWorkerConfig {
             worker_key: args.worker_key,
             worker_group: args.worker_group,

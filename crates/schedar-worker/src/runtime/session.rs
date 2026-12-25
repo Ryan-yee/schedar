@@ -8,11 +8,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Endpoint;
 use tonic::{Request, Streaming};
 use tracing::{debug, info, warn};
 
 use crate::error::WorkerError;
+use crate::tls::connect_grpc_channel;
 
 use super::drain::flush_remaining;
 use super::{
@@ -28,11 +28,12 @@ impl WorkerAgent {
         drain_state: &mut DrainState,
         registered: &mut bool,
     ) -> Result<SessionOutcome, WorkerError> {
-        let channel = Endpoint::from_shared(self.config.server_addr.clone())
-            .map_err(|e| WorkerError::InvalidConfig(format!("invalid server_addr: {e}")))?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .connect()
-            .await?;
+        let channel = connect_grpc_channel(
+            &self.config.server_addr,
+            self.config.tls.as_ref(),
+            CONNECT_TIMEOUT,
+        )
+        .await?;
 
         let mut client = WorkerServiceClient::new(channel);
         let (wire_tx, wire_rx) = mpsc::channel::<v1::WorkerMessage>(WIRE_QUEUE_CAPACITY);

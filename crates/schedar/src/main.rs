@@ -4,6 +4,7 @@ mod bridge;
 mod cli;
 mod commands;
 mod net;
+mod tls;
 
 use anyhow::Result;
 use clap::Parser;

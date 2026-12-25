@@ -2,8 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType, Job, LogStream,
-    MisfirePolicy, Namespace, ScheduleKind, TaskAttempt, TaskInstance, Worker,
+    ApiKey, AuditLog, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus, ExecutorType,
+    Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SecretMetadata, TaskAttempt,
+    TaskInstance, Worker,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -316,3 +317,47 @@ pub type JobListResponse = ListResponse<Job>;
 pub type ExecutionListResponse = ListResponse<Execution>;
 pub type WorkerListResponse = ListResponse<Worker>;
 pub type LogListResponse = ListResponse<LogChunkDto>;
+pub type SecretListResponse = ListResponse<SecretMetadata>;
+pub type ApiKeyListResponse = ListResponse<ApiKey>;
+pub type AuditLogListResponse = ListResponse<AuditLog>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AuthMeResponse {
+    pub actor: String,
+    pub role: Role,
+    pub auth_enabled: bool,
+    pub secrets_enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpsertSecretRequest {
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiKeyResponse {
+    pub api_key: ApiKey,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct AuditLogQuery {
+    pub namespace: Option<String>,
+    pub action: Option<String>,
+    pub resource_type: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}

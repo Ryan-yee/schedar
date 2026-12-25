@@ -6,6 +6,7 @@ use schedar_core::{Execution, DEFAULT_NAMESPACE};
 use schedar_storage::ExecutionFilter;
 use uuid::Uuid;
 
+use crate::auth::{record_audit, RequireOperator, RequireViewer};
 use crate::dto::{
     CancelExecutionResponse, ExecutionDetailResponse, ExecutionListResponse, ListExecutionsQuery,
     ListResponse,
@@ -22,6 +23,7 @@ use crate::state::AppState;
 )]
 pub async fn list_executions(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Query(query): Query<ListExecutionsQuery>,
 ) -> ApiResult<Json<ListResponse<Execution>>> {
     let namespace_id = match query.namespace.as_deref().map(str::trim) {
@@ -62,6 +64,7 @@ pub async fn list_executions(
 )]
 pub async fn get_execution(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ExecutionDetailResponse>> {
     let detail = state
@@ -88,6 +91,7 @@ pub async fn get_execution(
 )]
 pub async fn cancel_execution(
     State(state): State<AppState>,
+    RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<CancelExecutionResponse>> {
     let affected = state.storage.request_cancel_execution(id).await?;
@@ -100,5 +104,15 @@ pub async fn cancel_execution(
         .get_execution(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    record_audit(
+        &state,
+        &principal,
+        Some(execution.namespace_id),
+        "execution.cancel",
+        "execution",
+        Some(execution.id.to_string()),
+        serde_json::json!({ "status": execution.status }),
+    )
+    .await;
     Ok(Json(CancelExecutionResponse { execution }))
 }

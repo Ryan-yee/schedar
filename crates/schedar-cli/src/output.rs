@@ -3,7 +3,7 @@
 use std::io;
 
 use anyhow::Result;
-use schedar_core::{Execution, Job, ScheduleKind, Worker};
+use schedar_core::{Execution, Job, ScheduleKind, SecretMetadata, Worker};
 use serde::Serialize;
 
 use crate::client::{ExecutionDetailDto, LogChunkItem, SchedarClient};
@@ -186,4 +186,36 @@ pub fn print_log_done(status: &str, json: bool) {
     if !json {
         eprintln!("--- attempt finished: {status} ---");
     }
+}
+
+pub fn print_secrets(secrets: &[SecretMetadata], namespace: &str, json: bool) -> Result<()> {
+    if json {
+        return print_json(&secrets);
+    }
+    if secrets.is_empty() {
+        println!("No secrets in namespace `{namespace}`.");
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<6} {:<30} UPDATED AT",
+        "NAME", "VER", "DESCRIPTION"
+    );
+    for s in secrets {
+        println!(
+            "{:<28} v{:<5} {:<30} {}",
+            s.name,
+            s.key_version,
+            s.description,
+            s.updated_at.to_rfc3339()
+        );
+    }
+    Ok(())
+}
+
+pub fn print_secret_meta(secret: &SecretMetadata, json: bool) -> Result<()> {
+    if json {
+        return print_json(secret);
+    }
+    println!("Stored secret `{}` (v{})", secret.name, secret.key_version);
+    Ok(())
 }

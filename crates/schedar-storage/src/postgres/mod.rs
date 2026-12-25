@@ -10,24 +10,25 @@ mod migrate;
 mod namespaces;
 mod rows;
 mod schedule;
+mod security;
 mod workers;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskInstance,
-    TaskLogChunk, Worker, WorkerStatus,
+    ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job, Namespace, SchedulerNode,
+    SecretMetadata, SecretRecord, TaskInstance, TaskLogChunk, Worker, WorkerStatus,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{
-    CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-    CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry, ReapExpiredResult,
-    RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent, UpdateJob,
-    UpsertSchedulerNodeRequest,
+    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
+    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
+    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageEvent,
+    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 
 #[derive(Clone)]
@@ -301,5 +302,49 @@ impl Storage for PostgresStore {
 
     async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
         maintenance::get_cluster_stats(self).await
+    }
+
+    async fn upsert_secret(&self, req: UpsertSecret) -> StorageResult<SecretMetadata> {
+        security::upsert_secret(self, req).await
+    }
+
+    async fn list_secrets(&self, namespace_id: Option<Uuid>) -> StorageResult<Vec<SecretMetadata>> {
+        security::list_secrets(self, namespace_id).await
+    }
+
+    async fn delete_secret(&self, namespace_id: Uuid, name: &str) -> StorageResult<bool> {
+        security::delete_secret(self, namespace_id, name).await
+    }
+
+    async fn get_secrets_by_names(
+        &self,
+        namespace_id: Uuid,
+        names: &[String],
+    ) -> StorageResult<Vec<SecretRecord>> {
+        security::get_secrets_by_names(self, namespace_id, names).await
+    }
+
+    async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {
+        security::create_api_key(self, req).await
+    }
+
+    async fn list_api_keys(&self) -> StorageResult<Vec<ApiKey>> {
+        security::list_api_keys(self).await
+    }
+
+    async fn revoke_api_key(&self, id: Uuid) -> StorageResult<bool> {
+        security::revoke_api_key(self, id).await
+    }
+
+    async fn authenticate_api_key(&self, key_hash: &str) -> StorageResult<Option<ApiKey>> {
+        security::authenticate_api_key(self, key_hash).await
+    }
+
+    async fn append_audit_log(&self, req: NewAuditLog) -> StorageResult<AuditLog> {
+        security::append_audit_log(self, req).await
+    }
+
+    async fn list_audit_logs(&self, filter: AuditLogFilter) -> StorageResult<Vec<AuditLog>> {
+        security::list_audit_logs(self, filter).await
     }
 }

@@ -7,13 +7,15 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use schedar_core::{
-    ConcurrencyPolicy, DispatchMode, ExecutionStatus, ExecutorType, LogStream, MisfirePolicy,
+    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DispatchMode,
+    EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey, MisfirePolicy, Role,
     ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole, WorkerStatus,
 };
 use schedar_storage::{
-    CancelNotifyReason, CompleteTaskRequest, CreateJob, CreateNamespace, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewLogChunk, PostgresStore, RegisterWorkerRequest, RevokeReason,
-    Storage, StorageEvent, UpdateJob, UpsertSchedulerNodeRequest,
+    AuditLogFilter, CancelNotifyReason, CompleteTaskRequest, CreateApiKey, CreateJob,
+    CreateNamespace, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
+    PostgresStore, RegisterWorkerRequest, RevokeReason, Storage, StorageEvent, UpdateJob,
+    UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -32,7 +34,7 @@ async fn setup_postgres_store(url: &str) -> PostgresStore {
     let store = PostgresStore::connect(url).await.unwrap();
     store.migrate().await.unwrap();
     sqlx::query(
-        "TRUNCATE TABLE task_log_chunks, task_attempts, task_instances, executions, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
+        "TRUNCATE TABLE audit_logs, api_keys, secrets, task_log_chunks, task_attempts, task_instances, executions, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
     )
     .execute(store.pool())
     .await
@@ -640,4 +642,87 @@ async fn pg_listen_notify_delivers_task_ready_and_cancel_events() {
         }
     }
     assert!(saw_replace && saw_ready);
+}
+
+#[tokio::test]
+async fn pg_secrets_api_keys_and_audit_logs_lifecycle() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+    let store = setup_postgres_store(&url).await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let master_key = MasterKey::generate().unwrap();
+
+    let aad = secret_aad(ns.id, "PG_SECRET");
+    let enc = encrypt_secret(&master_key, 1, &aad, b"pg-secret-value").unwrap();
+    let meta = store
+        .upsert_secret(UpsertSecret {
+            namespace_id: ns.id,
+            name: "PG_SECRET".to_string(),
+            description: "pg secret".to_string(),
+            key_version: enc.key_version,
+            encrypted_dek: enc.encrypted_dek,
+            dek_nonce: enc.dek_nonce,
+            ciphertext: enc.ciphertext,
+            data_nonce: enc.data_nonce,
+        })
+        .await
+        .unwrap();
+    let recs = store
+        .get_secrets_by_names(ns.id, &["PG_SECRET".to_string()])
+        .await
+        .unwrap();
+    let plain = decrypt_secret(
+        &master_key,
+        &aad,
+        &EnvelopeCiphertext {
+            key_version: recs[0].metadata.key_version,
+            encrypted_dek: recs[0].encrypted_dek.clone(),
+            dek_nonce: recs[0].dek_nonce.clone(),
+            ciphertext: recs[0].ciphertext.clone(),
+            data_nonce: recs[0].data_nonce.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(plain, b"pg-secret-value");
+    assert!(store.delete_secret(ns.id, "PG_SECRET").await.unwrap());
+
+    let (_tok, prefix, hash) = generate_api_key().unwrap();
+    let key = store
+        .create_api_key(CreateApiKey {
+            name: "pg-operator".to_string(),
+            key_prefix: prefix,
+            key_hash: hash.clone(),
+            role: Role::Operator,
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(store.authenticate_api_key(&hash).await.unwrap().is_some());
+    assert!(store.revoke_api_key(key.id).await.unwrap());
+    assert!(store.authenticate_api_key(&hash).await.unwrap().is_none());
+
+    store
+        .append_audit_log(NewAuditLog {
+            namespace_id: Some(ns.id),
+            actor: "bootstrap-admin".to_string(),
+            role: Role::Admin,
+            action: "secret.upsert".to_string(),
+            resource_type: "secret".to_string(),
+            resource_id: Some(meta.id.to_string()),
+            detail_json: json!({ "name": "PG_SECRET" }),
+        })
+        .await
+        .unwrap();
+    let logs = store
+        .list_audit_logs(AuditLogFilter {
+            namespace_id: Some(ns.id),
+            action: Some("secret.upsert".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
 }

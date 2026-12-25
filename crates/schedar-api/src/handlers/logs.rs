@@ -15,6 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 
+use crate::auth::RequireViewer;
 use crate::dto::{
     ListResponse, LogChunkDto, LogDoneEvent, LogListResponse, LogStreamQuery, LogsQuery,
 };
@@ -33,6 +34,7 @@ use crate::state::AppState;
 )]
 pub async fn list_attempt_logs(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Path(id): Path<Uuid>,
     Query(query): Query<LogsQuery>,
 ) -> ApiResult<Json<ListResponse<LogChunkDto>>> {
@@ -104,6 +106,7 @@ async fn backfill_chunks(st: &mut LogStreamState) {
 
 pub async fn stream_attempt_logs(
     State(state): State<AppState>,
+    _principal: RequireViewer,
     Path(id): Path<Uuid>,
     Query(query): Query<LogStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

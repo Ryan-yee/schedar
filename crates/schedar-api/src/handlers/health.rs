@@ -9,6 +9,7 @@ use schedar_core::ExecutionStatus;
 use schedar_storage::ExecutionFilter;
 use utoipa::OpenApi;
 
+use crate::auth::RequireViewer;
 use crate::dto::{ExecutionsLast24h, HealthResponse, StatsResponse};
 use crate::error::ApiResult;
 use crate::openapi::ApiDoc;
@@ -84,7 +85,10 @@ pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     tag = "health",
     responses((status = 200, description = "Cluster statistics", body = StatsResponse))
 )]
-pub async fn get_stats(State(state): State<AppState>) -> ApiResult<Json<StatsResponse>> {
+pub async fn get_stats(
+    State(state): State<AppState>,
+    _principal: RequireViewer,
+) -> ApiResult<Json<StatsResponse>> {
     let cluster = state.storage.get_cluster_stats().await?;
     let namespaces = state.storage.list_namespaces().await?;
 

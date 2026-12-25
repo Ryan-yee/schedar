@@ -474,7 +474,7 @@ fn build_dispatch_message_maps_all_fields() {
         idempotency_key: format!("{ti_id}:1"),
     };
 
-    let msg = build_dispatch_message(record);
+    let msg = build_dispatch_message(record, std::collections::HashMap::new());
     match msg.payload.unwrap() {
         v1::scheduler_message::Payload::DispatchTask(dt) => {
             assert_eq!(dt.task_instance_id, ti_id.to_string());

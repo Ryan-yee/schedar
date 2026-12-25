@@ -29,6 +29,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Optional bearer token / API key for authenticated control planes.
+    #[arg(long, global = true, env = "SCHEDAR_API_TOKEN")]
+    pub token: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -52,6 +56,40 @@ pub enum Commands {
     },
     /// Fetch or stream logs for a task attempt.
     Logs(LogsArgs),
+    /// Manage encrypted secrets.
+    Secrets {
+        #[command(subcommand)]
+        command: SecretsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsCommand {
+    /// List secret metadata in a namespace.
+    List {
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Create or update an encrypted secret.
+    Set {
+        /// Secret name.
+        name: String,
+        /// Secret plaintext value.
+        #[arg(long)]
+        value: String,
+        /// Optional description.
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Delete a secret from a namespace.
+    Delete {
+        /// Secret name.
+        name: String,
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,7 +153,7 @@ pub struct LogsArgs {
 
 /// Runs a parsed `Cli` invocation against the remote Schedar HTTP API.
 pub async fn run_cli(cli: Cli) -> Result<()> {
-    let client = SchedarClient::new(&cli.server)?;
+    let client = SchedarClient::new(&cli.server)?.with_token(cli.token);
     let json = cli.json;
 
     match cli.command {
@@ -169,6 +207,29 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 output::print_log_list(&mut stdout, &items, json)?;
             }
         }
+        Commands::Secrets { command } => match command {
+            SecretsCommand::List { namespace } => {
+                let secrets = client.list_secrets(&namespace).await?;
+                output::print_secrets(&secrets, &namespace, json)?;
+            }
+            SecretsCommand::Set {
+                name,
+                value,
+                description,
+                namespace,
+            } => {
+                let meta = client
+                    .upsert_secret(&namespace, &name, &value, &description)
+                    .await?;
+                output::print_secret_meta(&meta, json)?;
+            }
+            SecretsCommand::Delete { name, namespace } => {
+                client.delete_secret(&namespace, &name).await?;
+                if !json {
+                    println!("Deleted secret `{name}` from namespace `{namespace}`.");
+                }
+            }
+        },
     }
 
     Ok(())

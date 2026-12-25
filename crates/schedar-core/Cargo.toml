@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 croner = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }

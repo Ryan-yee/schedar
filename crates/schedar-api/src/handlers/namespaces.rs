@@ -6,6 +6,7 @@ use axum::Json;
 use schedar_core::{Namespace, DEFAULT_NAMESPACE};
 use schedar_storage::{CreateNamespace, StorageError};
 
+use crate::auth::{record_audit, RequireAdmin, RequireViewer};
 use crate::dto::{CreateNamespaceRequest, ListResponse, NamespaceListResponse};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -18,6 +19,7 @@ use crate::state::AppState;
 )]
 pub async fn list_namespaces(
     State(state): State<AppState>,
+    _principal: RequireViewer,
 ) -> ApiResult<Json<ListResponse<Namespace>>> {
     let items = state.storage.list_namespaces().await?;
     Ok(Json(ListResponse::new(items)))
@@ -32,6 +34,7 @@ pub async fn list_namespaces(
 )]
 pub async fn create_namespace(
     State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
     Json(req): Json<CreateNamespaceRequest>,
 ) -> ApiResult<(StatusCode, Json<Namespace>)> {
     let name = req.name.trim();
@@ -45,6 +48,16 @@ pub async fn create_namespace(
             description: req.description.trim().to_string(),
         })
         .await?;
+    record_audit(
+        &state,
+        &principal,
+        Some(ns.id),
+        "namespace.create",
+        "namespace",
+        Some(ns.id.to_string()),
+        serde_json::json!({ "name": ns.name }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(ns)))
 }
 

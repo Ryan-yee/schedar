@@ -3,10 +3,12 @@
 use utoipa::OpenApi;
 
 use crate::dto::{
-    CancelExecutionResponse, CreateJobRequest, CreateNamespaceRequest, ExecutionDetailResponse,
-    ExecutionListResponse, ExecutionsLast24h, HealthResponse, JobListResponse, LogChunkDto,
-    LogDoneEvent, LogListResponse, NamespaceListResponse, StatsResponse, TriggerJobRequest,
-    UpdateJobRequest, WorkerListResponse,
+    ApiKeyListResponse, AuditLogListResponse, AuthMeResponse, CancelExecutionResponse,
+    CreateApiKeyRequest, CreateApiKeyResponse, CreateJobRequest, CreateNamespaceRequest,
+    ExecutionDetailResponse, ExecutionListResponse, ExecutionsLast24h, HealthResponse,
+    JobListResponse, LogChunkDto, LogDoneEvent, LogListResponse, NamespaceListResponse,
+    SecretListResponse, StatsResponse, TriggerJobRequest, UpdateJobRequest, UpsertSecretRequest,
+    WorkerListResponse,
 };
 use crate::error::ErrorResponse;
 use crate::handlers;
@@ -37,6 +39,14 @@ use crate::handlers;
         handlers::cancel_execution,
         handlers::list_attempt_logs,
         handlers::list_workers,
+        handlers::auth_me,
+        handlers::list_secrets,
+        handlers::upsert_secret,
+        handlers::delete_secret,
+        handlers::list_api_keys,
+        handlers::create_api_key,
+        handlers::revoke_api_key,
+        handlers::list_audit_logs,
     ),
     components(
         schemas(
@@ -57,7 +67,18 @@ use crate::handlers;
             LogListResponse,
             LogDoneEvent,
             WorkerListResponse,
+            AuthMeResponse,
+            UpsertSecretRequest,
+            SecretListResponse,
+            CreateApiKeyRequest,
+            CreateApiKeyResponse,
+            ApiKeyListResponse,
+            AuditLogListResponse,
             schedar_core::Namespace,
+            schedar_core::Role,
+            schedar_core::SecretMetadata,
+            schedar_core::ApiKey,
+            schedar_core::AuditLog,
             schedar_core::Job,
             schedar_core::Execution,
             schedar_core::TaskInstance,
@@ -85,6 +106,7 @@ use crate::handlers;
         (name = "executions", description = "Execution history and cancellation"),
         (name = "logs", description = "Task attempt log history and SSE streaming"),
         (name = "workers", description = "Registered worker agents"),
+        (name = "security", description = "Authentication, secrets, API keys, and audit logs"),
     )
 )]
 pub struct ApiDoc;

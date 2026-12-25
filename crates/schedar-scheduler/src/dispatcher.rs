@@ -1,13 +1,17 @@
 //! Push-first zero-hop dispatcher for locally connected gRPC workers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use schedar_core::new_id;
+use schedar_core::{
+    decrypt_secret, new_id, secret_aad, EnvelopeCiphertext, MasterKey, TaskAttemptStatus,
+};
 use schedar_proto::v1;
-use schedar_storage::{DispatchedTaskRecord, Storage};
+use schedar_storage::{CompleteTaskRequest, DispatchedTaskRecord, Storage};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::hub::ControlHub;
 
@@ -17,6 +21,7 @@ pub struct DispatcherConfig {
     pub scheduler_id: String,
     pub poll_interval: Duration,
     pub dispatch_ack_timeout_secs: i64,
+    pub secret_master_key: Option<Arc<MasterKey>>,
 }
 
 /// Runs the push-first dispatcher loop until `shutdown` is cancelled.
@@ -104,7 +109,53 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
                 .commit_reserved_attempt(candidate.worker_id, attempt_id)
                 .await;
 
-            let msg = build_dispatch_message(record);
+            let resolved_secrets = match resolve_task_secrets(
+                storage,
+                config.secret_master_key.as_deref(),
+                record.task_instance.namespace_id,
+                &record.task_instance.secret_refs,
+            )
+            .await
+            {
+                Ok(map) => map,
+                Err(err_msg) => {
+                    tracing::error!(
+                        worker_id = %candidate.worker_id,
+                        task_instance_id = %ti_id,
+                        attempt_id = %attempt_id,
+                        error = %err_msg,
+                        "failed to resolve task secrets; failing attempt"
+                    );
+                    workers
+                        .release_attempt(candidate.worker_id, attempt_id)
+                        .await;
+                    let req = CompleteTaskRequest {
+                        task_instance_id: ti_id,
+                        attempt_id,
+                        status: TaskAttemptStatus::Failed,
+                        exit_code: None,
+                        error_code: Some("SECRET_RESOLUTION_FAILED".to_string()),
+                        error_message: Some(err_msg),
+                        output_json: None,
+                        metrics_json: None,
+                        finished_at: Utc::now(),
+                        retry_ready_at: None,
+                    };
+                    if let Err(db_err) = storage.complete_task_attempt(req).await {
+                        tracing::error!(
+                            task_instance_id = %ti_id,
+                            attempt_id = %attempt_id,
+                            error = %db_err,
+                            "failed to persist SECRET_RESOLUTION_FAILED"
+                        );
+                    }
+                    hub.publish_task_done(attempt_id, TaskAttemptStatus::Failed)
+                        .await;
+                    continue;
+                }
+            };
+
+            let msg = build_dispatch_message(record, resolved_secrets);
             if let Err(err) = workers.push_to_worker(candidate.worker_id, msg).await {
                 tracing::warn!(
                     worker_id = %candidate.worker_id,
@@ -131,8 +182,58 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
     }
 }
 
+async fn resolve_task_secrets(
+    storage: &dyn Storage,
+    master_key: Option<&MasterKey>,
+    namespace_id: Uuid,
+    secret_refs: &[String],
+) -> Result<HashMap<String, String>, String> {
+    if secret_refs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(key) = master_key else {
+        return Err(
+            "job requires secrets but SCHEDAR_SECRET_MASTER_KEY is not configured".to_string(),
+        );
+    };
+
+    let records = storage
+        .get_secrets_by_names(namespace_id, secret_refs)
+        .await
+        .map_err(|err| format!("failed to load secrets from storage: {err}"))?;
+
+    let mut by_name = HashMap::with_capacity(records.len());
+    for record in records {
+        let name = record.metadata.name.clone();
+        let aad = secret_aad(namespace_id, &name);
+        let enc = EnvelopeCiphertext {
+            key_version: record.metadata.key_version,
+            encrypted_dek: record.encrypted_dek,
+            dek_nonce: record.dek_nonce,
+            ciphertext: record.ciphertext,
+            data_nonce: record.data_nonce,
+        };
+        let plaintext = decrypt_secret(key, &aad, &enc)
+            .map_err(|err| format!("failed to decrypt secret `{name}`: {err}"))?;
+        let value = String::from_utf8(plaintext)
+            .map_err(|_| format!("secret `{name}` is not valid UTF-8"))?;
+        by_name.insert(name, value);
+    }
+
+    for required in secret_refs {
+        if !by_name.contains_key(required) {
+            return Err(format!("secret `{required}` not found in namespace"));
+        }
+    }
+
+    Ok(by_name)
+}
+
 /// Converts a claimed storage record into a `schedar.worker.v1.DispatchTask` envelope.
-pub fn build_dispatch_message(record: DispatchedTaskRecord) -> v1::SchedulerMessage {
+pub fn build_dispatch_message(
+    record: DispatchedTaskRecord,
+    resolved_secrets: HashMap<String, String>,
+) -> v1::SchedulerMessage {
     let ti = record.task_instance;
     let attempt = record.attempt;
 
@@ -150,7 +251,7 @@ pub fn build_dispatch_message(record: DispatchedTaskRecord) -> v1::SchedulerMess
         executor_config_json: serde_json::to_string(&ti.executor_config)
             .unwrap_or_else(|_| "{}".to_string()),
         params_json: serde_json::to_string(&ti.params_json).unwrap_or_else(|_| "{}".to_string()),
-        resolved_secrets: Default::default(),
+        resolved_secrets,
         timeout_ms: ti.timeout_ms,
         traceparent: record.traceparent.unwrap_or_default(),
         idempotency_key: record.idempotency_key,

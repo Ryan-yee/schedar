@@ -4,7 +4,7 @@ use std::io::Write;
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, StatusCode};
-use schedar_core::{Execution, Job, TaskAttempt, TaskInstance, Worker};
+use schedar_core::{Execution, Job, SecretMetadata, TaskAttempt, TaskInstance, Worker};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,6 +43,7 @@ struct LogDonePayload {
 pub struct SchedarClient {
     base_url: String,
     http: Client,
+    token: Option<String>,
 }
 
 impl SchedarClient {
@@ -54,7 +55,23 @@ impl SchedarClient {
         let http = Client::builder()
             .build()
             .context("failed to build HTTP client")?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            token: None,
+        })
+    }
+
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -72,6 +89,9 @@ impl SchedarClient {
         body: Option<&serde_json::Value>,
     ) -> Result<T> {
         let mut req = self.http.request(method, self.url(path));
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -91,6 +111,23 @@ impl SchedarClient {
         }
         serde_json::from_str(&text)
             .with_context(|| format!("failed to decode JSON response from {path}: {text}"))
+    }
+
+    async fn request_empty(&self, method: Method, path: &str) -> Result<()> {
+        let mut req = self.http.request(method, self.url(path));
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("request failed: {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("API error ({status}): {text}");
+        }
+        Ok(())
     }
 
     pub async fn list_jobs(&self, namespace: &str) -> Result<Vec<Job>> {
@@ -133,6 +170,41 @@ impl SchedarClient {
         Ok(env.items)
     }
 
+    pub async fn list_secrets(&self, namespace: &str) -> Result<Vec<SecretMetadata>> {
+        let path = format!(
+            "/api/v1/secrets?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<SecretMetadata> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn upsert_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+        value: &str,
+        description: &str,
+    ) -> Result<SecretMetadata> {
+        let body = serde_json::json!({
+            "namespace": namespace,
+            "name": name,
+            "value": value,
+            "description": description,
+        });
+        self.request_json(Method::POST, "/api/v1/secrets", Some(&body))
+            .await
+    }
+
+    pub async fn delete_secret(&self, namespace: &str, name: &str) -> Result<()> {
+        let path = format!(
+            "/api/v1/secrets/{}?namespace={}",
+            url_encode_minimal(name),
+            url_encode_minimal(namespace)
+        );
+        self.request_empty(Method::DELETE, &path).await
+    }
+
     pub async fn list_attempt_logs(
         &self,
         attempt_id: Uuid,
@@ -157,10 +229,14 @@ impl SchedarClient {
         F: FnMut(LogChunkItem),
     {
         let path = format!("/api/v1/attempts/{attempt_id}/logs/stream?after_seq={after_seq}");
-        let resp = self
+        let mut req = self
             .http
             .get(self.url(&path))
-            .header("Accept", "text/event-stream")
+            .header("Accept", "text/event-stream");
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("failed to connect SSE stream: {path}"))?;
