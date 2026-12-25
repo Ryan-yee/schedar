@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+use crate::executors::markers::MarkerCollector;
 use crate::executors::{ExecutionResult, ExecutorContext};
 
 const READ_BUF_BYTES: usize = 8 * 1024;
@@ -42,6 +43,7 @@ pub(crate) struct ShellEnv<'a> {
     pub attempt_no: u32,
     pub idempotency_key: &'a str,
     pub params_json: &'a str,
+    pub task_role: &'a str,
     pub shard_index: u32,
     pub shard_total: u32,
     pub traceparent: &'a str,
@@ -86,10 +88,12 @@ pub(crate) async fn execute(env_meta: ShellEnv<'_>, ctx: &ExecutorContext) -> Ex
     cmd.env("SCHEDAR_ATTEMPT_NO", env_meta.attempt_no.to_string());
     cmd.env("SCHEDAR_IDEMPOTENCY_KEY", env_meta.idempotency_key);
     cmd.env("SCHEDAR_PARAMS_JSON", env_meta.params_json);
+    cmd.env("SCHEDAR_TASK_ROLE", env_meta.task_role);
     cmd.env("SCHEDAR_SHARD_INDEX", env_meta.shard_index.to_string());
     cmd.env("SCHEDAR_SHARD_TOTAL", env_meta.shard_total.to_string());
     if !env_meta.traceparent.is_empty() {
         cmd.env("SCHEDAR_TRACEPARENT", env_meta.traceparent);
+        cmd.env("TRACEPARENT", env_meta.traceparent);
     }
 
     for (k, v) in &config.env {
@@ -117,10 +121,13 @@ pub(crate) async fn execute(env_meta: ShellEnv<'_>, ctx: &ExecutorContext) -> Ex
     };
 
     let pid = child.id();
+    let markers = MarkerCollector::new();
 
     let stdout_task = child.stdout.take().map(|stdout| {
         let log = ctx.log_handle.clone();
-        tokio::spawn(pump_stream(stdout, v1::LogStream::Stdout, log))
+        let markers = markers.clone();
+        let spawn_client = ctx.spawn_client.clone();
+        tokio::spawn(pump_stdout(stdout, log, markers, spawn_client))
     });
     let stderr_task = child.stderr.take().map(|stderr| {
         let log = ctx.log_handle.clone();
@@ -174,14 +181,22 @@ pub(crate) async fn execute(env_meta: ShellEnv<'_>, ctx: &ExecutorContext) -> Ex
     match outcome {
         WaitOutcome::Exited(Ok(status)) => {
             let exit_code = status.code();
+            if let Some(err) = markers.spawn_error() {
+                return ExecutionResult::failed(
+                    exit_code,
+                    "SPAWN_SUBTASKS_FAILED",
+                    err,
+                    markers.output_json(),
+                );
+            }
             if status.success() {
-                ExecutionResult::succeeded(exit_code, String::new())
+                ExecutionResult::succeeded(exit_code, markers.output_json())
             } else {
                 let err_msg = match exit_code {
                     Some(code) => format!("process exited with code {code}"),
                     None => describe_signal(&status),
                 };
-                ExecutionResult::failed(exit_code, "NON_ZERO_EXIT", err_msg, String::new())
+                ExecutionResult::failed(exit_code, "NON_ZERO_EXIT", err_msg, markers.output_json())
             }
         }
         WaitOutcome::Exited(Err(err)) => ExecutionResult::failed(
@@ -257,6 +272,28 @@ fn needs_shell_interpretation(command: &str) -> bool {
             ' ' | '\t' | '\n' | '|' | '>' | '<' | ';' | '&' | '$' | '`' | '*' | '?' | '\'' | '"'
         )
     })
+}
+
+async fn pump_stdout<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    log: crate::log_buffer::AttemptLogHandle,
+    markers: MarkerCollector,
+    spawn_client: Option<crate::executors::SpawnSubtasksClient>,
+) {
+    let mut buf = [0u8; READ_BUF_BYTES];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                log.write(v1::LogStream::Stdout, &buf[..n]);
+                markers
+                    .feed_bytes(&buf[..n], spawn_client.as_ref(), &log)
+                    .await;
+            }
+            Err(_) => break,
+        }
+    }
+    markers.finish(spawn_client.as_ref(), &log).await;
 }
 
 async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
@@ -364,6 +401,7 @@ mod tests {
             attempt_no: 2,
             namespace: "default".to_string(),
             node_key: "main".to_string(),
+            task_role: "normal".to_string(),
             shard_index: 1,
             shard_total: 4,
             idempotency_key: "ti-123:2".to_string(),
@@ -374,6 +412,7 @@ mod tests {
             traceparent: String::new(),
             cancel_token: CancellationToken::new(),
             cancel_grace_period_ms: Arc::new(AtomicU32::new(grace_ms)),
+            spawn_client: None,
             log_handle,
         };
         (ctx, rx)

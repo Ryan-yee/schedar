@@ -297,6 +297,13 @@ impl WorkerAgent {
                     accepted = ack.accepted,
                     "received SpawnSubtasksAck"
                 );
+                let tx = {
+                    let mut map = lock_unpoisoned(&self.pending_spawns);
+                    map.remove(&ack.batch_id)
+                };
+                if let Some(sender) = tx {
+                    let _ = sender.send(ack);
+                }
             }
             v1::scheduler_message::Payload::RegisterAck(_) => {}
         }

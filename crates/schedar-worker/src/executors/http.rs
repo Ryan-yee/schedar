@@ -101,12 +101,21 @@ fn apply_default_schedar_headers(mut headers: HeaderMap, ctx: &ExecutorContext) 
         ("x-schedar-attempt-id", ctx.attempt_id.as_str()),
         ("x-schedar-shard-index", shard_index.as_str()),
         ("x-schedar-shard-total", shard_total.as_str()),
+        ("x-schedar-task-role", ctx.task_role.as_str()),
     ];
     for (name, value) in defaults {
         let header_name = HeaderName::from_static(name);
         if !headers.contains_key(&header_name) {
             if let Ok(header_val) = HeaderValue::from_str(value) {
                 headers.insert(header_name, header_val);
+            }
+        }
+    }
+    if !ctx.traceparent.is_empty() {
+        let tp_name = HeaderName::from_static("traceparent");
+        if !headers.contains_key(&tp_name) {
+            if let Ok(tp_val) = HeaderValue::from_str(&ctx.traceparent) {
+                headers.insert(tp_name, tp_val);
             }
         }
     }
@@ -327,6 +336,7 @@ mod tests {
             attempt_no: 1,
             namespace: "default".to_string(),
             node_key: "http".to_string(),
+            task_role: "normal".to_string(),
             shard_index: 0,
             shard_total: 1,
             idempotency_key: "ti-http:1".to_string(),
@@ -337,6 +347,7 @@ mod tests {
             traceparent: String::new(),
             cancel_token: CancellationToken::new(),
             cancel_grace_period_ms: Arc::new(AtomicU32::new(1_000)),
+            spawn_client: None,
             log_handle,
         }
     }

@@ -244,7 +244,7 @@ fn spawn_embedded_worker(
     worker_cfg.worker_group = ew.worker_group;
     worker_cfg.max_slots = ew.max_slots;
     worker_cfg.auth_token = worker_token;
-    worker_cfg.executors = vec![ExecutorType::Shell, ExecutorType::Http];
+    worker_cfg.executors = vec![ExecutorType::Shell, ExecutorType::Http, ExecutorType::Grpc];
     worker_cfg
         .validate()
         .context("invalid embedded worker configuration")?;

@@ -71,7 +71,7 @@ impl Default for WorkerConfig {
             max_slots: DEFAULT_MAX_SLOTS,
             auth_token: None,
             tls: None,
-            executors: vec![ExecutorType::Shell, ExecutorType::Http],
+            executors: vec![ExecutorType::Shell, ExecutorType::Http, ExecutorType::Grpc],
             shutdown_grace_period_ms: DEFAULT_SHUTDOWN_GRACE_PERIOD_MS,
             max_log_bytes_per_attempt: DEFAULT_LOG_MAX_BYTES as usize,
             cancel_grace_period_ms: CANCEL_GRACE_PERIOD_MS,
