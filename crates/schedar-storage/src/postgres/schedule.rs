@@ -109,7 +109,7 @@ pub(super) async fn claim_due_jobs(
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    // RFC-0002 section 5.1 Trigger Prefetch Claim with FOR UPDATE SKIP LOCKED
+    // Trigger prefetch claim with FOR UPDATE SKIP LOCKED
     let rows = sqlx::query(
         r#"
         WITH candidates AS (

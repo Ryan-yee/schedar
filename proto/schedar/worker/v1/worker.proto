@@ -5,12 +5,12 @@ package schedar.worker.v1;
 option go_package = "github.com/schedar-io/schedar/proto/schedar/worker/v1;workerv1";
 
 service WorkerService {
-  // 持久双向流：复用连接完成注册、心跳、派发、日志、取消与动态子任务
+  // Persistent bidirectional stream multiplexing registration, heartbeats, dispatch, logs, cancellation, and dynamic subtasks.
   rpc Connect(stream WorkerMessage) returns (stream SchedulerMessage);
 }
 
 // ============================================================
-// 顶层信封
+// Top-level envelopes
 // ============================================================
 
 message WorkerMessage {
@@ -47,7 +47,7 @@ message SchedulerMessage {
 }
 
 // ============================================================
-// 枚举（与 RFC-0002 数据库 CHECK 约束保持严格一致）
+// Enums (aligned with database CHECK constraints)
 // ============================================================
 
 enum TaskRole {
@@ -104,7 +104,7 @@ enum LogStream {
 }
 
 // ============================================================
-// 注册、心跳与生命周期消息
+// Registration, heartbeat, and lifecycle messages
 // ============================================================
 
 message ResourceMetrics {
@@ -115,28 +115,28 @@ message ResourceMetrics {
 }
 
 message RegisterRequest {
-  string protocol_version = 1;     // 例如 "1.0"
-  string worker_key = 2;           // 稳定 Worker 标识
-  string worker_group = 3;         // 默认 "default"
+  string protocol_version = 1;     // e.g. "1.0"
+  string worker_key = 2;           // Stable logical worker identifier
+  string worker_group = 3;         // Defaults to "default"
   string hostname = 4;
   string ip_addr = 5;
-  string version = 6;              // Worker 二进制/SDK 版本
+  string version = 6;              // Worker binary or SDK version
   repeated string tags = 7;
   repeated ExecutorType executors = 8;
-  repeated string capabilities = 9; // 例如 ["exec:shell", "exec:http", "feature:map_reduce"]
+  repeated string capabilities = 9; // e.g. ["exec:shell", "exec:http", "feature:map_reduce"]
   uint32 max_slots = 10;
   uint32 used_slots = 11;
-  repeated string active_attempt_ids = 12; // 重连时上报在途任务以触发领养
+  repeated string active_attempt_ids = 12; // In-flight attempts reported on reconnect for adoption
 }
 
 message RegisterAck {
   bool accepted = 1;
   string reject_reason = 2;
-  string worker_id = 3;            // 分配/匹配的 UUIDv7
+  string worker_id = 3;            // Assigned or matched UUIDv7
   string scheduler_id = 4;
-  uint32 heartbeat_interval_ms = 5; // 默认 10000
-  uint32 lease_ttl_ms = 6;          // 默认 30000
-  repeated string revoke_attempt_ids = 7; // 重连校验后无效或已取消的 attempt
+  uint32 heartbeat_interval_ms = 5; // Defaults to 10000
+  uint32 lease_ttl_ms = 6;          // Defaults to 30000
+  repeated string revoke_attempt_ids = 7; // Invalid or canceled attempts after reconnect validation
 }
 
 message Heartbeat {
@@ -148,7 +148,7 @@ message Heartbeat {
 
 message HeartbeatAck {
   int64 server_time_ms = 1;
-  repeated string revoke_attempt_ids = 2; // 要求 Worker 立刻终止的僵尸/已取消任务
+  repeated string revoke_attempt_ids = 2; // Stale or canceled attempts the worker must terminate immediately
 }
 
 message DrainRequest {
@@ -161,17 +161,17 @@ message DrainAck {
 
 message GoAway {
   string reason = 1;
-  uint32 reconnect_delay_ms = 2;   // 建议带抖动的重连等待时间
+  uint32 reconnect_delay_ms = 2;   // Suggested jittered delay before reconnecting
 }
 
 // ============================================================
-// 任务派发、执行与取消消息
+// Task dispatch, execution, and cancellation messages
 // ============================================================
 
 message DispatchTask {
   string task_instance_id = 1;
   string execution_id = 2;
-  string attempt_id = 3;           // Fencing 唯一标识
+  string attempt_id = 3;           // Fencing token identifier
   uint32 attempt_no = 4;
   string namespace = 5;
   string node_key = 6;
@@ -181,10 +181,10 @@ message DispatchTask {
   ExecutorType executor_type = 10;
   string executor_config_json = 11;
   string params_json = 12;
-  map<string, string> resolved_secrets = 13; // 仅内存使用，严禁写入日志
+  map<string, string> resolved_secrets = 13; // Memory-only; must never be written to logs
   int64 timeout_ms = 14;
   string traceparent = 15;         // W3C Trace Context
-  string idempotency_key = 16;     // 供业务幂等使用，默认 "{task_instance_id}:{attempt_no}"
+  string idempotency_key = 16;     // Business idempotency key; defaults to "{task_instance_id}:{attempt_no}"
 }
 
 message DispatchAck {
@@ -231,11 +231,11 @@ message CancelTask {
   string attempt_id = 1;
   string task_instance_id = 2;
   CancelReason reason = 3;
-  uint32 grace_period_ms = 4;      // 默认 10000（SIGTERM -> SIGKILL 宽限期）
+  uint32 grace_period_ms = 4;      // Defaults to 10000 (SIGTERM -> SIGKILL grace period)
 }
 
 // ============================================================
-// 日志流消息
+// Log streaming messages
 // ============================================================
 
 message LogChunk {
@@ -257,20 +257,20 @@ message LogAck {
 }
 
 // ============================================================
-// 动态子任务孵化（MapReduce，v0.2）
+// Dynamic subtask spawning (MapReduce, v0.2)
 // ============================================================
 
 message SubtaskSpec {
   string node_key = 1;
   string params_json = 2;
-  string executor_config_json = 3; // 可选覆写
+  string executor_config_json = 3; // Optional override
   int32 priority = 4;
 }
 
 message SpawnSubtasks {
   string parent_task_instance_id = 1;
   string parent_attempt_id = 2;
-  string batch_id = 3;             // 幂等批号，避免重试导致重复创建子任务
+  string batch_id = 3;             // Idempotency batch ID to avoid duplicate subtask creation on retry
   repeated SubtaskSpec subtasks = 4;
 }
 

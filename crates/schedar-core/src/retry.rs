@@ -1,4 +1,4 @@
-//! Exponential retry backoff calculation matching RFC-0002 section 5.5.
+//! Exponential retry backoff calculation.
 
 use chrono::{DateTime, Duration, Utc};
 

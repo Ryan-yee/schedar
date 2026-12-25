@@ -20,7 +20,7 @@ pub(super) async fn reap_expired_leases(
     let now = Utc::now();
     let mut tx = store.pool().begin().await?;
 
-    // RFC-0002 section 5.5A: lock expired rows with FOR UPDATE SKIP LOCKED
+    // Lock expired rows with FOR UPDATE SKIP LOCKED
     let rows = sqlx::query(
         r#"
         SELECT * FROM task_instances
@@ -117,7 +117,7 @@ pub(super) async fn promote_due_retries(
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    // RFC-0002 section 5.5B
+    // Promote due retry_wait tasks back to ready
     let rows = sqlx::query(
         r#"
         WITH due_retries AS (

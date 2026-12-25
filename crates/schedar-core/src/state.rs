@@ -1,4 +1,4 @@
-//! State transition validation matching the RFC-0002 state machines.
+//! State transition validation for execution, task instance, and attempt state machines.
 
 use crate::error::CoreError;
 use crate::models::{ExecutionStatus, TaskAttemptStatus, TaskInstanceStatus};
@@ -17,7 +17,7 @@ impl ExecutionStatus {
         !self.is_terminal()
     }
 
-    /// Returns `true` if transitioning from `self` to `next` is permitted by RFC-0002.
+    /// Returns `true` if transitioning from `self` to `next` is permitted.
     pub const fn can_transition_to(&self, next: Self) -> bool {
         use ExecutionStatus::*;
         matches!(
@@ -65,7 +65,7 @@ impl TaskInstanceStatus {
         !self.is_terminal()
     }
 
-    /// Returns `true` if transitioning from `self` to `next` is permitted by RFC-0002.
+    /// Returns `true` if transitioning from `self` to `next` is permitted.
     pub const fn can_transition_to(&self, next: Self) -> bool {
         use TaskInstanceStatus::*;
         matches!(
@@ -121,7 +121,7 @@ impl TaskAttemptStatus {
         !self.is_terminal()
     }
 
-    /// Returns `true` if transitioning from `self` to `next` is permitted by RFC-0002.
+    /// Returns `true` if transitioning from `self` to `next` is permitted.
     pub const fn can_transition_to(&self, next: Self) -> bool {
         use TaskAttemptStatus::*;
         matches!(

@@ -29,7 +29,7 @@ pub(super) async fn claim_ready_tasks_for_worker(
     let executor_strs: Vec<&str> = executors.iter().map(ExecutorType::as_str).collect();
     let mut tx = store.pool().begin().await?;
 
-    // RFC-0002 section 5.3 local-worker-aware dispatch claim with FOR UPDATE SKIP LOCKED
+    // Local-worker-aware dispatch claim with FOR UPDATE SKIP LOCKED
     let picked_rows = sqlx::query(
         r#"
         SELECT id
@@ -333,7 +333,7 @@ pub(super) async fn complete_task_attempt(
     .execute(&mut *tx)
     .await?;
 
-    // RFC-0002 section 5.6 Fenced Task Result Commit
+    // Fenced task result commit
     sqlx::query(
         r#"
         UPDATE task_instances

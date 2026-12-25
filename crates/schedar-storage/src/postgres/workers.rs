@@ -134,7 +134,7 @@ pub(super) async fn heartbeat_worker(
 ) -> StorageResult<Vec<RevokeAttempt>> {
     let mut tx = store.pool().begin().await?;
 
-    // RFC-0002 section 5.4 step 1: update worker heartbeat & slots
+    // Step 1: update worker heartbeat and slots
     sqlx::query(
         r#"
         UPDATE workers

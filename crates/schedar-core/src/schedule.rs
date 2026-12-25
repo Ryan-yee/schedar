@@ -42,7 +42,7 @@ pub fn parse_timezone(tz: &str) -> Result<Tz, CoreError> {
 
 /// Computes the next UTC fire time strictly after `after` for `cron_expr` evaluated in `tz_name`.
 ///
-/// DST handling (RFC-0001):
+/// DST handling:
 /// - **Spring Forward** (non-existent local wall time): skipped automatically by `croner`.
 /// - **Fall Back** (repeated local wall time): fires only once on the first UTC offset occurrence;
 ///   if `after` falls on the first occurrence of an ambiguous wall clock time, the duplicate

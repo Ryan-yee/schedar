@@ -204,7 +204,7 @@ pub struct Namespace {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Single-task job definition matching RFC-0002 `jobs` table.
+/// Single-task job definition corresponding to the `jobs` table.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Job {
     pub id: Uuid,
