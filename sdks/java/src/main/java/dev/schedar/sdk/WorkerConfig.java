@@ -6,7 +6,7 @@ import java.util.List;
 /** Immutable configuration for a {@link SchedarWorker}. */
 public final class WorkerConfig {
     public static final String PROTOCOL_VERSION = "1.0";
-    public static final String SDK_VERSION = "0.3.0";
+    public static final String SDK_VERSION = "0.3.1";
     public static final String DEFAULT_WORKER_GROUP = "default";
     public static final int DEFAULT_MAX_SLOTS = 8;
     public static final int DEFAULT_MAX_LOG_BYTES_PER_ATTEMPT = 10 * 1024 * 1024;
@@ -42,16 +42,16 @@ public final class WorkerConfig {
         this.maxSlots = maxSlots <= 0 ? DEFAULT_MAX_SLOTS : maxSlots;
         this.authToken = authToken;
         this.tls = tls;
-        this.shutdownGracePeriod =
-                shutdownGracePeriod == null || shutdownGracePeriod.isNegative() || shutdownGracePeriod.isZero()
+        this.shutdownGracePeriod = shutdownGracePeriod == null || shutdownGracePeriod.isNegative()
+                || shutdownGracePeriod.isZero()
                         ? DEFAULT_SHUTDOWN_GRACE_PERIOD
                         : shutdownGracePeriod;
-        this.cancelGracePeriod =
-                cancelGracePeriod == null || cancelGracePeriod.isNegative() || cancelGracePeriod.isZero()
+        this.cancelGracePeriod = cancelGracePeriod == null || cancelGracePeriod.isNegative()
+                || cancelGracePeriod.isZero()
                         ? DEFAULT_CANCEL_GRACE_PERIOD
                         : cancelGracePeriod;
-        this.maxLogBytesPerAttempt =
-                maxLogBytesPerAttempt <= 0 ? DEFAULT_MAX_LOG_BYTES_PER_ATTEMPT : maxLogBytesPerAttempt;
+        this.maxLogBytesPerAttempt = maxLogBytesPerAttempt <= 0 ? DEFAULT_MAX_LOG_BYTES_PER_ATTEMPT
+                : maxLogBytesPerAttempt;
     }
 
     public void validate() {

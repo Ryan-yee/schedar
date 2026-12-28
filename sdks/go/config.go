@@ -10,7 +10,7 @@ const (
 	// ProtocolVersion identifies the worker gRPC stream protocol version.
 	ProtocolVersion = "1.0"
 	// SDKVersion identifies this Go SDK release.
-	SDKVersion = "0.3.0"
+	SDKVersion = "0.3.1"
 	// DefaultWorkerGroup is used when Config.WorkerGroup is empty.
 	DefaultWorkerGroup = "default"
 	// DefaultMaxSlots is the default per-worker task concurrency.

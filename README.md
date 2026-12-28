@@ -2,7 +2,7 @@
 
 **Schedar** is an open-source distributed job scheduler written in Rust. It targets **cron**, **one-shot**, and **manual** workloads with single-binary deployment, low resource overhead, an offline-capable embedded Web UI, and a clean path to multi-node high availability.
 
-> Current release: **`v0.3.0`**
+> Current release: **`v0.3.1`**
 
 ---
 
@@ -104,11 +104,11 @@ All 6 worker SDKs share the same bidirectional gRPC protocol (`schedar.worker.v1
 | Language | Package / Module | Install Command |
 | --- | --- | --- |
 | Rust | `schedar-sdk` | `cargo add schedar-sdk` |
-| Go | `schedar.dev/sdk/go` | `go get schedar.dev/sdk/go@v0.3.0` |
+| Go | `schedar.dev/sdk/go` | `go get schedar.dev/sdk/go@v0.3.1` |
 | Python | `schedar-sdk` | `pip install schedar-sdk` |
-| Java 17+ | `dev.schedar:schedar-sdk` | `implementation("dev.schedar:schedar-sdk:0.3.0")` |
-| C++17+ | `schedar_sdk` | CMake `FetchContent` (`GIT_TAG v0.3.0`, `SOURCE_SUBDIR sdks/cpp`) |
-| C# / .NET 8+ | `Schedar.Sdk` | `dotnet add package Schedar.Sdk --version 0.3.0` |
+| Java 17+ | `dev.schedar:schedar-sdk` | `implementation("dev.schedar:schedar-sdk:0.3.1")` |
+| C++17+ | `schedar_sdk` | CMake `FetchContent` (`GIT_TAG v0.3.1`, `SOURCE_SUBDIR sdks/cpp`) |
+| C# / .NET 8+ | `Schedar.Sdk` | `dotnet add package Schedar.Sdk --version 0.3.1` |
 
 ---
 

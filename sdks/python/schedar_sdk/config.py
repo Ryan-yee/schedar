@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 PROTOCOL_VERSION = "1.0"
-SDK_VERSION = "0.3.0"
+SDK_VERSION = "0.3.1"
 DEFAULT_WORKER_GROUP = "default"
 DEFAULT_MAX_SLOTS = 8
 DEFAULT_MAX_LOG_BYTES_PER_ATTEMPT = 10 * 1024 * 1024

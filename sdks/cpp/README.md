@@ -9,7 +9,7 @@ include(FetchContent)
 FetchContent_Declare(
     schedar_sdk
     GIT_REPOSITORY https://github.com/Ryan-yee/schedar.git
-    GIT_TAG        v0.3.0
+    GIT_TAG        v0.3.1
     SOURCE_SUBDIR  sdks/cpp
 )
 FetchContent_MakeAvailable(schedar_sdk)
