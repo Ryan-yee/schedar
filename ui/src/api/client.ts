@@ -5,7 +5,12 @@ import type {
   ApiKey,
   AuditLog,
   AuthMeResponse,
+  Backfill,
   CreateApiKeyResponse,
+  CreateBackfillPayload,
+  CreateWebhookTriggerPayload,
+  CreateWebhookTriggerResponse,
+  CreateWorkflowTriggerPayload,
   Execution,
   ExecutionDetail,
   Job,
@@ -13,11 +18,18 @@ import type {
   ListResponse,
   LogChunk,
   Namespace,
+  RerunExecutionPayload,
   Role,
   SecretMetadata,
   StatsResponse,
   TestAlertChannelResponse,
+  WebhookTrigger,
   Worker,
+  Workflow,
+  WorkflowDetail,
+  WorkflowPayload,
+  WorkflowTrigger,
+  WorkflowVersion,
 } from '../types/api';
 
 const TOKEN_KEY = 'schedar_api_token';
@@ -166,6 +178,80 @@ export const api = {
     apiRequest<ListResponse<AlertDelivery>>(
       `api/v1/alerts/deliveries?namespace=${encodeURIComponent(namespace)}&limit=${encodeURIComponent(limit)}`
     ),
+  listWorkflows: (namespace: string) =>
+    apiRequest<ListResponse<Workflow>>(
+      `api/v1/workflows?namespace=${encodeURIComponent(namespace)}`
+    ),
+  getWorkflow: (id: string) =>
+    apiRequest<WorkflowDetail>(`api/v1/workflows/${encodeURIComponent(id)}`),
+  createWorkflow: (payload: WorkflowPayload) =>
+    apiRequest<WorkflowDetail>('api/v1/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateWorkflow: (id: string, payload: Partial<WorkflowPayload>) =>
+    apiRequest<WorkflowDetail>(`api/v1/workflows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteWorkflow: (id: string) =>
+    apiRequest<void>(`api/v1/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listWorkflowVersions: (id: string) =>
+    apiRequest<ListResponse<WorkflowVersion>>(
+      `api/v1/workflows/${encodeURIComponent(id)}/versions`
+    ),
+  enableWorkflow: (id: string) =>
+    apiRequest<Workflow>(`api/v1/workflows/${encodeURIComponent(id)}/enable`, { method: 'POST' }),
+  disableWorkflow: (id: string) =>
+    apiRequest<Workflow>(`api/v1/workflows/${encodeURIComponent(id)}/disable`, { method: 'POST' }),
+  triggerWorkflow: (id: string, params: Record<string, unknown> = {}) =>
+    apiRequest<Execution>(`api/v1/workflows/${encodeURIComponent(id)}/trigger`, {
+      method: 'POST',
+      body: JSON.stringify({ params }),
+    }),
+  rerunExecution: (id: string, payload: RerunExecutionPayload) =>
+    apiRequest<Execution>(`api/v1/executions/${encodeURIComponent(id)}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listBackfills: (namespace: string) =>
+    apiRequest<ListResponse<Backfill>>(
+      `api/v1/backfills?namespace=${encodeURIComponent(namespace)}`
+    ),
+  getBackfill: (id: string) => apiRequest<Backfill>(`api/v1/backfills/${encodeURIComponent(id)}`),
+  createBackfill: (payload: CreateBackfillPayload) =>
+    apiRequest<Backfill>('api/v1/backfills', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelBackfill: (id: string) =>
+    apiRequest<Backfill>(`api/v1/backfills/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  drainWorker: (id: string) =>
+    apiRequest<Worker>(`api/v1/workers/${encodeURIComponent(id)}/drain`, { method: 'POST' }),
+  resumeWorker: (id: string) =>
+    apiRequest<Worker>(`api/v1/workers/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  listWebhookTriggers: (namespace: string) =>
+    apiRequest<ListResponse<WebhookTrigger>>(
+      `api/v1/triggers/webhooks?namespace=${encodeURIComponent(namespace)}`
+    ),
+  createWebhookTrigger: (payload: CreateWebhookTriggerPayload) =>
+    apiRequest<CreateWebhookTriggerResponse>('api/v1/triggers/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteWebhookTrigger: (id: string) =>
+    apiRequest<void>(`api/v1/triggers/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listWorkflowTriggers: (namespace: string) =>
+    apiRequest<ListResponse<WorkflowTrigger>>(
+      `api/v1/triggers/workflows?namespace=${encodeURIComponent(namespace)}`
+    ),
+  createWorkflowTrigger: (payload: CreateWorkflowTriggerPayload) =>
+    apiRequest<WorkflowTrigger>('api/v1/triggers/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteWorkflowTrigger: (id: string) =>
+    apiRequest<void>(`api/v1/triggers/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
 export function openAttemptLogStream(attemptId: string, afterSeq: number): EventSource {

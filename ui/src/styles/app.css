@@ -1658,6 +1658,12 @@ a {
   flex-wrap: wrap;
 }
 
+.task-card-error {
+  margin-top: 6px;
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
 .attempt-tabs {
   display: flex;
   gap: 6px;
@@ -2031,5 +2037,846 @@ a {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ============================================================================
+ * Schedar v0.3-S3 — Workflows, Interactive DAG Editor, MapReduce Guide,
+ * Live DAG Execution Topology, Progress Bars, Backfills, Triggers
+ * ============================================================================ */
+
+.view-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.search-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 11px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--text-dim);
+}
+
+.search-wrap input {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  outline: none;
+  width: 170px;
+}
+
+.select-compact {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  outline: none;
+}
+
+.inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-stats {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.inline-stats strong {
+  color: var(--text);
+  margin-left: 4px;
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--well);
+}
+
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.segmented button.active {
+  background: var(--seg-active-bg);
+  color: var(--seg-active-fg);
+}
+
+.switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--well);
+  padding: 0;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.switch.on {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+}
+
+.switch.on::after {
+  transform: translateX(15px);
+  background: var(--accent);
+}
+
+.empty-state {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.cell-title {
+  font-weight: 550;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.err-text {
+  color: var(--danger);
+}
+
+.hint-text {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent-soft);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.icon-btn.danger:hover {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-soft);
+}
+
+.chip.pill-wf {
+  color: var(--accent-light);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--accent-tint);
+  font-size: 11px;
+  padding: 1px 6px;
+}
+
+.chip.pill-reused {
+  color: var(--gold-soft);
+  border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+  background: var(--gold-tint);
+  font-size: 11px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.badge.status-pending {
+  color: var(--text-muted);
+  background: var(--muted-soft);
+}
+
+.badge.status-running {
+  color: var(--accent-light);
+  background: var(--accent-tint);
+}
+
+.badge.status-completed,
+.badge.status-succeeded {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.badge.status-failed,
+.badge.status-timed_out {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.badge.status-canceled,
+.badge.status-skipped {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.json-pre {
+  margin: 8px 0 0;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 280px;
+}
+
+.version-diff-box {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.diff-summary {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--text-soft);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Progress bars (Backfills & TaskInstance progress) */
+.task-progress {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.progress-track {
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--well);
+  border: 1px solid var(--line-2);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-soft));
+  transition: width 0.25s ease;
+}
+
+.progress-fill.has-err {
+  background: linear-gradient(90deg, var(--warning), var(--danger));
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* JobModal 3-step MapReduce Guide */
+.mr-wizard-wrap {
+  padding: 12px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+  background: var(--gold-tint);
+}
+
+.mr-wizard-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mr-step-card {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mr-step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gold-soft);
+}
+
+.mr-step-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* Interactive DAG Editor Modal */
+.modal.dag-modal {
+  max-width: min(1360px, 96vw);
+  width: min(1360px, 96vw);
+  height: min(860px, 92vh);
+  max-height: 92vh;
+}
+
+.dag-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--strip);
+  flex-wrap: wrap;
+}
+
+.dag-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 280px;
+}
+
+.dag-name-input,
+.dag-desc-input,
+.dag-cron-input,
+.dag-tz-input {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.dag-name-input {
+  width: 170px;
+  font-weight: 600;
+}
+
+.dag-name-input:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.dag-desc-input {
+  width: 190px;
+}
+
+.dag-cron-input {
+  width: 130px;
+}
+
+.dag-tz-input {
+  width: 72px;
+}
+
+.dag-enabled-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.dag-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dag-validation-banner {
+  padding: 8px 16px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.dag-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.dag-palette {
+  width: 176px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--line);
+  background: var(--bg-2);
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dag-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 2px;
+}
+
+.dag-palette-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-soft);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.dag-palette-btn:hover {
+  border-color: var(--line-strong);
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.dag-palette-btn.accent {
+  border-color: color-mix(in srgb, var(--gold) 42%, transparent);
+  background: var(--gold-tint);
+  color: var(--gold-soft);
+}
+
+.dag-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  background: var(--well);
+  overflow: hidden;
+}
+
+.dag-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  user-select: none;
+}
+
+.dag-svg:active {
+  cursor: grabbing;
+}
+
+.dag-node {
+  cursor: move;
+}
+
+.dag-node-rect {
+  fill: var(--panel);
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+  transition: stroke 0.12s ease, fill 0.12s ease;
+}
+
+.dag-node.is-map .dag-node-rect {
+  stroke: color-mix(in srgb, var(--gold) 65%, var(--line-strong));
+}
+
+.dag-node.selected .dag-node-rect {
+  stroke: var(--accent);
+  stroke-width: 2;
+  fill: var(--panel-2);
+}
+
+.dag-node-title {
+  fill: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.dag-node-key {
+  fill: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.dag-chip-bg {
+  fill: var(--well);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.dag-chip-text {
+  fill: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.dag-chip-map-bg {
+  fill: var(--gold-tint);
+  stroke: color-mix(in srgb, var(--gold) 55%, transparent);
+  stroke-width: 1;
+}
+
+.dag-chip-map-text {
+  fill: var(--gold-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.dag-port {
+  fill: var(--bg-2);
+  stroke: var(--line-strong);
+  stroke-width: 1.75;
+  cursor: crosshair;
+  transition: fill 0.12s ease, stroke 0.12s ease;
+}
+
+.dag-port:hover,
+.dag-port-out:hover {
+  fill: var(--accent);
+  stroke: var(--accent-light);
+}
+
+.dag-edge-group {
+  cursor: pointer;
+}
+
+.dag-edge-label {
+  fill: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.dag-zoom-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.dag-inspector {
+  width: 316px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--line);
+  background: var(--bg-2);
+  overflow-y: auto;
+  padding: 14px;
+}
+
+.dag-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dag-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dag-inspector-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-soft);
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-2);
+}
+
+.dag-inspector-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dag-inspector-empty p {
+  margin: 0;
+}
+
+.dag-map-card {
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--gold) 40%, var(--line));
+  background: var(--gold-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dag-quick-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.dag-chip-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-soft);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.dag-chip-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-light);
+}
+
+.dag-edge-summary {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--well);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.dag-json-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 16px;
+  gap: 10px;
+  background: var(--well);
+}
+
+.dag-json-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.dag-json-textarea {
+  flex: 1;
+  width: 100%;
+  resize: none;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  outline: none;
+}
+
+/* Live Read-Only DAG Topology in ExecutionDrawer */
+.exec-dag-panel {
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  padding: 8px;
+  overflow: hidden;
+}
+
+.exec-dag-svg {
+  width: 100%;
+  height: 210px;
+  display: block;
+}
+
+.exec-dag-node {
+  cursor: pointer;
+}
+
+.exec-dag-node rect {
+  fill: var(--panel);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  transition: stroke 0.14s ease, fill 0.14s ease;
+}
+
+.exec-dag-node.selected rect {
+  stroke-width: 2.5;
+  fill: var(--panel-2);
+}
+
+.exec-dag-dot {
+  fill: var(--text-dim);
+}
+
+.exec-dag-node.st-succeeded rect {
+  stroke: var(--success);
+}
+.exec-dag-node.st-succeeded .exec-dag-dot {
+  fill: var(--success);
+}
+
+.exec-dag-node.st-failed rect,
+.exec-dag-node.st-timed_out rect {
+  stroke: var(--danger);
+}
+.exec-dag-node.st-failed .exec-dag-dot,
+.exec-dag-node.st-timed_out .exec-dag-dot {
+  fill: var(--danger);
+}
+
+.exec-dag-node.st-running rect {
+  stroke: var(--accent);
+  animation: dag-node-pulse 1.6s ease-in-out infinite;
+}
+.exec-dag-node.st-running .exec-dag-dot {
+  fill: var(--accent);
+}
+
+.exec-dag-node.st-ready rect {
+  stroke: var(--info);
+}
+.exec-dag-node.st-ready .exec-dag-dot {
+  fill: var(--info);
+}
+
+.exec-dag-node.st-skipped rect,
+.exec-dag-node.st-canceled rect {
+  stroke: var(--warning);
+}
+.exec-dag-node.st-skipped .exec-dag-dot,
+.exec-dag-node.st-canceled .exec-dag-dot {
+  fill: var(--warning);
+}
+
+@keyframes dag-node-pulse {
+  0%, 100% {
+    stroke-opacity: 1;
+  }
+  50% {
+    stroke-opacity: 0.45;
+  }
+}
+
+@media (max-width: 960px) {
+  .dag-workspace {
+    flex-direction: column;
+  }
+  .dag-palette,
+  .dag-inspector {
+    width: 100%;
+    max-height: 200px;
+    border-right: 0;
+    border-left: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .mr-wizard-grid {
+    grid-template-columns: 1fr;
   }
 }

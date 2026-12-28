@@ -394,6 +394,145 @@ async fn sse_log_stream_flushes_history_dedups_and_closes_on_done() {
 }
 
 #[tokio::test]
+async fn sse_log_stream_immediately_closes_for_already_terminal_attempt() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "fast-job".to_string(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".to_string(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo done" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-sse-done".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.3.0".to_string(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let att_id = claimed[0].attempt.id;
+    store
+        .append_log_chunks(
+            att_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"finished fast\n".to_vec(),
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(schedar_storage::CompleteTaskRequest {
+            task_instance_id: claimed[0].task_instance.id,
+            attempt_id: att_id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Open SSE without sending any live broadcast event; it must flush logs and emit done.
+    let app = build_router(AppState::new(
+        Arc::new(store),
+        Arc::new(TestBridge::default()),
+    ));
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs/stream?after_seq=0"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("SSE response timed out")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = String::from_utf8(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("SSE stream did not close for terminal attempt")
+        .unwrap()
+        .to_bytes()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("event: log"));
+    assert!(body.contains("finished fast"));
+    assert!(body.contains("event: done"));
+    assert!(body.contains(r#""status":"succeeded""#));
+}
+
+#[tokio::test]
 async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
     let storage = Arc::new(MockStorage::default());
     storage.ensure_default_namespace().await.unwrap();

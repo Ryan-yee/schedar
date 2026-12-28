@@ -1,16 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, openAttemptLogStream } from '../api/client';
 import type {
+  DagDefinition,
   ExecutionDetail,
   Job,
   LogChunk,
   LogStream,
   LogStreamFilter,
   SseStateMode,
+  TaskInstance,
   ToastKind,
   Worker,
+  Workflow,
 } from '../types/api';
 import { parseAnsiSegments, stripAnsi } from '../utils/ansi';
+import {
+  computeBezierEdgePath,
+  computeCanvasBounds,
+  ensurePositions,
+  NODE_HEIGHT,
+  NODE_WIDTH,
+} from '../utils/dag';
 import {
   ACTIVE_EXEC_STATUSES,
   formatBytes,
@@ -20,15 +30,36 @@ import {
   shortId,
   TERMINAL_ATTEMPT_STATUSES,
 } from '../utils/format';
-import { IconClose } from './Icons';
+import { IconClose, IconRefresh } from './Icons';
 import { StatusBadge } from './StatusBadge';
+
+const TERMINAL_EXEC_STATUSES = new Set(['succeeded', 'failed', 'timed_out', 'canceled', 'skipped']);
+
+function rollupNodeStatus(tasks: TaskInstance[]): string {
+  if (tasks.length === 0) return 'blocked';
+  const statuses = tasks.map((t) => normStatus(t.status));
+  if (statuses.some((s) => s === 'running' || s === 'dispatched')) return 'running';
+  if (statuses.some((s) => s === 'retry_wait' || s === 'ready')) return 'ready';
+  if (statuses.some((s) => s === 'failed' || s === 'timed_out')) return 'failed';
+  if (statuses.some((s) => s === 'canceled')) return 'canceled';
+  if (statuses.every((s) => s === 'succeeded')) return 'succeeded';
+  if (statuses.every((s) => s === 'skipped')) return 'skipped';
+  if (statuses.every((s) => s === 'succeeded' || s === 'skipped')) return 'succeeded';
+  return statuses[0];
+}
+
+function truncateLabel(text: string, maxLen: number): string {
+  return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+}
 
 interface ExecutionDrawerProps {
   executionId: string | null;
   jobsById: Map<string, Job>;
+  workflowsById: Map<string, Workflow>;
   workers: Worker[];
   onClose: () => void;
   onCancelExecution: (execId: string) => Promise<void>;
+  onOpenExecution?: (execId: string) => void;
   onRefreshAll: () => void;
   toast: (message: string, kind?: ToastKind, durationMs?: number) => void;
 }
@@ -43,9 +74,11 @@ const STREAM_FILTERS: { id: LogStreamFilter; label: string }[] = [
 export function ExecutionDrawer({
   executionId,
   jobsById,
+  workflowsById,
   workers,
   onClose,
   onCancelExecution,
+  onOpenExecution,
   onRefreshAll,
   toast,
 }: ExecutionDrawerProps) {
@@ -53,6 +86,10 @@ export function ExecutionDrawer({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+  const [dagDef, setDagDef] = useState<DagDefinition | null>(null);
+  const [selectedNodeFilter, setSelectedNodeFilter] = useState<string | null>(null);
+  const [rerunning, setRerunning] = useState(false);
+  const dagCacheRef = useRef<Map<string, DagDefinition>>(new Map());
 
   const [logLines, setLogLines] = useState<LogChunk[]>([]);
   const [logPlaceholder, setLogPlaceholder] = useState('Select an attempt to view logs.');
@@ -97,11 +134,66 @@ export function ExecutionDrawer({
     setDetail(null);
     setSelectedTaskId(null);
     setSelectedAttemptId(null);
+    setSelectedNodeFilter(null);
+    setDagDef(null);
     setLoadError(null);
     setLogLines([]);
     setLogPlaceholder('Loading execution details…');
     void fetchDetail(executionId, false);
   }, [executionId, fetchDetail]);
+
+  const execStatus = detail?.execution.status;
+  const execIsActive = !execStatus || ACTIVE_EXEC_STATUSES.has(normStatus(execStatus));
+  const wasActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (!executionId) {
+      wasActiveRef.current = false;
+      return;
+    }
+    if (execIsActive) {
+      wasActiveRef.current = true;
+      const timer = window.setInterval(() => {
+        void fetchDetail(executionId, true);
+      }, 2000);
+      return () => window.clearInterval(timer);
+    }
+    if (wasActiveRef.current) {
+      wasActiveRef.current = false;
+      onRefreshAll();
+    }
+  }, [executionId, execIsActive, fetchDetail, onRefreshAll]);
+
+  const execTargetKind = detail?.execution.target_kind;
+  const execTargetId = detail?.execution.target_id;
+  useEffect(() => {
+    if (execTargetKind !== 'workflow' || !execTargetId) {
+      setDagDef(null);
+      return;
+    }
+    const cached = dagCacheRef.current.get(execTargetId);
+    if (cached) {
+      setDagDef(cached);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getWorkflow(execTargetId)
+      .then((res) => {
+        if (cancelled) return;
+        const loaded = res.active_version?.dag_json;
+        if (loaded && Array.isArray(loaded.nodes)) {
+          dagCacheRef.current.set(execTargetId, loaded);
+          setDagDef(loaded);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDagDef(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [execTargetKind, execTargetId]);
 
   const taskAttempts = useMemo(() => {
     if (!detail || !selectedTaskId) return [];
@@ -132,7 +224,20 @@ export function ExecutionDrawer({
     : false;
 
   useEffect(() => {
-    if (!executionId || !selectedAttemptId) return;
+    if (!executionId) return;
+    if (!selectedAttemptId) {
+      seenSeqRef.current = new Set();
+      setLogLines([]);
+      setShowJumpBottom(false);
+      setSseMode('idle');
+      setSseText('Idle');
+      setLogPlaceholder(
+        selectedTaskId
+          ? 'No attempts recorded for this task instance.'
+          : 'Select an attempt to view logs.'
+      );
+      return;
+    }
 
     let cancelled = false;
     let source: EventSource | null = null;
@@ -258,7 +363,7 @@ export function ExecutionDrawer({
         source.close();
       }
     };
-  }, [executionId, selectedAttemptId, selectedAttemptIsTerminal, selectedAttempt?.status, fetchDetail, onRefreshAll]);
+  }, [executionId, selectedTaskId, selectedAttemptId, selectedAttemptIsTerminal, selectedAttempt?.status, fetchDetail, onRefreshAll]);
 
   useEffect(() => {
     const el = logConsoleRef.current;
@@ -274,11 +379,62 @@ export function ExecutionDrawer({
   if (!executionId) return null;
 
   const exec = detail?.execution;
+  const isWorkflow = exec?.target_kind === 'workflow';
   const targetLabel = exec
-    ? (jobsById.get(exec.target_id)?.name ?? shortId(exec.target_id))
+    ? isWorkflow
+      ? (workflowsById.get(exec.target_id)?.name ?? shortId(exec.target_id))
+      : (jobsById.get(exec.target_id)?.name ?? shortId(exec.target_id))
     : 'Execution';
   const canCancel =
     exec && ACTIVE_EXEC_STATUSES.has(normStatus(exec.status)) && normStatus(exec.status) !== 'canceling';
+  const isTerminal = exec ? TERMINAL_EXEC_STATUSES.has(normStatus(exec.status)) : false;
+  const canRerunFailed = Boolean(exec && isTerminal);
+
+  const tasksByNodeKey = new Map<string, TaskInstance[]>();
+  for (const t of detail?.tasks ?? []) {
+    const arr = tasksByNodeKey.get(t.node_key) ?? [];
+    arr.push(t);
+    tasksByNodeKey.set(t.node_key, arr);
+  }
+
+  const visibleTasks = selectedNodeFilter
+    ? (detail?.tasks ?? []).filter((t) => t.node_key === selectedNodeFilter)
+    : (detail?.tasks ?? []);
+
+  const selectedTask = (detail?.tasks ?? []).find((t) => t.id === selectedTaskId) ?? null;
+
+  const dagPositions = dagDef ? ensurePositions(dagDef) : null;
+  const dagBounds = dagDef && dagPositions ? computeCanvasBounds(dagDef.nodes, dagPositions) : null;
+
+  const handleRerunFailed = async () => {
+    if (!exec) return;
+    setRerunning(true);
+    try {
+      const next = await api.rerunExecution(exec.id, { mode: 'from_failed' });
+      toast(`Started rerun ${shortId(next.id)}`, 'success');
+      onRefreshAll();
+      if (onOpenExecution && next?.id) onOpenExecution(next.id);
+    } catch (err) {
+      toast(`Rerun failed: ${(err as Error).message}`, 'error');
+    } finally {
+      setRerunning(false);
+    }
+  };
+
+  const handleRerunFromNode = async (nodeKey: string) => {
+    if (!exec) return;
+    setRerunning(true);
+    try {
+      const next = await api.rerunExecution(exec.id, { mode: 'from_nodes', nodes: [nodeKey] });
+      toast(`Started rerun from "${nodeKey}" (${shortId(next.id)})`, 'success');
+      onRefreshAll();
+      if (onOpenExecution && next?.id) onOpenExecution(next.id);
+    } catch (err) {
+      toast(`Rerun failed: ${(err as Error).message}`, 'error');
+    } finally {
+      setRerunning(false);
+    }
+  };
 
   const visibleLines =
     streamFilter === 'all' ? logLines : logLines.filter((l) => l.stream === streamFilter);
@@ -353,6 +509,26 @@ export function ExecutionDrawer({
             <div className="drawer-title-row">
               <h2>{targetLabel}</h2>
               {exec ? <StatusBadge status={exec.status} /> : null}
+              {exec && isWorkflow ? (
+                <span className="chip pill-wf">
+                  wf{exec.workflow_version ? ` v${exec.workflow_version}` : ''}
+                </span>
+              ) : null}
+              {exec?.parent_execution_id ? (
+                <button
+                  type="button"
+                  className="chip pill-reused"
+                  onClick={() => onOpenExecution?.(exec.parent_execution_id as string)}
+                  title={`Open parent execution ${exec.parent_execution_id}`}
+                >
+                  rerun of {shortId(exec.parent_execution_id)}
+                </button>
+              ) : null}
+              {exec?.backfill_id ? (
+                <span className="chip" title={`Backfill ${exec.backfill_id}`}>
+                  backfill
+                </span>
+              ) : null}
             </div>
             <div className="drawer-id-row">
               <code className="mono">{executionId}</code>
@@ -362,6 +538,17 @@ export function ExecutionDrawer({
             </div>
           </div>
           <div className="drawer-header-actions">
+            {canRerunFailed ? (
+              <button
+                className="btn btn-sm"
+                type="button"
+                disabled={rerunning}
+                onClick={() => void handleRerunFailed()}
+              >
+                <IconRefresh size={13} />
+                {isWorkflow ? 'Rerun Failed' : 'Rerun'}
+              </button>
+            ) : null}
             {canCancel ? (
               <button className="btn btn-danger btn-sm" type="button" onClick={handleCancelClick}>
                 Cancel Run
@@ -407,48 +594,205 @@ export function ExecutionDrawer({
             <div className="detail-error">{loadError || exec?.error_message}</div>
           ) : null}
 
+          {isWorkflow && dagDef && dagPositions && dagBounds ? (
+            <div className="drawer-section">
+              <div className="drawer-section-head">
+                <h3>DAG Topology</h3>
+                {selectedNodeFilter ? (
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setSelectedNodeFilter(null)}
+                  >
+                    Show all nodes
+                  </button>
+                ) : (
+                  <span className="muted-text">Click a node to filter tasks</span>
+                )}
+              </div>
+              <div className="exec-dag-panel">
+                <svg
+                  className="exec-dag-svg"
+                  viewBox={`${dagBounds.minX} ${dagBounds.minY} ${dagBounds.width} ${dagBounds.height}`}
+                  preserveAspectRatio="xMidYMid meet"
+                >
+                  <defs>
+                    <marker
+                      id="exec-dag-arrow"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="6"
+                      markerHeight="6"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--line-strong)" />
+                    </marker>
+                  </defs>
+                  {dagDef.edges.map((edge, idx) => {
+                    const fromPos = dagPositions[edge.from];
+                    const toPos = dagPositions[edge.to];
+                    if (!fromPos || !toPos) return null;
+                    const { path } = computeBezierEdgePath(fromPos, toPos);
+                    return (
+                      <path
+                        key={`${edge.from}->${edge.to}-${idx}`}
+                        d={path}
+                        fill="none"
+                        stroke={
+                          edge.condition === 'on_failure'
+                            ? 'var(--danger)'
+                            : edge.condition === 'always'
+                              ? 'var(--warning)'
+                              : 'var(--line-strong)'
+                        }
+                        strokeWidth={1.6}
+                        markerEnd="url(#exec-dag-arrow)"
+                      />
+                    );
+                  })}
+                  {dagDef.nodes.map((node) => {
+                    const pos = dagPositions[node.key];
+                    if (!pos) return null;
+                    const nodeTasks = tasksByNodeKey.get(node.key) ?? [];
+                    const st = rollupNodeStatus(nodeTasks);
+                    const succeededCount = nodeTasks.filter(
+                      (t) => normStatus(t.status) === 'succeeded'
+                    ).length;
+                    const hasReused = nodeTasks.some((t) => Boolean(t.reused_from_attempt_id));
+                    const isActive = selectedNodeFilter === node.key;
+                    const isMap = node.mode === 'dynamic_map';
+                    return (
+                      <g
+                        key={node.key}
+                        transform={`translate(${pos.x}, ${pos.y})`}
+                        className={`exec-dag-node st-${st}${isActive ? ' selected' : ''}`}
+                        onClick={() => {
+                          setSelectedNodeFilter((prev) =>
+                            prev === node.key ? null : node.key
+                          );
+                          const first = nodeTasks[0];
+                          if (first) setSelectedTaskId(first.id);
+                        }}
+                      >
+                        <rect width={NODE_WIDTH} height={NODE_HEIGHT} rx={10} />
+                        <circle cx={16} cy={20} r={4.5} className="exec-dag-dot" />
+                        <text x={28} y={24} className="dag-node-title">
+                          {truncateLabel(node.label || node.key, 18)}
+                        </text>
+                        <text x={14} y={42} className="dag-node-key">
+                          {truncateLabel(node.key, 24)}
+                        </text>
+                        <text x={14} y={62} className="dag-chip-text">
+                          {isMap
+                            ? `map ${succeededCount}/${nodeTasks.length}`
+                            : nodeTasks.length > 1
+                              ? `${succeededCount}/${nodeTasks.length} ${st}`
+                              : st}
+                        </text>
+                        {hasReused ? (
+                          <g transform={`translate(${NODE_WIDTH - 64}, ${NODE_HEIGHT - 22})`}>
+                            <rect width={52} height={15} rx={4} className="dag-chip-map-bg" />
+                            <text x={26} y={10.5} textAnchor="middle" className="dag-chip-map-text">
+                              reused
+                            </text>
+                          </g>
+                        ) : null}
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            </div>
+          ) : null}
+
           <div className="drawer-section">
             <div className="drawer-section-head">
-              <h3>Task Instances</h3>
-              <span className="muted-text">
-                {detail ? `${detail.tasks.length} task${detail.tasks.length === 1 ? '' : 's'}` : '0 tasks'}
-              </span>
+              <h3>
+                Task Instances{selectedNodeFilter ? ` — ${selectedNodeFilter}` : ''}
+              </h3>
+              <div className="inline-row" style={{ gap: 10 }}>
+                {isWorkflow && isTerminal && selectedTask ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={rerunning}
+                    onClick={() => void handleRerunFromNode(selectedTask.node_key)}
+                  >
+                    Rerun From Node
+                  </button>
+                ) : null}
+                <span className="muted-text">
+                  {`${visibleTasks.length} task${visibleTasks.length === 1 ? '' : 's'}`}
+                </span>
+              </div>
             </div>
             <div className="task-list">
-              {(detail?.tasks ?? []).map((task) => (
-                <div
-                  key={task.id}
-                  className={`task-card${task.id === selectedTaskId ? ' selected' : ''}`}
-                  onClick={() => setSelectedTaskId(task.id)}
-                >
-                  <div className="task-card-top">
-                    <span className="task-card-title">{task.node_key}</span>
-                    <StatusBadge status={task.status} />
-                  </div>
-                  <div className="task-card-sub">
-                    <span>executor: {task.executor_type}</span>
-                    <span>group: {task.target_group}</span>
-                    {task.task_role && task.task_role !== 'normal' && task.task_role !== 'shard' && task.task_role !== 'broadcast' ? (
-                      <span className="chip chip-muted">{task.task_role}</span>
-                    ) : null}
-                    {task.task_role === 'shard' ? (
-                      <span>
-                        shard {task.shard_index + 1}/{task.shard_total}
+              {visibleTasks.map((task) => {
+                const pct = Math.max(0, Math.min(100, Number(task.progress_percent ?? 0)));
+                const showProgress = pct > 0 || Boolean(task.progress_message);
+                return (
+                  <div
+                    key={task.id}
+                    className={`task-card${task.id === selectedTaskId ? ' selected' : ''}`}
+                    onClick={() => setSelectedTaskId(task.id)}
+                  >
+                    <div className="task-card-top">
+                      <span className="task-card-title">
+                        {task.node_key}
+                        {task.reused_from_attempt_id ? (
+                          <span className="chip pill-reused" style={{ marginLeft: 6 }}>
+                            reused
+                          </span>
+                        ) : null}
                       </span>
-                    ) : null}
-                    {task.task_role === 'broadcast' && task.pinned_worker_id ? (
+                      <StatusBadge status={task.status} />
+                    </div>
+                    <div className="task-card-sub">
+                      <span>executor: {task.executor_type}</span>
+                      <span>group: {task.target_group}</span>
+                      {task.task_role &&
+                      task.task_role !== 'normal' &&
+                      task.task_role !== 'shard' &&
+                      task.task_role !== 'broadcast' ? (
+                        <span className="chip chip-muted">{task.task_role}</span>
+                      ) : null}
+                      {task.task_role === 'shard' ? (
+                        <span>
+                          shard {task.shard_index + 1}/{task.shard_total}
+                        </span>
+                      ) : null}
+                      {task.task_role === 'broadcast' && task.pinned_worker_id ? (
+                        <span>
+                          worker:{' '}
+                          {workers.find((w) => w.id === task.pinned_worker_id)?.worker_key ??
+                            shortId(task.pinned_worker_id)}
+                        </span>
+                      ) : null}
                       <span>
-                        worker:{' '}
-                        {workers.find((w) => w.id === task.pinned_worker_id)?.worker_key ??
-                          shortId(task.pinned_worker_id)}
+                        attempts: {task.attempt_count} / {task.max_attempts}
                       </span>
+                    </div>
+                    {showProgress ? (
+                      <div className="task-progress">
+                        <div className="progress-track">
+                          <div className="progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="progress-meta mono">
+                          <span>{pct}%</span>
+                          {task.progress_message ? <span>{task.progress_message}</span> : null}
+                        </div>
+                      </div>
                     ) : null}
-                    <span>
-                      attempts: {task.attempt_count} / {task.max_attempts}
-                    </span>
+                    {task.error_message ? (
+                      <div className="task-card-error text-danger mono">
+                        {task.error_code ? `[${task.error_code}] ` : ''}
+                        {task.error_message}
+                      </div>
+                    ) : null}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 

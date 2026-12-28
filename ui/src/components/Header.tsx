@@ -12,6 +12,7 @@ import {
   IconShield,
   IconSun,
   IconTerminal,
+  IconWorkflow,
 } from './Icons';
 
 interface HeaderProps {
@@ -35,6 +36,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: ViewId; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'jobs', label: 'Jobs' },
+  { id: 'workflows', label: 'Workflows' },
   { id: 'executions', label: 'Executions' },
   { id: 'workers', label: 'Workers' },
   { id: 'alerts', label: 'Alerts' },
@@ -44,6 +46,7 @@ const NAV_ITEMS: { id: ViewId; label: string }[] = [
 function NavIcon({ id }: { id: ViewId }) {
   if (id === 'overview') return <IconOverview />;
   if (id === 'jobs') return <IconClock size={16} />;
+  if (id === 'workflows') return <IconWorkflow size={16} />;
   if (id === 'executions') return <IconTerminal />;
   if (id === 'alerts') return <IconBell size={16} />;
   if (id === 'security') return <IconShield size={16} />;
