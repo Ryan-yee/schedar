@@ -119,6 +119,7 @@ All 6 worker SDKs share the same bidirectional gRPC protocol (`schedar.worker.v1
 - [Multi-Language SDKs](./docs/sdks.md)
 - [Deployment & Operations](./docs/deployment.md)
 - [Contributing Guide](./CONTRIBUTING.md)
+- [Roadmap](./ROADMAP.md)
 - [Changelog](./CHANGELOG.md)
 
 ---
