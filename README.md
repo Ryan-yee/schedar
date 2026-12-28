@@ -2,7 +2,7 @@
 
 **Schedar** is an open-source distributed job scheduler written in Rust. It targets **cron**, **one-shot**, and **manual** workloads with single-binary deployment, low resource overhead, an offline-capable embedded Web UI, and a clean path to multi-node high availability.
 
-> Current release: **`v0.3.0-dev`** (latest tagged release: `v0.2.0`)
+> Current release: **`v0.3.0`**
 
 ---
 

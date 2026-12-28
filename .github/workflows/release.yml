@@ -326,7 +326,8 @@ jobs:
 
       - name: Skip notice when PyPI is not configured
         if: vars.ENABLE_PYPI_PUBLISH != 'true' && secrets.PYPI_API_TOKEN == ''
-        run: echo "SKIP: Neither ENABLE_PYPI_PUBLISH=true (OIDC) nor PYPI_API_TOKEN is configured."
+        run: |
+          echo "SKIP: Neither ENABLE_PYPI_PUBLISH=true (OIDC) nor PYPI_API_TOKEN is configured."
 
   publish-java-sdk:
     name: Publish Java SDK (Maven Central)
@@ -359,10 +360,11 @@ jobs:
             echo "SKIP: MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD, or GPG_PRIVATE_KEY is not configured."
             exit 0
           fi
-          (cd sdks/java/build/staging-deploy && zip -r "${RUNNER_TEMP}/schedar-java-bundle.zip" .)
-          curl --fail-with-body -X POST \
-            -u "${MAVEN_CENTRAL_USERNAME}:${MAVEN_CENTRAL_PASSWORD}" \
-            -F "bundle=@${RUNNER_TEMP}/schedar-java-bundle.zip" \
+          (cd sdks/java/build/staging-deploy && zip -r "${RUNNER_TEMP}/schedar-java-bundle.zip" . -x "*/maven-metadata.xml*")
+          CENTRAL_BEARER=$(printf '%s:%s' "${MAVEN_CENTRAL_USERNAME}" "${MAVEN_CENTRAL_PASSWORD}" | base64 | tr -d '\r\n')
+          curl --fail-with-body --request POST \
+            --header "Authorization: Bearer ${CENTRAL_BEARER}" \
+            --form "bundle=@${RUNNER_TEMP}/schedar-java-bundle.zip;type=application/octet-stream" \
             "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC"
 
   publish-csharp-sdk:
@@ -370,6 +372,9 @@ jobs:
     needs: [verify-tag]
     if: needs.verify-tag.outputs.is_tag_push == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -380,9 +385,16 @@ jobs:
       - name: Pack NuGet package
         run: dotnet pack sdks/csharp/src/Schedar.Sdk/Schedar.Sdk.csproj -c Release -o dist-nuget
 
+      - name: NuGet Login (OIDC Trusted Publishing)
+        if: secrets.NUGET_API_KEY == ''
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER || 'ryan99' }}
+
       - name: Push to NuGet.org
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY || steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           if [ -z "${NUGET_API_KEY}" ]; then
             echo "SKIP: NUGET_API_KEY is not configured."

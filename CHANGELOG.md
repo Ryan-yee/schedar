@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Added
 - **DAG workflow engine & declarative `dynamic_map` (v0.3)**:
   - Added pure DAG validation, Kahn level layout, UI-invariant SHA-256 `checksum`, edge condition/expression evaluator, and `{{ ... }}` template renderer in `schedar-core/src/dag.rs`.
@@ -28,13 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `ProgressReporter`, `SdkTaskDispatcher`, and `extra_capabilities` hooks to `schedar-worker`, and fixed graceful drain stream half-close (`RST_STREAM` dropping final `TaskCompleted`).
   - Added 6 official SDKs sharing the same bidirectional gRPC protocol: **Rust** (`crates/schedar-sdk`), **Go** (`sdks/go`), **Python** (`sdks/python`), **Java 17+** (`sdks/java`), **C++17+** (`sdks/cpp`), and **C# / .NET 8+** (`sdks/csharp`).
   - Added unified 6-test conformance suite (`tests/sdk-conformance/`, `crates/schedar/tests/sdk_conformance.rs`), GitHub Actions SDK matrix jobs, and English SDK documentation (`docs/sdks.md`).
+  - Configured `schedar.dev` SDK publishing metadata (`dev.schedar:schedar-sdk`, self-contained `schedar-proto` packaging for crates.io, PyPI/NuGet/CMake metadata) and the Cloudflare Worker vanity import endpoint (`schedar.dev/sdk/go`).
 
 ### Fixed
 - Fixed SSE log stream race in `schedar-api` where already-terminal attempts waited forever instead of flushing logs and emitting `event: done`.
 - Fixed `ExecutionDrawer` leaving stale `Loading logs...` state when switching to a task instance with zero attempts.
 - Fixed default `Dynamic MapReduce` starter template to emit `::schedar:output::` JSON prefixes for shell tasks.
 
-### Added (v0.2 baseline)
+## [0.2.0]
+
+### Added
 - **Broadcast & static shard dispatch**:
   - `dispatch_mode = "shard"` expands jobs into `shard_total` independent `task_instances` with `SCHEDAR_SHARD_INDEX` / `SCHEDAR_SHARD_TOTAL` (and default `X-Schedar-Shard-Index` / `X-Schedar-Shard-Total` HTTP headers).
   - `dispatch_mode = "broadcast"` fans out pinned `task_instances` to every fresh, online matching worker in the target group/tags (failing immediately with `NO_ELIGIBLE_WORKERS` when none match).
