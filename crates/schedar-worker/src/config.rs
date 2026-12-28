@@ -49,6 +49,9 @@ pub struct WorkerConfig {
     pub tls: Option<WorkerTlsConfig>,
     /// Supported executor backends advertised during registration.
     pub executors: Vec<ExecutorType>,
+    /// Additional capability strings advertised during registration (e.g. `handler:billing.sync`).
+    #[serde(default)]
+    pub extra_capabilities: Vec<String>,
     /// Maximum time to wait for in-flight tasks during graceful shutdown.
     pub shutdown_grace_period_ms: u64,
     /// Maximum log bytes emitted per task attempt before truncation.
@@ -72,6 +75,7 @@ impl Default for WorkerConfig {
             auth_token: None,
             tls: None,
             executors: vec![ExecutorType::Shell, ExecutorType::Http, ExecutorType::Grpc],
+            extra_capabilities: Vec::new(),
             shutdown_grace_period_ms: DEFAULT_SHUTDOWN_GRACE_PERIOD_MS,
             max_log_bytes_per_attempt: DEFAULT_LOG_MAX_BYTES as usize,
             cancel_grace_period_ms: CANCEL_GRACE_PERIOD_MS,
@@ -142,12 +146,19 @@ impl WorkerConfig {
         Ok(())
     }
 
-    /// Advertised capability strings derived from `executors`.
+    /// Advertised capability strings derived from `executors` and `extra_capabilities`.
     pub fn capabilities(&self) -> Vec<String> {
-        self.executors
+        let mut caps: Vec<String> = self
+            .executors
             .iter()
             .map(|e| format!("exec:{}", e.as_str()))
-            .collect()
+            .collect();
+        for extra in &self.extra_capabilities {
+            if !extra.trim().is_empty() && !caps.contains(extra) {
+                caps.push(extra.clone());
+            }
+        }
+        caps
     }
 }
 

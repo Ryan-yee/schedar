@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schedar-sdk"
+version = "0.3.0"
+description = "Lightweight Python worker SDK for executing Schedar SDK tasks"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "grpcio>=1.56.0",
+    "protobuf>=4.21.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["schedar_sdk*"]

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 schedar-core = { workspace = true }
 schedar-proto = { workspace = true }
+async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }

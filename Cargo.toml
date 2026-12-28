@@ -7,6 +7,7 @@ members = [
     "crates/schedar-scheduler",
     "crates/schedar-api",
     "crates/schedar-worker",
+    "crates/schedar-sdk",
     "crates/schedar-cli",
     "crates/schedar",
 ]
@@ -26,6 +27,7 @@ schedar-storage = { path = "crates/schedar-storage" }
 schedar-scheduler = { path = "crates/schedar-scheduler" }
 schedar-api = { path = "crates/schedar-api" }
 schedar-worker = { path = "crates/schedar-worker" }
+schedar-sdk = { path = "crates/schedar-sdk" }
 schedar-cli = { path = "crates/schedar-cli" }
 
 # Async runtime & utilities

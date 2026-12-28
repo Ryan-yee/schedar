@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **DAG workflow engine & declarative `dynamic_map` (v0.3)**:
+  - Added pure DAG validation, Kahn level layout, UI-invariant SHA-256 `checksum`, edge condition/expression evaluator, and `{{ ... }}` template renderer in `schedar-core/src/dag.rs`.
+  - Mirrored SQLite and PostgreSQL workflow storage (`workflows`, immutable `workflow_versions`), concurrent fan-in, `skipped` cascade propagation, `queue` FIFO promotion, and declarative `dynamic_map` (ForEach) sliding concurrency windows.
+  - Added workflow REST API (`/api/v1/workflows/*`), scheduler trigger engine support, and `schedarctl workflows`.
+- **Rerun, backfill, progress, triggers, drain & GC (v0.3)**:
+  - Added execution rerun (`POST /api/v1/executions/:id/rerun`, `from_failed` / `from_nodes`) reusing succeeded upstream outputs via `reused_from_attempt_id`.
+  - Added batch `backfills` (`migrations/*/0004_v03_backfills_triggers_progress.sql`) with DST-aware slot expansion, sliding `max_active_runs`, and cancellation.
+  - Persisted `TaskProgress` updates on `task_instances` (`progress_percent`, `progress_message`) with fencing checks.
+  - Added HMAC-SHA256 inbound webhook triggers (`/api/v1/triggers/webhooks`, public invoke endpoint `POST /api/v1/triggers/webhook/:token`) and cross-workflow terminal event triggers (`/api/v1/triggers/workflows`).
+  - Added online worker drain/resume API (`POST /api/v1/workers/:id/{drain,resume}`) and `--retention-days` history GC loop.
+- **Embedded Web UI v0.3**:
+  - Added `WorkflowsView` (with `Triggers` sub-tab and version diff modal), zero-dependency interactive React+SVG `DagEditor` (`Canvas` / `JSON` toggle, drag/pan/zoom/port-connect, `dynamic_map` configuration card), and `BackfillsView` tucked under `Executions`.
+  - Upgraded `ExecutionDrawer` with live read-only SVG DAG topology, active-execution polling, task progress bars, inline error display, and `Rerun Failed` / `Rerun From Node` actions.
+  - Added `sdk` executor support and 3-step `map_reduce` wizard in `JobModal` with flat `reduce_config` matching the backend schema.
+  - Added `Drain` / `Resume` controls in `WorkersView`.
+- **Multi-language SDKs & cross-language conformance suite (v0.3)**:
+  - Added `handler:<name>` (and wildcard `handler:*`) capability routing for `executor_type: "sdk"` in both SQLite and PostgreSQL dispatchers.
+  - Added `ProgressReporter`, `SdkTaskDispatcher`, and `extra_capabilities` hooks to `schedar-worker`, and fixed graceful drain stream half-close (`RST_STREAM` dropping final `TaskCompleted`).
+  - Added 6 official SDKs sharing the same bidirectional gRPC protocol: **Rust** (`crates/schedar-sdk`), **Go** (`sdks/go`), **Python** (`sdks/python`), **Java 17+** (`sdks/java`), **C++17+** (`sdks/cpp`), and **C# / .NET 8+** (`sdks/csharp`).
+  - Added unified 6-test conformance suite (`tests/sdk-conformance/`, `crates/schedar/tests/sdk_conformance.rs`), GitHub Actions SDK matrix jobs, and English SDK documentation (`docs/sdks.md`).
+
+### Fixed
+- Fixed SSE log stream race in `schedar-api` where already-terminal attempts waited forever instead of flushing logs and emitting `event: done`.
+- Fixed `ExecutionDrawer` leaving stale `Loading logs...` state when switching to a task instance with zero attempts.
+- Fixed default `Dynamic MapReduce` starter template to emit `::schedar:output::` JSON prefixes for shell tasks.
+
+### Added (v0.2 baseline)
 - **Broadcast & static shard dispatch**:
   - `dispatch_mode = "shard"` expands jobs into `shard_total` independent `task_instances` with `SCHEDAR_SHARD_INDEX` / `SCHEDAR_SHARD_TOTAL` (and default `X-Schedar-Shard-Index` / `X-Schedar-Shard-Total` HTTP headers).
   - `dispatch_mode = "broadcast"` fans out pinned `task_instances` to every fresh, online matching worker in the target group/tags (failing immediately with `NO_ELIGIBLE_WORKERS` when none match).

@@ -2746,3 +2746,62 @@ async fn purge_expired_history_deletes_old_terminal_rows_only() {
     assert!(store.get_execution(old_exec.id).await.unwrap().is_none());
     assert!(store.get_execution(active_exec.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn sdk_handler_capability_routing() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let mut worker_a = sample_worker("w-sdk-a", "default", vec![]);
+    worker_a.executors = vec![ExecutorType::Sdk];
+    worker_a.capabilities = vec!["exec:sdk".into(), "handler:billing.sync".into()];
+    let (wa, _) = store.upsert_worker_register(worker_a).await.unwrap();
+
+    let mut worker_b = sample_worker("w-sdk-b", "default", vec![]);
+    worker_b.executors = vec![ExecutorType::Sdk];
+    worker_b.capabilities = vec!["exec:sdk".into(), "handler:reports.daily".into()];
+    let (wb, _) = store.upsert_worker_register(worker_b).await.unwrap();
+
+    let mut job_a = sample_job(ns.id, "sdk-billing");
+    job_a.executor_type = ExecutorType::Sdk;
+    job_a.executor_config = json!({ "handler": "billing.sync" });
+    job_a.target_tags = vec![];
+    let job_a = store.create_job(job_a).await.unwrap();
+
+    let mut job_b = sample_job(ns.id, "sdk-reports");
+    job_b.executor_type = ExecutorType::Sdk;
+    job_b.executor_config = json!({ "handler": "reports.daily" });
+    job_b.target_tags = vec![];
+    let job_b = store.create_job(job_b).await.unwrap();
+
+    store
+        .trigger_job_manual(job_a.id, json!({}), None)
+        .await
+        .unwrap();
+    store
+        .trigger_job_manual(job_b.id, json!({}), None)
+        .await
+        .unwrap();
+
+    // Worker A claims only billing.sync, never reports.daily.
+    let claimed_a = store
+        .claim_ready_tasks_for_worker(wa.id, "s1", "default", &[ExecutorType::Sdk], &[], 5, 30)
+        .await
+        .unwrap();
+    assert_eq!(claimed_a.len(), 1);
+    assert_eq!(
+        claimed_a[0].task_instance.executor_config["handler"],
+        "billing.sync"
+    );
+
+    // Worker B claims reports.daily.
+    let claimed_b = store
+        .claim_ready_tasks_for_worker(wb.id, "s1", "default", &[ExecutorType::Sdk], &[], 5, 30)
+        .await
+        .unwrap();
+    assert_eq!(claimed_b.len(), 1);
+    assert_eq!(
+        claimed_b[0].task_instance.executor_config["handler"],
+        "reports.daily"
+    );
+}

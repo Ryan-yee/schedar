@@ -2,19 +2,23 @@
 
 **Schedar** is an open-source distributed job scheduler written in Rust. It targets **cron**, **one-shot**, and **manual** workloads with single-binary deployment, low resource overhead, an offline-capable embedded Web UI, and a clean path to multi-node high availability.
 
-> Current release: **`v0.1.0`**
+> Current release: **`v0.3.0-dev`** (latest tagged release: `v0.2.0`)
 
 ---
 
 ## Features
 
 - **Single-binary deployment modes**: Run `schedar standalone` (control plane + embedded worker), `schedar server` (control plane only), `schedar worker` (remote worker agent), or `schedar migrate` (schema migration and default namespace bootstrap).
-- **Dual storage backends**: Unified `Storage` trait with independent SQLite and PostgreSQL implementations and compile-time embedded migrations.
-- **Reliable scheduling model**: 5/6-field Cron expressions (`chrono-tz` timezone and DST handling), one-shot (`once`), and manual (`none`) triggers with `allow` / `forbid` concurrency policies, an `Execution -> TaskInstance -> TaskAttempt` state machine, and `current_attempt_id` fencing tokens.
-- **Bidirectional gRPC worker stream**: Multiplexed `schedar.worker.v1.WorkerService/Connect` protocol featuring zero-hop local-stream dispatch, optional Bearer token authentication, heartbeat slot reconciliation, reconnect backoff, `GoAway` / graceful draining, and lease-expiry reaping.
-- **Built-in executors & redacted logs**: `shell` executor (isolated process group with timeout and two-stage `SIGTERM -> SIGKILL` cancellation) and `http` executor (custom expected status codes and full error reporting). Log buffers perform `aho-corasick` raw and Base64 secret redaction (`***REDACTED***`), chunk batching, backpressure dropping, and per-attempt byte caps.
-- **Observability & API**: Axum REST API, real-time SSE log streaming (history backfill, deduplication, and terminal flush), OpenAPI 3.1 schema (`/api/v1/openapi.json`), Prometheus metrics (`/metrics`), and `/healthz` / `/readyz` probes.
-- **Embedded Web UI & CLI**: Vite + React + TypeScript interface bundled into `ui/dist/` and served via `rust-embed` with zero external CDN dependencies, plus the `schedarctl` remote CLI.
+- **Dual storage backends**: Unified `Storage` trait with independent SQLite and PostgreSQL implementations, compile-time embedded migrations, and PostgreSQL `LISTEN/NOTIFY` cross-node coordination.
+- **Jobs & DAG workflows**:
+  - Single-step **Jobs** with `normal`, `shard`, `broadcast`, and `map_reduce` dispatch modes.
+  - Multi-step **Workflows** with immutable `workflow_versions`, UI-invariant SHA-256 checksums, conditional fan-in edges (`on_success` / `on_failure` / `always` + expression subset), `skipped` cascades, and declarative **`dynamic_map`** (ForEach) sliding concurrency windows.
+  - Batch **Backfills** across cron time windows, execution **Rerun** (`from_failed` / `from_nodes` reusing succeeded outputs), HMAC-SHA256 inbound **Webhooks**, cross-workflow event triggers, online worker **Drain / Resume**, and `--retention-days` history GC.
+- **Reliable scheduling model**: 5/6-field Cron expressions (`chrono-tz` timezone and DST handling), one-shot (`once`), and manual (`none`) triggers with `ignore` / `fire_once` / `fire_all` misfire policies, `allow` / `forbid` / `replace` / `queue` concurrency policies, and `current_attempt_id` fencing tokens.
+- **Security & governance**: Envelope-encrypted secrets (AES-256-GCM), optional RBAC control-plane auth (`viewer` / `operator` / `admin` API keys), immutable audit logs, and worker gRPC TLS/mTLS.
+- **Built-in executors & 6 official SDKs**: `shell`, `http`, `grpc`, `docker`, `k8s_job`, and `sdk` executors with `handler:<name>` capability routing and official SDKs for **Rust, Go, Python, Java, C++, and C#**.
+- **Observability & alerts**: W3C `traceparent` propagation, OTLP/HTTP trace export, `file://` / `s3://` NDJSON cold log archiving, transactional outbox alerts (`webhook`, `feishu`, `slack`, `dingtalk`), Prometheus `/metrics`, OpenAPI 3.1, and real-time SSE log streaming.
+- **Embedded Web UI & CLI**: Vite + React + TypeScript interface bundled into `ui/dist/` with zero external CDN dependencies, including an interactive drag-and-drop SVG DAG editor, live execution topology view, task progress bars, `Executions | Backfills` and `Workflows | Triggers` views, plus the `schedarctl` remote CLI.
 
 ---
 
@@ -97,6 +101,7 @@ docker run --rm -p 8080:8080 -p 50051:50051 -v schedar-data:/var/lib/schedar sch
 
 - [Architecture Overview](./docs/architecture.md)
 - [Worker gRPC Protocol](./docs/protocol.md)
+- [Multi-Language SDKs](./docs/sdks.md)
 - [Deployment & Operations](./docs/deployment.md)
 - [Contributing Guide](./CONTRIBUTING.md)
 - [Changelog](./CHANGELOG.md)

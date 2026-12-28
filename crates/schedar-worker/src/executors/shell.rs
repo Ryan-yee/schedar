@@ -413,6 +413,7 @@ mod tests {
             cancel_token: CancellationToken::new(),
             cancel_grace_period_ms: Arc::new(AtomicU32::new(grace_ms)),
             spawn_client: None,
+            progress_reporter: None,
             log_handle,
         };
         (ctx, rx)

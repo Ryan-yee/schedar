@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::{detect_hostname, WorkerConfig};
 use crate::error::WorkerError;
-use crate::executors::PendingSpawnsMap;
+use crate::executors::{PendingSpawnsMap, SdkTaskDispatcher};
 
 pub(crate) const BACKOFF_INITIAL_MS: u64 = 200;
 pub(crate) const BACKOFF_MAX_MS: u64 = 10_000;
@@ -68,6 +68,7 @@ pub struct WorkerAgent {
     pub(crate) draining: Arc<AtomicBool>,
     pub(crate) worker_id: Arc<Mutex<Option<String>>>,
     pub(crate) tasks_changed: Arc<Notify>,
+    pub(crate) sdk_dispatcher: Option<Arc<dyn SdkTaskDispatcher>>,
 }
 
 impl WorkerAgent {
@@ -82,7 +83,14 @@ impl WorkerAgent {
             draining: Arc::new(AtomicBool::new(false)),
             worker_id: Arc::new(Mutex::new(None)),
             tasks_changed: Arc::new(Notify::new()),
+            sdk_dispatcher: None,
         })
+    }
+
+    /// Attaches a dispatcher for handling `ExecutorType::Sdk` tasks.
+    pub fn with_sdk_dispatcher(mut self, dispatcher: Arc<dyn SdkTaskDispatcher>) -> Self {
+        self.sdk_dispatcher = Some(dispatcher);
+        self
     }
 
     /// Runs the worker loop until `shutdown` is triggered and graceful draining completes.

@@ -403,3 +403,28 @@ pub(crate) fn apply_update_workflow(wf: &mut Workflow, req: &UpdateWorkflow) -> 
     }
     Ok(())
 }
+
+/// Checks whether a worker's advertised `capabilities` satisfy a task's executor requirements.
+/// For `ExecutorType::Sdk`, requires `handler:<name>` (or wildcard `handler:*`) when
+/// `executor_config.handler` is a non-empty string.
+pub(crate) fn sdk_capability_matches(
+    executor_type: ExecutorType,
+    executor_config: &serde_json::Value,
+    capabilities: &[String],
+) -> bool {
+    if executor_type != ExecutorType::Sdk {
+        return true;
+    }
+    let Some(handler) = executor_config
+        .get("handler")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let required = format!("handler:{handler}");
+    capabilities
+        .iter()
+        .any(|c| c == &required || c == "handler:*")
+}

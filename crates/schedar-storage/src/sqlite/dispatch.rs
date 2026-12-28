@@ -11,8 +11,8 @@ use super::executions::{recompute_execution_status_tx, recompute_execution_statu
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
 use crate::common::{
-    next_task_status_on_complete, parse_enum, parse_uuid, tags_match,
-    validate_terminal_attempt_status,
+    next_task_status_on_complete, parse_enum, parse_string_vec, parse_uuid, sdk_capability_matches,
+    tags_match, validate_terminal_attempt_status,
 };
 use crate::error::StorageResult;
 use crate::traits::{CompleteTaskRequest, CompleteTaskResult, DispatchedTaskRecord};
@@ -55,6 +55,19 @@ pub(super) async fn claim_ready_tasks_for_worker(
     );
 
     let mut tx = store.begin_immediate().await?;
+    let worker_capabilities: Vec<String> = if executors.contains(&ExecutorType::Sdk) {
+        let caps_opt: Option<String> =
+            sqlx::query_scalar("SELECT capabilities FROM workers WHERE id = ?")
+                .bind(&worker_id_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match caps_opt {
+            Some(raw) => parse_string_vec("workers.capabilities", &raw)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let mut picked = Vec::with_capacity(limit as usize);
     let scan_batch = (limit * 4).max(64);
     let mut offset = 0_i64;
@@ -73,7 +86,13 @@ pub(super) async fn claim_ready_tasks_for_worker(
         let fetched = rows.len() as i64;
         for row in rows {
             let ti = row_to_task_instance(&row)?;
-            if tags_match(&ti.target_tags, tags) {
+            if tags_match(&ti.target_tags, tags)
+                && sdk_capability_matches(
+                    ti.executor_type,
+                    &ti.executor_config,
+                    &worker_capabilities,
+                )
+            {
                 picked.push(ti);
                 if (picked.len() as i64) >= limit {
                     break;

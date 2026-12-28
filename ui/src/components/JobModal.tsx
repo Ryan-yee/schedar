@@ -97,10 +97,10 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
   // MapReduce guide fields
   const [mrMaxSubtasks, setMrMaxSubtasks] = useState('');
   const [mrEnableReduce, setMrEnableReduce] = useState(false);
-  const [mrReduceType, setMrReduceType] = useState<'shell' | 'http'>('shell');
   const [mrReduceCommand, setMrReduceCommand] = useState('/bin/sh');
   const [mrReduceArgs, setMrReduceArgs] = useState('-c\ncat');
   const [mrReduceUrl, setMrReduceUrl] = useState('');
+  const [mrReduceHandler, setMrReduceHandler] = useState('');
 
   // Limits
   const [timeoutMs, setTimeoutMs] = useState('300000');
@@ -156,21 +156,16 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
     if (rc && typeof rc === 'object' && !Array.isArray(rc)) {
       const rObj = rc as Record<string, unknown>;
       setMrEnableReduce(true);
-      const rType = rObj.executor_type === 'http' ? 'http' : 'shell';
-      setMrReduceType(rType);
-      const rExec =
-        rObj.executor_config && typeof rObj.executor_config === 'object'
-          ? (rObj.executor_config as Record<string, unknown>)
-          : rObj;
-      setMrReduceCommand(typeof rExec.command === 'string' ? rExec.command : '/bin/sh');
-      setMrReduceArgs(Array.isArray(rExec.args) ? rExec.args.map(String).join('\n') : '');
-      setMrReduceUrl(typeof rExec.url === 'string' ? rExec.url : '');
+      setMrReduceCommand(typeof rObj.command === 'string' ? rObj.command : '/bin/sh');
+      setMrReduceArgs(Array.isArray(rObj.args) ? rObj.args.map(String).join('\n') : '');
+      setMrReduceUrl(typeof rObj.url === 'string' ? rObj.url : '');
+      setMrReduceHandler(typeof rObj.handler === 'string' ? rObj.handler : '');
     } else {
       setMrEnableReduce(false);
-      setMrReduceType('shell');
       setMrReduceCommand('/bin/sh');
       setMrReduceArgs('-c\ncat');
       setMrReduceUrl('');
+      setMrReduceHandler('');
     }
   };
 
@@ -254,22 +249,19 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
         out.max_subtasks = parsedMax;
       }
       if (mrEnableReduce) {
-        if (mrReduceType === 'http') {
+        if (executorType === 'http') {
           if (!mrReduceUrl.trim()) throw new Error('Reduce HTTP URL is required.');
-          out.reduce_config = {
-            executor_type: 'http',
-            executor_config: { method: 'POST', url: mrReduceUrl.trim() },
-          };
+          out.reduce_config = { method: 'POST', url: mrReduceUrl.trim() };
+        } else if (executorType === 'sdk') {
+          if (!mrReduceHandler.trim()) throw new Error('Reduce SDK handler name is required.');
+          out.reduce_config = { handler: mrReduceHandler.trim() };
         } else {
           if (!mrReduceCommand.trim()) throw new Error('Reduce shell command is required.');
           const args = mrReduceArgs
             .split('\n')
             .map((line) => line.replace(/\r$/, ''))
             .filter((line) => line.length > 0);
-          out.reduce_config = {
-            executor_type: 'shell',
-            executor_config: { command: mrReduceCommand.trim(), args },
-          };
+          out.reduce_config = { command: mrReduceCommand.trim(), args };
         }
       }
       return out;
@@ -1031,51 +1023,50 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                       <span>Enable Reduce step</span>
                     </label>
                     {mrEnableReduce ? (
-                      <>
+                      executorType === 'http' ? (
                         <label className="field">
-                          <span>Reduce Executor</span>
-                          <select
-                            value={mrReduceType}
-                            onChange={(ev) => setMrReduceType(ev.target.value as 'shell' | 'http')}
-                          >
-                            <option value="shell">shell</option>
-                            <option value="http">http</option>
-                          </select>
+                          <span>URL</span>
+                          <input
+                            type="url"
+                            className="mono"
+                            placeholder="https://api.example.com/reduce"
+                            value={mrReduceUrl}
+                            onChange={(ev) => setMrReduceUrl(ev.target.value)}
+                          />
                         </label>
-                        {mrReduceType === 'http' ? (
+                      ) : executorType === 'sdk' ? (
+                        <label className="field">
+                          <span>SDK Handler Name</span>
+                          <input
+                            type="text"
+                            className="mono"
+                            placeholder="reduce_orders"
+                            value={mrReduceHandler}
+                            onChange={(ev) => setMrReduceHandler(ev.target.value)}
+                          />
+                        </label>
+                      ) : (
+                        <>
                           <label className="field">
-                            <span>URL</span>
+                            <span>Command</span>
                             <input
-                              type="url"
+                              type="text"
                               className="mono"
-                              placeholder="https://api.example.com/reduce"
-                              value={mrReduceUrl}
-                              onChange={(ev) => setMrReduceUrl(ev.target.value)}
+                              value={mrReduceCommand}
+                              onChange={(ev) => setMrReduceCommand(ev.target.value)}
                             />
                           </label>
-                        ) : (
-                          <>
-                            <label className="field">
-                              <span>Command</span>
-                              <input
-                                type="text"
-                                className="mono"
-                                value={mrReduceCommand}
-                                onChange={(ev) => setMrReduceCommand(ev.target.value)}
-                              />
-                            </label>
-                            <label className="field">
-                              <span>Args (one per line)</span>
-                              <textarea
-                                className="mono"
-                                rows={2}
-                                value={mrReduceArgs}
-                                onChange={(ev) => setMrReduceArgs(ev.target.value)}
-                              />
-                            </label>
-                          </>
-                        )}
-                      </>
+                          <label className="field">
+                            <span>Args (one per line)</span>
+                            <textarea
+                              className="mono"
+                              rows={2}
+                              value={mrReduceArgs}
+                              onChange={(ev) => setMrReduceArgs(ev.target.value)}
+                            />
+                          </label>
+                        </>
+                      )
                     ) : (
                       <p className="mr-step-desc">
                         Optional aggregation step after all map subtasks succeed.

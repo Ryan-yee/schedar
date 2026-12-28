@@ -31,6 +31,15 @@ pub(super) async fn claim_ready_tasks_for_worker(
     }
     let executor_strs: Vec<&str> = executors.iter().map(ExecutorType::as_str).collect();
     let mut tx = store.pool().begin().await?;
+    let worker_capabilities: Vec<String> = if executors.contains(&ExecutorType::Sdk) {
+        sqlx::query_scalar::<_, Vec<String>>("SELECT capabilities FROM workers WHERE id = $1")
+            .bind(worker_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Local-worker-aware dispatch claim with FOR UPDATE SKIP LOCKED
     let picked_rows = sqlx::query(
@@ -44,6 +53,12 @@ pub(super) async fn claim_ready_tasks_for_worker(
           AND executor_type = ANY($2::text[])
           AND target_tags <@ $3::text[]
           AND (pinned_worker_id IS NULL OR pinned_worker_id = $4)
+          AND (
+            executor_type <> 'sdk'
+            OR COALESCE(BTRIM(executor_config->>'handler'), '') = ''
+            OR ('handler:' || BTRIM(executor_config->>'handler')) = ANY($6::text[])
+            OR 'handler:*' = ANY($6::text[])
+          )
         ORDER BY priority DESC, ready_at ASC
         LIMIT $5
         FOR UPDATE SKIP LOCKED
@@ -54,6 +69,7 @@ pub(super) async fn claim_ready_tasks_for_worker(
     .bind(tags)
     .bind(worker_id)
     .bind(limit)
+    .bind(&worker_capabilities)
     .fetch_all(&mut *tx)
     .await?;
 

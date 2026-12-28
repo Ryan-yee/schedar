@@ -8,7 +8,9 @@ use schedar_proto::v1;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::executors::{execute_task, ExecutionResult, ExecutorContext, SpawnSubtasksClient};
+use crate::executors::{
+    execute_task_with_sdk, ExecutionResult, ExecutorContext, ProgressReporter, SpawnSubtasksClient,
+};
 use crate::log_buffer::{AttemptLogHandle, LogBufferConfig, SecretRedactor};
 use crate::markers::extract_subtasks_from_output;
 
@@ -105,6 +107,7 @@ impl WorkerAgent {
         let pending_spawns = self.pending_spawns.clone();
         let tasks_changed = self.tasks_changed.clone();
         let max_log_bytes = self.config.max_log_bytes_per_attempt;
+        let sdk_dispatcher = self.sdk_dispatcher.clone();
 
         let task_role_enum = v1::TaskRole::try_from(task.task_role)
             .ok()
@@ -141,6 +144,12 @@ impl WorkerAgent {
                 pending_spawns,
             );
 
+            let progress_reporter = ProgressReporter::new(
+                task_instance_id.clone(),
+                attempt_id.clone(),
+                control_tx_task.clone(),
+            );
+
             let ctx = ExecutorContext {
                 task_instance_id: task.task_instance_id,
                 execution_id: task.execution_id,
@@ -160,10 +169,11 @@ impl WorkerAgent {
                 cancel_token,
                 cancel_grace_period_ms,
                 spawn_client: Some(spawn_client.clone()),
+                progress_reporter: Some(progress_reporter),
                 log_handle: log_handle.clone(),
             };
 
-            let mut result = execute_task(executor_type, ctx).await;
+            let mut result = execute_task_with_sdk(executor_type, ctx, sdk_dispatcher).await;
 
             // Allow HTTP/gRPC/Shell map_root tasks to spawn subtasks declaratively via output JSON.
             if task_role_enum == TaskRole::MapRoot

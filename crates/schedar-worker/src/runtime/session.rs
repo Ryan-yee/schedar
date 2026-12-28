@@ -89,6 +89,13 @@ impl WorkerAgent {
                         SHUTDOWN_FLUSH_TIMEOUT,
                     )
                     .await;
+                    // Half-close outbound stream and wait for the server to finish processing
+                    // flushed terminal frames before dropping `inbound` (avoiding HTTP/2 RST_STREAM).
+                    drop(wire_tx);
+                    let _ = tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, async {
+                        while let Ok(Some(_)) = inbound.message().await {}
+                    })
+                    .await;
                     return Ok(SessionOutcome::ShutdownComplete);
                 }
                 self.cancel_if_drain_expired(drain_state);
