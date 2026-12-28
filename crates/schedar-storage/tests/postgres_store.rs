@@ -1121,4 +1121,14 @@ async fn pg_v03_s2_rerun_backfill_progress_triggers_and_gc() {
         .await
         .unwrap();
     assert_eq!(gc.deleted_executions, 1);
+    assert!(store.get_execution(exec.id).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .get_execution(rerun.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_execution_id,
+        None
+    );
 }

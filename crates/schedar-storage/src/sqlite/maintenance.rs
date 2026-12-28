@@ -373,6 +373,23 @@ pub(super) async fn purge_expired_history(
     .await?
     .rows_affected();
 
+    sqlx::query(
+        r#"
+        UPDATE executions
+        SET parent_execution_id = NULL
+        WHERE parent_execution_id IN (
+            SELECT id FROM executions
+            WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'skipped')
+              AND COALESCE(finished_at, updated_at) < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+
     let del_execs = sqlx::query(
         r#"
         DELETE FROM executions
