@@ -78,3 +78,9 @@ export function toDatetimeLocalValue(iso: string | null | undefined): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+
+export function fromDatetimeLocalValue(localVal: string | null | undefined): string | null {
+  if (!localVal || !localVal.trim()) return null;
+  const d = new Date(localVal);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}

@@ -35,4 +35,8 @@ impl SchedulerBridge for SchedulerHandleBridge {
     fn is_ready(&self) -> bool {
         self.0.is_ready()
     }
+
+    async fn set_worker_draining(&self, worker_id: Uuid, draining: bool) {
+        self.0.set_worker_draining(worker_id, draining).await;
+    }
 }

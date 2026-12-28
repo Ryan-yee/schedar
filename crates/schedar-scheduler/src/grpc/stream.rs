@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::grpc::auth::validate_bearer_token;
 use crate::grpc::handlers::{
     handle_dispatch_ack, handle_drain, handle_heartbeat, handle_log_batch, handle_register,
-    handle_spawn_subtasks, handle_task_completed, handle_task_started,
+    handle_spawn_subtasks, handle_task_completed, handle_task_progress, handle_task_started,
 };
 use crate::grpc::{GrpcConfig, WorkerGrpcService};
 use crate::hub::ControlHub;
@@ -131,14 +131,7 @@ pub(crate) async fn dispatch_worker_message(
         }
         v1::worker_message::Payload::TaskProgress(progress) => {
             if let Some(worker_id) = *registered_worker_id {
-                tracing::debug!(
-                    worker_id = %worker_id,
-                    attempt_id = %progress.attempt_id,
-                    task_instance_id = %progress.task_instance_id,
-                    percent = progress.percent,
-                    message = %progress.message,
-                    "task progress"
-                );
+                handle_task_progress(storage, worker_id, progress).await;
             } else {
                 tracing::warn!("ignoring TaskProgress from unregistered worker stream");
             }

@@ -7,14 +7,14 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    compute_retry_ready_at, ExecutionStatus, ExecutorType, Job, TaskAttemptStatus, TaskInstance,
-    TaskInstanceStatus,
+    compute_retry_ready_at, validate_dag, ExecutionStatus, ExecutorType, Job, TaskAttemptStatus,
+    TaskInstance, TaskInstanceStatus, Workflow,
 };
 use sqlx::migrate::{Migration, MigrationSource, MigrationType, Migrator};
 use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{CreateJob, UpdateJob};
+use crate::traits::{CreateJob, CreateWorkflow, UpdateJob, UpdateWorkflow};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EmbeddedMigrations {
@@ -318,4 +318,113 @@ pub(crate) fn apply_update_job(job: &mut Job, req: UpdateJob) -> StorageResult<(
 
 pub(crate) fn tags_match(required: &[String], worker_tags: &[String]) -> bool {
     required.iter().all(|req| worker_tags.contains(req))
+}
+
+/// Merges override JSON keys onto a base JSON object (falling back to `override_val` if either
+/// side is not an object).
+pub(crate) fn merge_json_params(
+    base: &serde_json::Value,
+    override_val: &serde_json::Value,
+) -> serde_json::Value {
+    match (base, override_val) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+            let mut merged = b.clone();
+            for (k, v) in o {
+                merged.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(merged)
+        }
+        (_, serde_json::Value::Null) => base.clone(),
+        (_, other) => other.clone(),
+    }
+}
+
+pub(crate) fn validate_create_workflow(req: &CreateWorkflow) -> StorageResult<()> {
+    if req.name.trim().is_empty() {
+        return Err(StorageError::InvalidArgument(
+            "workflow name cannot be empty".to_string(),
+        ));
+    }
+    if req.misfire_grace_ms < 0 {
+        return Err(StorageError::InvalidArgument(
+            "misfire_grace_ms must be >= 0".to_string(),
+        ));
+    }
+    if req.max_misfire_catchup < 1 {
+        return Err(StorageError::InvalidArgument(
+            "max_misfire_catchup must be >= 1".to_string(),
+        ));
+    }
+    validate_dag(&req.dag).map_err(|e| StorageError::InvalidArgument(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn apply_update_workflow(wf: &mut Workflow, req: &UpdateWorkflow) -> StorageResult<()> {
+    if let Some(ref v) = req.description {
+        wf.description = v.clone();
+    }
+    if let Some(v) = req.enabled {
+        wf.enabled = v;
+    }
+    if let Some(v) = req.schedule_kind {
+        wf.schedule_kind = v;
+    }
+    if let Some(ref v) = req.cron_expr {
+        wf.cron_expr = v.clone();
+    }
+    if let Some(ref v) = req.timezone {
+        wf.timezone = v.clone();
+    }
+    if let Some(v) = req.run_at {
+        wf.run_at = v;
+    }
+    if let Some(v) = req.next_fire_at {
+        wf.next_fire_at = v;
+    }
+    if let Some(v) = req.misfire_policy {
+        wf.misfire_policy = v;
+    }
+    if let Some(v) = req.misfire_grace_ms {
+        wf.misfire_grace_ms = v;
+    }
+    if let Some(v) = req.max_misfire_catchup {
+        wf.max_misfire_catchup = v;
+    }
+    if let Some(v) = req.concurrency_policy {
+        wf.concurrency_policy = v;
+    }
+    if wf.misfire_grace_ms < 0 || wf.max_misfire_catchup < 1 {
+        return Err(StorageError::InvalidArgument(
+            "invalid numeric constraint on workflow update".to_string(),
+        ));
+    }
+    if let Some(ref dag) = req.dag {
+        validate_dag(dag).map_err(|e| StorageError::InvalidArgument(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Checks whether a worker's advertised `capabilities` satisfy a task's executor requirements.
+/// For `ExecutorType::Sdk`, requires `handler:<name>` (or wildcard `handler:*`) when
+/// `executor_config.handler` is a non-empty string.
+pub(crate) fn sdk_capability_matches(
+    executor_type: ExecutorType,
+    executor_config: &serde_json::Value,
+    capabilities: &[String],
+) -> bool {
+    if executor_type != ExecutorType::Sdk {
+        return true;
+    }
+    let Some(handler) = executor_config
+        .get("handler")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let required = format!("handler:{handler}");
+    capabilities
+        .iter()
+        .any(|c| c == &required || c == "handler:*")
 }

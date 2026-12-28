@@ -3,6 +3,9 @@ name = "schedar-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core domain models, DAG validation, cron scheduling, and security primitives for Schedar"
 
 [dependencies]
 base64 = { workspace = true }

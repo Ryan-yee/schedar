@@ -215,3 +215,54 @@ export function IconBell({ size = 15 }: { size?: number }) {
     </svg>
   );
 }
+
+export function IconWorkflow({ size = 15 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} {...STROKE_PROPS}>
+      <rect x="3" y="4" width="6.5" height="5" rx="1.5" />
+      <rect x="14.5" y="4" width="6.5" height="5" rx="1.5" />
+      <rect x="8.75" y="15" width="6.5" height="5" rx="1.5" />
+      <path d="M9.5 6.5h5" />
+      <path d="M6.25 9v2.25a1.5 1.5 0 0 0 1.5 1.5h8.5a1.5 1.5 0 0 0 1.5-1.5V9" />
+      <path d="M12 12.75V15" />
+    </svg>
+  );
+}
+
+export function IconBackfill({ size = 15 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} {...STROKE_PROPS}>
+      <path d="M3.5 12a8.5 8.5 0 1 0 2.5-6.02L3.5 8.5" />
+      <path d="M3.5 3.5v5h5" />
+      <path d="M12 7.5V12l3 2" />
+    </svg>
+  );
+}
+
+export function IconLayout({ size = 15 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} {...STROKE_PROPS}>
+      <rect x="3" y="8" width="5.5" height="8" rx="1.5" />
+      <rect x="15.5" y="3.5" width="5.5" height="6.5" rx="1.5" />
+      <rect x="15.5" y="14" width="5.5" height="6.5" rx="1.5" />
+      <path d="M8.5 12h3.5M12 6.75v10.5M12 6.75h3.5M12 17.25h3.5" />
+    </svg>
+  );
+}
+
+export function IconWebhook({ size = 15 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} {...STROKE_PROPS}>
+      <path d="M10 13a5 5 0 0 0 7.54.54l2.5-2.5a5 5 0 0 0-7.07-7.07l-1.42 1.41" />
+      <path d="M14 11a5 5 0 0 0-7.54-.54l-2.5 2.5a5 5 0 0 0 7.07 7.07l1.41-1.41" />
+    </svg>
+  );
+}
+
+export function IconPlus({ size = 14 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} {...STROKE_PROPS}>
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}

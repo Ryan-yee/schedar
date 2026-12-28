@@ -1,6 +1,7 @@
 //! PostgreSQL backend implementing `Storage` for Schedar v0.1.
 
 mod alerts;
+mod backfills;
 mod dispatch;
 mod events;
 mod executions;
@@ -13,27 +14,33 @@ mod namespaces;
 mod rows;
 mod schedule;
 mod security;
+mod triggers;
 mod workers;
+mod workflows;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
-    AlertChannel, AlertDelivery, ApiKey, AuditLog, ClusterStats, Execution, ExecutorType, Job,
-    Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
-    TaskLogChunk, Worker, WorkerStatus,
+    AlertChannel, AlertDelivery, ApiKey, AuditLog, Backfill, ClusterStats, Execution, ExecutorType,
+    Job, Namespace, SchedulerNode, SecretMetadata, SecretRecord, TaskAttempt, TaskInstance,
+    TaskLogChunk, TriggerKind, WebhookTrigger, Worker, WorkerStatus, Workflow, WorkflowTrigger,
+    WorkflowVersion,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{
-    AlertDeliveryFilter, AuditLogFilter, CancelAffectedTask, ClaimedAlertDelivery, ClaimedJob,
-    CompleteAlertDeliveryRequest, CompleteTaskRequest, CompleteTaskResult, CreateAlertChannel,
-    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
-    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SpawnSubtasksRequest,
-    SpawnSubtasksResult, Storage, StorageEvent, UpdateAlertChannel, UpdateJob,
-    UpsertSchedulerNodeRequest, UpsertSecret,
+    AlertDeliveryFilter, AuditLogFilter, BackfillFilter, CancelAffectedTask, ClaimedAlertDelivery,
+    ClaimedJob, ClaimedWorkflow, CompleteAlertDeliveryRequest, CompleteTaskRequest,
+    CompleteTaskResult, CreateAlertChannel, CreateApiKey, CreateBackfill, CreateJob,
+    CreateNamespace, CreateWebhookTrigger, CreateWorkflow, CreateWorkflowTrigger,
+    DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
+    FireScheduleResult, FireWorkflowScheduleRequest, GcPurgeStats, JobFilter, NewAuditLog,
+    NewLogChunk, PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RerunExecutionRequest,
+    RevokeAttempt, SpawnSubtasksRequest, SpawnSubtasksResult, Storage, StorageEvent,
+    TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
+    UpsertSchedulerNodeRequest, UpsertSecret, WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
 };
 
 #[derive(Clone)]
@@ -409,6 +416,77 @@ impl Storage for PostgresStore {
         mapreduce::spawn_subtasks(self, req).await
     }
 
+    async fn create_workflow(&self, req: CreateWorkflow) -> StorageResult<WorkflowDetail> {
+        workflows::create_workflow(self, req).await
+    }
+
+    async fn get_workflow(&self, workflow_id: Uuid) -> StorageResult<Option<WorkflowDetail>> {
+        workflows::get_workflow(self, workflow_id).await
+    }
+
+    async fn list_workflows(&self, filter: WorkflowFilter) -> StorageResult<Vec<Workflow>> {
+        workflows::list_workflows(self, filter).await
+    }
+
+    async fn list_workflow_versions(
+        &self,
+        workflow_id: Uuid,
+    ) -> StorageResult<Vec<WorkflowVersion>> {
+        workflows::list_workflow_versions(self, workflow_id).await
+    }
+
+    async fn update_workflow(
+        &self,
+        workflow_id: Uuid,
+        req: UpdateWorkflow,
+    ) -> StorageResult<WorkflowDetail> {
+        workflows::update_workflow(self, workflow_id, req).await
+    }
+
+    async fn delete_workflow(&self, workflow_id: Uuid) -> StorageResult<bool> {
+        workflows::delete_workflow(self, workflow_id).await
+    }
+
+    async fn set_workflow_enabled(
+        &self,
+        workflow_id: Uuid,
+        enabled: bool,
+        next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Workflow> {
+        workflows::set_workflow_enabled(self, workflow_id, enabled, next_fire_at).await
+    }
+
+    async fn claim_due_workflows(
+        &self,
+        scheduler_id: &str,
+        prefetch_window_secs: i64,
+        claim_ttl_secs: i64,
+        limit: i64,
+    ) -> StorageResult<Vec<ClaimedWorkflow>> {
+        workflows::claim_due_workflows(
+            self,
+            scheduler_id,
+            prefetch_window_secs,
+            claim_ttl_secs,
+            limit,
+        )
+        .await
+    }
+
+    async fn fire_workflow_schedule(
+        &self,
+        req: FireWorkflowScheduleRequest,
+    ) -> StorageResult<FireScheduleResult> {
+        workflows::fire_workflow_schedule(self, req).await
+    }
+
+    async fn trigger_workflow_manual(
+        &self,
+        req: TriggerWorkflowRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        workflows::trigger_workflow_manual(self, req).await
+    }
+
     async fn get_task_attempt(&self, attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
         logs::get_task_attempt(self, attempt_id).await
     }
@@ -427,5 +505,120 @@ impl Storage for PostgresStore {
         log_uri: &str,
     ) -> StorageResult<bool> {
         logs::mark_attempt_logs_archived(self, attempt_id, log_uri).await
+    }
+
+    async fn rerun_execution(
+        &self,
+        req: RerunExecutionRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        workflows::rerun_execution(self, req).await
+    }
+
+    async fn update_task_progress(
+        &self,
+        task_instance_id: Uuid,
+        attempt_id: Uuid,
+        percent: i32,
+        message: &str,
+    ) -> StorageResult<bool> {
+        dispatch::update_task_progress(self, task_instance_id, attempt_id, percent, message).await
+    }
+
+    async fn create_backfill(&self, req: CreateBackfill) -> StorageResult<Backfill> {
+        backfills::create_backfill(self, req).await
+    }
+
+    async fn get_backfill(&self, backfill_id: Uuid) -> StorageResult<Option<Backfill>> {
+        backfills::get_backfill(self, backfill_id).await
+    }
+
+    async fn list_backfills(&self, filter: BackfillFilter) -> StorageResult<Vec<Backfill>> {
+        backfills::list_backfills(self, filter).await
+    }
+
+    async fn cancel_backfill(&self, backfill_id: Uuid) -> StorageResult<Option<Backfill>> {
+        backfills::cancel_backfill(self, backfill_id).await
+    }
+
+    async fn advance_active_backfills(&self, limit: i64) -> StorageResult<usize> {
+        backfills::advance_active_backfills(self, limit).await
+    }
+
+    async fn create_webhook_trigger(
+        &self,
+        req: CreateWebhookTrigger,
+    ) -> StorageResult<WebhookTrigger> {
+        triggers::create_webhook_trigger(self, req).await
+    }
+
+    async fn list_webhook_triggers(
+        &self,
+        namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<WebhookTrigger>> {
+        triggers::list_webhook_triggers(self, namespace_id).await
+    }
+
+    async fn delete_webhook_trigger(&self, trigger_id: Uuid) -> StorageResult<bool> {
+        triggers::delete_webhook_trigger(self, trigger_id).await
+    }
+
+    async fn lookup_webhook_trigger_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> StorageResult<Option<WebhookTriggerRecord>> {
+        triggers::lookup_webhook_trigger_by_hash(self, token_hash).await
+    }
+
+    async fn trigger_job_with_kind(
+        &self,
+        job_id: Uuid,
+        trigger_kind: TriggerKind,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        schedule::trigger_job_with_kind(self, job_id, trigger_kind, params_json, traceparent).await
+    }
+
+    async fn trigger_workflow_with_kind(
+        &self,
+        workflow_id: Uuid,
+        trigger_kind: TriggerKind,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        workflows::trigger_workflow_with_kind(
+            self,
+            workflow_id,
+            trigger_kind,
+            params_json,
+            traceparent,
+        )
+        .await
+    }
+
+    async fn create_workflow_trigger(
+        &self,
+        req: CreateWorkflowTrigger,
+    ) -> StorageResult<WorkflowTrigger> {
+        triggers::create_workflow_trigger(self, req).await
+    }
+
+    async fn list_workflow_triggers(
+        &self,
+        namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<WorkflowTrigger>> {
+        triggers::list_workflow_triggers(self, namespace_id).await
+    }
+
+    async fn delete_workflow_trigger(&self, trigger_id: Uuid) -> StorageResult<bool> {
+        triggers::delete_workflow_trigger(self, trigger_id).await
+    }
+
+    async fn purge_expired_history(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_size: i64,
+    ) -> StorageResult<GcPurgeStats> {
+        maintenance::purge_expired_history(self, cutoff, batch_size).await
     }
 }

@@ -33,6 +33,9 @@ pub struct SchedulerConfig {
     pub scheduler_heartbeat_interval: Duration,
     pub go_away_reconnect_delay_ms: u32,
     pub alert_poll_interval: Duration,
+    pub backfill_poll_interval: Duration,
+    pub retention_days: u32,
+    pub gc_interval: Duration,
 }
 
 impl Default for SchedulerConfig {
@@ -60,6 +63,9 @@ impl Default for SchedulerConfig {
             scheduler_heartbeat_interval: Duration::from_secs(10),
             go_away_reconnect_delay_ms: 1_000,
             alert_poll_interval: Duration::from_secs(1),
+            backfill_poll_interval: Duration::from_secs(1),
+            retention_days: 0,
+            gc_interval: Duration::from_secs(3600),
         }
     }
 }

@@ -29,6 +29,9 @@ pub trait SchedulerBridge: Send + Sync + 'static {
 
     /// Returns whether the scheduler runtime is ready to accept traffic.
     fn is_ready(&self) -> bool;
+
+    /// Marks whether a locally connected worker is draining.
+    async fn set_worker_draining(&self, _worker_id: Uuid, _draining: bool) {}
 }
 
 /// No-op bridge useful for unit tests and read-only HTTP server modes.

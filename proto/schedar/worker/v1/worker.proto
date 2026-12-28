@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package schedar.worker.v1;
 
-option go_package = "github.com/schedar-io/schedar/proto/schedar/worker/v1;workerv1";
+option go_package = "schedar.dev/sdk/go/proto/workerv1;workerv1";
 
 service WorkerService {
   // Persistent bidirectional stream multiplexing registration, heartbeats, dispatch, logs, cancellation, and dynamic subtasks.

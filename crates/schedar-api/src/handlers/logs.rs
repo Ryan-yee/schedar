@@ -172,6 +172,17 @@ pub async fn stream_attempt_logs(
 
     backfill_chunks(&mut initial).await;
 
+    if let Ok(Some(attempt)) = state.storage.get_task_attempt(id).await {
+        if attempt.status.is_terminal() {
+            // Re-run backfill in case the final chunks landed right as the attempt finished.
+            backfill_chunks(&mut initial).await;
+            initial.finished = true;
+            initial
+                .pending
+                .push_back(make_done_event(attempt.status.as_str().to_string()));
+        }
+    }
+
     let stream = futures::stream::unfold(initial, |mut st| async move {
         if let Some(ev) = st.pending.pop_front() {
             return Some((Ok(ev), st));

@@ -91,6 +91,17 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
   const [k8sCommand, setK8sCommand] = useState('');
   const [k8sApiServer, setK8sApiServer] = useState('');
 
+  // SDK fields
+  const [sdkHandler, setSdkHandler] = useState('');
+
+  // MapReduce guide fields
+  const [mrMaxSubtasks, setMrMaxSubtasks] = useState('');
+  const [mrEnableReduce, setMrEnableReduce] = useState(false);
+  const [mrReduceCommand, setMrReduceCommand] = useState('/bin/sh');
+  const [mrReduceArgs, setMrReduceArgs] = useState('-c\ncat');
+  const [mrReduceUrl, setMrReduceUrl] = useState('');
+  const [mrReduceHandler, setMrReduceHandler] = useState('');
+
   // Limits
   const [timeoutMs, setTimeoutMs] = useState('300000');
   const [maxAttempts, setMaxAttempts] = useState('1');
@@ -127,11 +138,34 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
       setK8sImage(typeof cfg.image === 'string' ? cfg.image : '');
       setK8sCommand(Array.isArray(cfg.command) ? cfg.command.map(String).join('\n') : '');
       setK8sApiServer(typeof cfg.api_server === 'string' ? cfg.api_server : '');
+    } else if (type === 'sdk') {
+      setSdkHandler(typeof cfg.handler === 'string' ? cfg.handler : '');
     } else {
       setShellCommand(typeof cfg.command === 'string' ? cfg.command : '');
       setShellArgs(Array.isArray(cfg.args) ? cfg.args.map(String).join('\n') : '');
       setShellWorkingDir(typeof cfg.working_dir === 'string' ? cfg.working_dir : '');
       setShellEnv(cfg.env ? JSON.stringify(cfg.env, null, 2) : '');
+    }
+
+    setMrMaxSubtasks(
+      typeof cfg.max_subtasks === 'number' && Number.isFinite(cfg.max_subtasks)
+        ? String(cfg.max_subtasks)
+        : ''
+    );
+    const rc = cfg.reduce_config;
+    if (rc && typeof rc === 'object' && !Array.isArray(rc)) {
+      const rObj = rc as Record<string, unknown>;
+      setMrEnableReduce(true);
+      setMrReduceCommand(typeof rObj.command === 'string' ? rObj.command : '/bin/sh');
+      setMrReduceArgs(Array.isArray(rObj.args) ? rObj.args.map(String).join('\n') : '');
+      setMrReduceUrl(typeof rObj.url === 'string' ? rObj.url : '');
+      setMrReduceHandler(typeof rObj.handler === 'string' ? rObj.handler : '');
+    } else {
+      setMrEnableReduce(false);
+      setMrReduceCommand('/bin/sh');
+      setMrReduceArgs('-c\ncat');
+      setMrReduceUrl('');
+      setMrReduceHandler('');
     }
   };
 
@@ -154,7 +188,8 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
       job?.executor_type === 'http' ||
       job?.executor_type === 'grpc' ||
       job?.executor_type === 'docker' ||
-      job?.executor_type === 'k8s_job'
+      job?.executor_type === 'k8s_job' ||
+      job?.executor_type === 'sdk'
         ? job.executor_type
         : 'shell';
     setExecutorType(execType);
@@ -199,12 +234,45 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
     setK8sImage('');
     setK8sCommand('');
     setK8sApiServer('');
+    setSdkHandler('');
     populateExecutorFields(execType, cfg);
   }, [open, job]);
 
   if (!open) return null;
 
   const buildStructuredConfig = (): Record<string, unknown> => {
+    const attachMapReduce = (cfg: Record<string, unknown>): Record<string, unknown> => {
+      if (dispatchMode !== 'map_reduce') return cfg;
+      const out = { ...cfg };
+      const parsedMax = Number.parseInt(mrMaxSubtasks, 10);
+      if (Number.isFinite(parsedMax) && parsedMax > 0) {
+        out.max_subtasks = parsedMax;
+      }
+      if (mrEnableReduce) {
+        if (executorType === 'http') {
+          if (!mrReduceUrl.trim()) throw new Error('Reduce HTTP URL is required.');
+          out.reduce_config = { method: 'POST', url: mrReduceUrl.trim() };
+        } else if (executorType === 'sdk') {
+          if (!mrReduceHandler.trim()) throw new Error('Reduce SDK handler name is required.');
+          out.reduce_config = { handler: mrReduceHandler.trim() };
+        } else {
+          if (!mrReduceCommand.trim()) throw new Error('Reduce shell command is required.');
+          const args = mrReduceArgs
+            .split('\n')
+            .map((line) => line.replace(/\r$/, ''))
+            .filter((line) => line.length > 0);
+          out.reduce_config = { command: mrReduceCommand.trim(), args };
+        }
+      }
+      return out;
+    };
+
+    if (executorType === 'sdk') {
+      const handler = sdkHandler.trim();
+      if (!handler) throw new Error('SDK handler name is required.');
+      return attachMapReduce({ handler });
+    }
+
     if (executorType === 'http') {
       const url = httpUrl.trim();
       if (!url) throw new Error('HTTP URL is required.');
@@ -219,7 +287,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
           cfg.body = bodyRaw;
         }
       }
-      return cfg;
+      return attachMapReduce(cfg);
     }
 
     if (executorType === 'grpc') {
@@ -236,7 +304,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
       if (payloadRaw) {
         cfg.payload = grpcCodec === 'raw_base64' ? payloadRaw : parseJsonObject(payloadRaw, 'gRPC payload');
       }
-      return cfg;
+      return attachMapReduce(cfg);
     }
 
     if (executorType === 'docker') {
@@ -249,7 +317,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
         .filter((line) => line.length > 0);
       if (command.length > 0) cfg.command = command;
       if (dockerNetwork.trim()) cfg.network = dockerNetwork.trim();
-      return cfg;
+      return attachMapReduce(cfg);
     }
 
     if (executorType === 'k8s_job') {
@@ -265,7 +333,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
         .filter((line) => line.length > 0);
       if (command.length > 0) cfg.command = command;
       if (k8sApiServer.trim()) cfg.api_server = k8sApiServer.trim();
-      return cfg;
+      return attachMapReduce(cfg);
     }
 
     const command = shellCommand.trim();
@@ -278,7 +346,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
     if (shellWorkingDir.trim()) cfg.working_dir = shellWorkingDir.trim();
     const env = parseJsonObject(shellEnv, 'Shell env');
     if (Object.keys(env).length > 0) cfg.env = env;
-    return cfg;
+    return attachMapReduce(cfg);
   };
 
   const handleToggleRawMode = (checked: boolean) => {
@@ -566,6 +634,7 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                   <option value="grpc">grpc</option>
                   <option value="docker">docker</option>
                   <option value="k8s_job">k8s_job</option>
+                  <option value="sdk">sdk</option>
                 </select>
               </label>
               <label className="field">
@@ -591,7 +660,20 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                     onChange={(ev) => setShardTotal(ev.target.value)}
                   />
                 </label>
-              ) : (
+              ) : executorType === 'sdk' ? (
+              <label className="field">
+                <span>
+                  SDK Handler Name <em>*</em>
+                </span>
+                <input
+                  type="text"
+                  className="mono"
+                  placeholder="process_order"
+                  value={sdkHandler}
+                  onChange={(ev) => setSdkHandler(ev.target.value)}
+                />
+              </label>
+            ) : (
                 <label className="field">
                   <span>Target Group</span>
                   <input
@@ -839,6 +921,19 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                   />
                 </label>
               </>
+            ) : executorType === 'sdk' ? (
+              <label className="field">
+                <span>
+                  SDK Handler Name <em>*</em>
+                </span>
+                <input
+                  type="text"
+                  className="mono"
+                  placeholder="process_order"
+                  value={sdkHandler}
+                  onChange={(ev) => setSdkHandler(ev.target.value)}
+                />
+              </label>
             ) : (
               <>
                 <div className="form-grid form-grid-http">
@@ -889,6 +984,102 @@ export function JobModal({ open, namespace, job, onSave, onClose }: JobModalProp
                 </div>
               </>
             )}
+
+            {!rawMode && dispatchMode === 'map_reduce' ? (
+              <div className="mr-wizard-wrap">
+                <div className="mr-wizard-grid">
+                  <div className="mr-step-card">
+                    <div className="mr-step-title">1. Split (map_root)</div>
+                    <p className="mr-step-desc">
+                      The executor above runs first and outputs a JSON object containing a{' '}
+                      <code className="mono">map_items</code> array (one payload per subtask).
+                    </p>
+                  </div>
+                  <div className="mr-step-card">
+                    <div className="mr-step-title">2. Map (map_subtask)</div>
+                    <p className="mr-step-desc">
+                      Workers fan out one subtask per item in parallel.
+                    </p>
+                    <label className="field" style={{ marginTop: 6 }}>
+                      <span>Max Subtasks (optional)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        placeholder="Default"
+                        value={mrMaxSubtasks}
+                        onChange={(ev) => setMrMaxSubtasks(ev.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="mr-step-card">
+                    <div className="mr-step-title">3. Reduce (reduce_config)</div>
+                    <label className="inline-check" style={{ marginBottom: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={mrEnableReduce}
+                        onChange={(ev) => setMrEnableReduce(ev.target.checked)}
+                      />
+                      <span>Enable Reduce step</span>
+                    </label>
+                    {mrEnableReduce ? (
+                      executorType === 'http' ? (
+                        <label className="field">
+                          <span>URL</span>
+                          <input
+                            type="url"
+                            className="mono"
+                            placeholder="https://api.example.com/reduce"
+                            value={mrReduceUrl}
+                            onChange={(ev) => setMrReduceUrl(ev.target.value)}
+                          />
+                        </label>
+                      ) : executorType === 'sdk' ? (
+                        <label className="field">
+                          <span>SDK Handler Name</span>
+                          <input
+                            type="text"
+                            className="mono"
+                            placeholder="reduce_orders"
+                            value={mrReduceHandler}
+                            onChange={(ev) => setMrReduceHandler(ev.target.value)}
+                          />
+                        </label>
+                      ) : (
+                        <>
+                          <label className="field">
+                            <span>Command</span>
+                            <input
+                              type="text"
+                              className="mono"
+                              value={mrReduceCommand}
+                              onChange={(ev) => setMrReduceCommand(ev.target.value)}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>Args (one per line)</span>
+                            <textarea
+                              className="mono"
+                              rows={2}
+                              value={mrReduceArgs}
+                              onChange={(ev) => setMrReduceArgs(ev.target.value)}
+                            />
+                          </label>
+                        </>
+                      )
+                    ) : (
+                      <p className="mr-step-desc">
+                        Optional aggregation step after all map subtasks succeed.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="hint-text" style={{ marginTop: 6 }}>
+                  Need multi-stage branching or visual DAG editing? Create a Workflow with a{' '}
+                  <code className="mono">dynamic_map</code> node.
+                </div>
+              </div>
+            ) : null}
 
             <div className="form-section-title">Execution Limits &amp; Retries</div>
             <div className="form-grid form-grid-3">

@@ -3,10 +3,14 @@ name = "schedar-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Worker runtime, executors, log redaction, and gRPC session agent for Schedar"
 
 [dependencies]
 schedar-core = { workspace = true }
 schedar-proto = { workspace = true }
+async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }

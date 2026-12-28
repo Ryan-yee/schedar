@@ -2,14 +2,14 @@
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use schedar_core::{Execution, DEFAULT_NAMESPACE};
-use schedar_storage::ExecutionFilter;
+use schedar_core::{generate_traceparent, Execution, DEFAULT_NAMESPACE};
+use schedar_storage::{ExecutionFilter, RerunExecutionRequest};
 use uuid::Uuid;
 
 use crate::auth::{record_audit, RequireOperator, RequireViewer};
 use crate::dto::{
     CancelExecutionResponse, ExecutionDetailResponse, ExecutionListResponse, ListExecutionsQuery,
-    ListResponse,
+    ListResponse, RerunExecutionApiRequest,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -115,4 +115,50 @@ pub async fn cancel_execution(
     )
     .await;
     Ok(Json(CancelExecutionResponse { execution }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/executions/{id}/rerun",
+    tag = "executions",
+    params(("id" = Uuid, Path, description = "Original execution ID")),
+    request_body = RerunExecutionApiRequest,
+    responses(
+        (status = 201, description = "Rerun execution created", body = Execution),
+        (status = 404, description = "Execution not found"),
+        (status = 409, description = "Execution is not terminal")
+    )
+)]
+pub async fn rerun_execution(
+    State(state): State<AppState>,
+    RequireOperator(principal): RequireOperator,
+    Path(id): Path<Uuid>,
+    axum::Json(req): axum::Json<RerunExecutionApiRequest>,
+) -> ApiResult<(axum::http::StatusCode, Json<Execution>)> {
+    let traceparent = req
+        .traceparent
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(generate_traceparent);
+    let (execution, _tasks) = state
+        .storage
+        .rerun_execution(RerunExecutionRequest {
+            execution_id: id,
+            mode: req.mode,
+            nodes: req.nodes,
+            params_override: req.params_override,
+            traceparent: Some(traceparent),
+        })
+        .await?;
+    state.bridge.notify_task_ready();
+    record_audit(
+        &state,
+        &principal,
+        Some(execution.namespace_id),
+        "execution.rerun",
+        "execution",
+        Some(execution.id.to_string()),
+        serde_json::json!({ "parent_execution_id": id, "mode": req.mode }),
+    )
+    .await;
+    Ok((axum::http::StatusCode::CREATED, Json(execution)))
 }

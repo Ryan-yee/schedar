@@ -27,6 +27,7 @@ pub async fn run(args: StandaloneArgs) -> Result<()> {
             args.log_archive_s3_secret_key,
         ),
         log_archive_after_secs: args.log_archive_after_secs,
+        retention_days: args.retention_days,
         embedded_worker: Some(EmbeddedWorkerConfig {
             worker_key: args.worker_key,
             worker_group: args.worker_group,

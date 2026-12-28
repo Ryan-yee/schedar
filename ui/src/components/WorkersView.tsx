@@ -1,8 +1,17 @@
+import { useState } from 'react';
 import type { Worker } from '../types/api';
 import { formatDateTime, formatRelative, normStatus } from '../utils/format';
 import { StatusBadge } from './StatusBadge';
 
-export function WorkersView({ workers }: { workers: Worker[] }) {
+interface WorkersViewProps {
+  workers: Worker[];
+  onDrainWorker: (workerId: string) => Promise<void>;
+  onResumeWorker: (workerId: string) => Promise<void>;
+}
+
+export function WorkersView({ workers, onDrainWorker, onResumeWorker }: WorkersViewProps) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+
   let online = 0;
   let draining = 0;
   let offline = 0;
@@ -23,6 +32,15 @@ export function WorkersView({ workers }: { workers: Worker[] }) {
       offline++;
     }
   }
+
+  const runAction = async (id: string, fn: (workerId: string) => Promise<void>) => {
+    setBusyId(id);
+    try {
+      await fn(id);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <section className="view active" aria-labelledby="page-title">
@@ -59,12 +77,13 @@ export function WorkersView({ workers }: { workers: Worker[] }) {
                 <th>Slots</th>
                 <th>Status</th>
                 <th>Last Heartbeat</th>
+                <th className="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
               {workers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="empty-cell">
+                  <td colSpan={8} className="empty-cell">
                     No workers registered.
                   </td>
                 </tr>
@@ -74,6 +93,8 @@ export function WorkersView({ workers }: { workers: Worker[] }) {
                   const max = Math.max(0, Number(w.max_slots || 0));
                   const pct = max > 0 ? Math.min(100, (used / max) * 100) : 0;
                   const fillCls = pct >= 100 ? 'full' : pct >= 75 ? 'high' : '';
+                  const st = normStatus(w.status);
+                  const isBusy = busyId === w.id;
                   return (
                     <tr key={w.id}>
                       <td>
@@ -127,6 +148,29 @@ export function WorkersView({ workers }: { workers: Worker[] }) {
                       </td>
                       <td title={formatDateTime(w.last_heartbeat_at)}>
                         {formatRelative(w.last_heartbeat_at)}
+                      </td>
+                      <td className="col-actions">
+                        {st === 'online' ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={isBusy}
+                            onClick={() => void runAction(w.id, onDrainWorker)}
+                          >
+                            {isBusy ? 'Draining…' : 'Drain'}
+                          </button>
+                        ) : st === 'draining' ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={isBusy}
+                            onClick={() => void runAction(w.id, onResumeWorker)}
+                          >
+                            {isBusy ? 'Resuming…' : 'Resume'}
+                          </button>
+                        ) : (
+                          <span className="muted-text">—</span>
+                        )}
                       </td>
                     </tr>
                   );

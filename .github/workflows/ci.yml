@@ -53,6 +53,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check proto copy is in sync
+        run: diff -u proto/schedar/worker/v1/worker.proto crates/schedar-proto/proto/schedar/worker/v1/worker.proto
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -100,3 +103,122 @@ jobs:
         env:
           SCHEDAR_TEST_POSTGRES_URL: postgres://schedar:schedar@127.0.0.1:5432/schedar
         run: cargo test --locked -p schedar-storage --test postgres_store -- --nocapture
+
+  sdk-go:
+    name: SDK — Go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: sdks/go/go.sum
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Run Go SDK unit tests
+        working-directory: sdks/go
+        run: go test -v ./...
+      - name: Run Go conformance suite
+        env:
+          SCHEDAR_REQUIRE_CONFORMANCE: "1"
+          SCHEDAR_ALLOW_NETWORK: "1"
+        run: cargo test --locked -p schedar --test sdk_conformance go_sdk_passes_conformance_suite -- --nocapture
+
+  sdk-python:
+    name: SDK — Python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install protobuf compiler & Python SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          python -m pip install ./sdks/python
+      - name: Run Python SDK unit tests
+        env:
+          PYTHONPATH: sdks/python
+        run: python -m unittest discover -s sdks/python/tests -v
+      - name: Run Python conformance suite
+        env:
+          SCHEDAR_REQUIRE_CONFORMANCE: "1"
+        run: cargo test --locked -p schedar --test sdk_conformance python_sdk_passes_conformance_suite -- --nocapture
+
+  sdk-java:
+    name: SDK — Java 17
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Build & test Java SDK
+        run: gradle -p sdks/java --no-daemon check installDist
+      - name: Run Java conformance suite
+        env:
+          SCHEDAR_REQUIRE_CONFORMANCE: "1"
+          SCHEDAR_JAVA_CONFORMANCE_BIN: ${{ github.workspace }}/sdks/java/build/install/schedar-sdk/bin/schedar-sdk
+        run: cargo test --locked -p schedar --test sdk_conformance java_sdk_passes_conformance_suite -- --nocapture
+
+  sdk-cpp:
+    name: SDK — C++17
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install C++ gRPC & protobuf toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+      - name: Build & test C++ SDK
+        run: |
+          cmake -S sdks/cpp -B sdks/cpp/build
+          cmake --build sdks/cpp/build -j
+          ctest --test-dir sdks/cpp/build --output-on-failure
+      - name: Run C++ conformance suite
+        env:
+          SCHEDAR_REQUIRE_CONFORMANCE: "1"
+          SCHEDAR_CPP_CONFORMANCE_BIN: ${{ github.workspace }}/sdks/cpp/build/schedar_conformance_worker
+        run: cargo test --locked -p schedar --test sdk_conformance cpp_sdk_passes_conformance_suite -- --nocapture
+
+  sdk-csharp:
+    name: SDK — C# / .NET 8
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Test & build C# SDK
+        run: |
+          dotnet test sdks/csharp/tests/Schedar.Sdk.Tests
+          dotnet build sdks/csharp/examples/ConformanceWorker -c Release -o sdks/csharp/out
+      - name: Run C# conformance suite
+        env:
+          SCHEDAR_REQUIRE_CONFORMANCE: "1"
+          SCHEDAR_CSHARP_CONFORMANCE_BIN: ${{ github.workspace }}/sdks/csharp/out/ConformanceWorker
+        run: cargo test --locked -p schedar --test sdk_conformance csharp_sdk_passes_conformance_suite -- --nocapture

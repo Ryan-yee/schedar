@@ -10,4 +10,7 @@ mod tls;
 
 pub use config::{WorkerConfig, WorkerTlsConfig};
 pub use error::WorkerError;
+pub use executors::{
+    ExecutionResult, ExecutorContext, ProgressReporter, SdkTaskDispatcher, SpawnSubtasksClient,
+};
 pub use runtime::{run_worker, WorkerAgent};

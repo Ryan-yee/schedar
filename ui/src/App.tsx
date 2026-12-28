@@ -13,6 +13,7 @@ import { OverviewView } from './components/OverviewView';
 import { SecurityView } from './components/SecurityView';
 import { ToastContainer } from './components/ToastContainer';
 import { WorkersView } from './components/WorkersView';
+import { WorkflowsView } from './components/WorkflowsView';
 import { useTheme } from './hooks/useTheme';
 import { useToasts } from './hooks/useToasts';
 import type {
@@ -23,8 +24,10 @@ import type {
   JobPayload,
   Namespace,
   StatsResponse,
+  TargetKind,
   ViewId,
   Worker,
+  Workflow,
 } from './types/api';
 import { ACTIVE_EXEC_STATUSES, normStatus, shortId } from './utils/format';
 
@@ -34,6 +37,7 @@ const NS_KEY = 'schedar_namespace';
 const VIEW_TITLES: Record<ViewId, string> = {
   overview: 'Overview',
   jobs: 'Jobs',
+  workflows: 'Workflows',
   executions: 'Executions',
   workers: 'Workers',
   alerts: 'Alerts',
@@ -54,8 +58,13 @@ export function App() {
   const [namespaces, setNamespaces] = useState<Namespace[]>([]);
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [workers, setWorkers] = useState<Worker[]>([]);
+  const [backfillDraftTarget, setBackfillDraftTarget] = useState<{
+    targetKind: TargetKind;
+    targetId: string;
+  } | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getStoredToken());
@@ -77,6 +86,12 @@ export function App() {
     return map;
   }, [jobs]);
 
+  const workflowsById = useMemo(() => {
+    const map = new Map<string, Workflow>();
+    for (const wf of workflows) map.set(wf.id, wf);
+    return map;
+  }, [workflows]);
+
   const runningCount = useMemo(
     () => executions.filter((e) => ACTIVE_EXEC_STATUSES.has(normStatus(e.status))).length,
     [executions]
@@ -97,11 +112,12 @@ export function App() {
   const loadAllData = useCallback(
     async (silent = false) => {
       try {
-        const [meRes, nsRes, statsRes, jobsRes, execsRes, workersRes] = await Promise.all([
+        const [meRes, nsRes, statsRes, jobsRes, wfsRes, execsRes, workersRes] = await Promise.all([
           api.authMe(),
           api.namespaces(),
           api.stats(),
           api.listJobs(namespace),
+          api.listWorkflows(namespace),
           api.listExecutions(namespace, 100),
           api.listWorkers(),
         ]);
@@ -110,6 +126,7 @@ export function App() {
         setNamespaces(Array.isArray(nsRes?.items) ? nsRes.items : []);
         setStats(statsRes);
         setJobs(Array.isArray(jobsRes?.items) ? jobsRes.items : []);
+        setWorkflows(Array.isArray(wfsRes?.items) ? wfsRes.items : []);
         setExecutions(Array.isArray(execsRes?.items) ? execsRes.items : []);
         setWorkers(Array.isArray(workersRes?.items) ? workersRes.items : []);
         setConnectionState('ok');
@@ -231,6 +248,26 @@ export function App() {
     }
   };
 
+  const handleDrainWorker = async (workerId: string) => {
+    try {
+      const updated = await api.drainWorker(workerId);
+      toast(`Draining worker "${updated.worker_key}"`, 'info');
+      await loadAllData(true);
+    } catch (err) {
+      toast(`Failed to drain worker: ${(err as Error).message}`, 'error');
+    }
+  };
+
+  const handleResumeWorker = async (workerId: string) => {
+    try {
+      const updated = await api.resumeWorker(workerId);
+      toast(`Resumed worker "${updated.worker_key}"`, 'success');
+      await loadAllData(true);
+    } catch (err) {
+      toast(`Failed to resume worker: ${(err as Error).message}`, 'error');
+    }
+  };
+
   return (
     <>
       <div className="ambient-backdrop" aria-hidden="true" />
@@ -284,6 +321,7 @@ export function App() {
               stats={stats}
               jobs={jobs}
               jobsById={jobsById}
+              workflowsById={workflowsById}
               executions={executions}
               workers={workers}
               onViewAllExecutions={() => selectView('executions')}
@@ -303,16 +341,44 @@ export function App() {
             />
           ) : null}
 
-          {view === 'executions' ? (
-            <ExecutionsView
-              executions={executions}
-              jobsById={jobsById}
-              onInspectExecution={setDrawerExecutionId}
-              onCancelExecution={(id) => void handleCancelExecution(id)}
+          {view === 'workflows' ? (
+            <WorkflowsView
+              namespace={namespace}
+              workflows={workflows}
+              jobs={jobs}
+              onRefresh={() => loadAllData(true)}
+              onOpenExecution={setDrawerExecutionId}
+              onStartBackfill={(workflowId) => {
+                setBackfillDraftTarget({ targetKind: 'workflow', targetId: workflowId });
+                selectView('executions');
+              }}
+              toast={toast}
             />
           ) : null}
 
-          {view === 'workers' ? <WorkersView workers={workers} /> : null}
+          {view === 'executions' ? (
+            <ExecutionsView
+              namespace={namespace}
+              executions={executions}
+              jobs={jobs}
+              workflows={workflows}
+              jobsById={jobsById}
+              workflowsById={workflowsById}
+              backfillDraftTarget={backfillDraftTarget}
+              onClearBackfillDraft={() => setBackfillDraftTarget(null)}
+              onInspectExecution={setDrawerExecutionId}
+              onCancelExecution={(id) => void handleCancelExecution(id)}
+              toast={toast}
+            />
+          ) : null}
+
+          {view === 'workers' ? (
+            <WorkersView
+              workers={workers}
+              onDrainWorker={handleDrainWorker}
+              onResumeWorker={handleResumeWorker}
+            />
+          ) : null}
 
           {view === 'alerts' ? <AlertsView namespace={namespace} toast={toast} /> : null}
 
@@ -350,9 +416,11 @@ export function App() {
       <ExecutionDrawer
         executionId={drawerExecutionId}
         jobsById={jobsById}
+        workflowsById={workflowsById}
         workers={workers}
         onClose={() => setDrawerExecutionId(null)}
         onCancelExecution={handleCancelExecution}
+        onOpenExecution={setDrawerExecutionId}
         onRefreshAll={() => void loadAllData(true)}
         toast={toast}
       />

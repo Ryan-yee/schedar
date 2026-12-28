@@ -35,6 +35,9 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
+libc = { workspace = true }
 reqwest = { workspace = true }
+schedar-sdk = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

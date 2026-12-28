@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schedar-sdk"
+version = "0.3.0"
+description = "Lightweight Python worker SDK for executing Schedar SDK tasks"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Fangpeng Ye", email = "ryanbusiness221@gmail.com" }]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "grpcio>=1.56.0",
+    "protobuf>=4.21.0",
+]
+
+[project.urls]
+Homepage = "https://schedar.dev"
+Repository = "https://github.com/Ryan-yee/schedar"
+Documentation = "https://github.com/Ryan-yee/schedar/blob/main/docs/sdks.md"
+
+[tool.setuptools.packages.find]
+include = ["schedar_sdk*"]

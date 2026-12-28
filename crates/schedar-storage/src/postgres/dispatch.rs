@@ -1,7 +1,7 @@
 //! PostgreSQL task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::{AlertEventKind, ExecutorType, TaskInstanceStatus};
+use schedar_core::{AlertEventKind, ExecutorType, TargetKind, TaskInstanceStatus};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ use super::events::notify_task_ready_tx;
 use super::executions::{recompute_execution_status_tx, recompute_execution_status_with_reduce_tx};
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
-use crate::common::{next_task_status_on_complete, validate_terminal_attempt_status};
+use crate::common::{next_task_status_on_complete, parse_enum, validate_terminal_attempt_status};
 use crate::error::StorageResult;
 use crate::traits::{CompleteTaskRequest, CompleteTaskResult, DispatchedTaskRecord};
 
@@ -31,6 +31,15 @@ pub(super) async fn claim_ready_tasks_for_worker(
     }
     let executor_strs: Vec<&str> = executors.iter().map(ExecutorType::as_str).collect();
     let mut tx = store.pool().begin().await?;
+    let worker_capabilities: Vec<String> = if executors.contains(&ExecutorType::Sdk) {
+        sqlx::query_scalar::<_, Vec<String>>("SELECT capabilities FROM workers WHERE id = $1")
+            .bind(worker_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Local-worker-aware dispatch claim with FOR UPDATE SKIP LOCKED
     let picked_rows = sqlx::query(
@@ -44,6 +53,12 @@ pub(super) async fn claim_ready_tasks_for_worker(
           AND executor_type = ANY($2::text[])
           AND target_tags <@ $3::text[]
           AND (pinned_worker_id IS NULL OR pinned_worker_id = $4)
+          AND (
+            executor_type <> 'sdk'
+            OR COALESCE(BTRIM(executor_config->>'handler'), '') = ''
+            OR ('handler:' || BTRIM(executor_config->>'handler')) = ANY($6::text[])
+            OR 'handler:*' = ANY($6::text[])
+          )
         ORDER BY priority DESC, ready_at ASC
         LIMIT $5
         FOR UPDATE SKIP LOCKED
@@ -54,6 +69,7 @@ pub(super) async fn claim_ready_tasks_for_worker(
     .bind(tags)
     .bind(worker_id)
     .bind(limit)
+    .bind(&worker_capabilities)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -373,20 +389,23 @@ pub(super) async fn complete_task_attempt(
             TaskInstanceStatus::Failed | TaskInstanceStatus::TimedOut
         )
     {
-        if let Some(job_id) = sqlx::query_scalar::<_, Uuid>(
-            "SELECT target_id FROM executions WHERE id = $1 AND target_kind = 'job'",
-        )
-        .bind(task.execution_id)
-        .fetch_optional(&mut *tx)
-        .await?
+        if let Some(exec_meta) =
+            sqlx::query("SELECT target_kind, target_id FROM executions WHERE id = $1")
+                .bind(task.execution_id)
+                .fetch_optional(&mut *tx)
+                .await?
         {
+            let target_kind: TargetKind =
+                parse_enum("executions.target_kind", exec_meta.try_get("target_kind")?)?;
+            let target_id: Uuid = exec_meta.try_get("target_id")?;
             enqueue_alerts_tx(
                 &mut tx,
                 task.namespace_id,
                 AlertEventKind::RetryExhausted,
                 task.execution_id,
                 Some(task.id),
-                job_id,
+                target_kind,
+                target_id,
                 task_status.as_str(),
                 Some(task.attempt_count),
                 Some(task.max_attempts),
@@ -396,12 +415,13 @@ pub(super) async fn complete_task_attempt(
         }
     }
 
-    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
-        &mut tx,
-        task.execution_id,
-        req.error_message.as_deref(),
-    )
-    .await?;
+    let (execution_status, spawned_reduce, activated_tasks) =
+        recompute_execution_status_with_reduce_tx(
+            &mut tx,
+            task.execution_id,
+            req.error_message.as_deref(),
+        )
+        .await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {
@@ -410,5 +430,35 @@ pub(super) async fn complete_task_attempt(
         task_status,
         execution_status,
         spawned_reduce,
+        activated_tasks,
     }))
+}
+
+pub(super) async fn update_task_progress(
+    store: &PostgresStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+    percent: i32,
+    message: &str,
+) -> StorageResult<bool> {
+    let clamped = percent.clamp(0, 100);
+    let trimmed: String = message.chars().take(512).collect();
+    let res = sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET progress_percent = $1,
+            progress_message = $2,
+            updated_at = NOW()
+        WHERE id = $3
+          AND current_attempt_id = $4
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(clamped)
+    .bind(&trimmed)
+    .bind(task_instance_id)
+    .bind(attempt_id)
+    .execute(store.pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
 }

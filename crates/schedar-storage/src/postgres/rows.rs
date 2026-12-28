@@ -2,7 +2,7 @@
 
 use schedar_core::{
     Execution, ExecutorType, Job, Namespace, SchedulerNode, TaskAttempt, TaskInstance,
-    TaskLogChunk, Worker,
+    TaskLogChunk, Worker, Workflow, WorkflowVersion,
 };
 use sqlx::postgres::PgRow;
 use sqlx::Row;
@@ -76,6 +76,7 @@ pub(super) fn row_to_execution(row: &PgRow) -> StorageResult<Execution> {
         target_id: row.try_get("target_id")?,
         workflow_version: row.try_get("workflow_version")?,
         parent_execution_id: row.try_get("parent_execution_id")?,
+        backfill_id: row.try_get("backfill_id")?,
         trigger_kind: parse_enum("executions.trigger_kind", &trigger_kind)?,
         scheduled_time: row.try_get("scheduled_time")?,
         status: parse_enum("executions.status", &status)?,
@@ -130,6 +131,9 @@ pub(super) fn row_to_task_instance(row: &PgRow) -> StorageResult<TaskInstance> {
         output_json: row.try_get("output_json")?,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,
+        progress_percent: row.try_get("progress_percent")?,
+        progress_message: row.try_get("progress_message")?,
+        reused_from_attempt_id: row.try_get("reused_from_attempt_id")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
         created_at: row.try_get("created_at")?,
@@ -212,5 +216,46 @@ pub(super) fn row_to_scheduler_node(row: &PgRow) -> StorageResult<SchedulerNode>
         version: row.try_get("version")?,
         started_at: row.try_get("started_at")?,
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+    })
+}
+
+pub(super) fn row_to_workflow(row: &PgRow) -> StorageResult<Workflow> {
+    let schedule_kind: String = row.try_get("schedule_kind")?;
+    let misfire_policy: String = row.try_get("misfire_policy")?;
+    let concurrency_policy: String = row.try_get("concurrency_policy")?;
+
+    Ok(Workflow {
+        id: row.try_get("id")?,
+        namespace_id: row.try_get("namespace_id")?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        enabled: row.try_get("enabled")?,
+        active_version: row.try_get("active_version")?,
+        schedule_kind: parse_enum("workflows.schedule_kind", &schedule_kind)?,
+        cron_expr: row.try_get("cron_expr")?,
+        timezone: row.try_get("timezone")?,
+        run_at: row.try_get("run_at")?,
+        next_fire_at: row.try_get("next_fire_at")?,
+        misfire_policy: parse_enum("workflows.misfire_policy", &misfire_policy)?,
+        misfire_grace_ms: row.try_get("misfire_grace_ms")?,
+        max_misfire_catchup: row.try_get("max_misfire_catchup")?,
+        concurrency_policy: parse_enum("workflows.concurrency_policy", &concurrency_policy)?,
+        claim_owner: row.try_get("claim_owner")?,
+        claim_until: row.try_get("claim_until")?,
+        last_fired_at: row.try_get("last_fired_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+pub(super) fn row_to_workflow_version(row: &PgRow) -> StorageResult<WorkflowVersion> {
+    Ok(WorkflowVersion {
+        id: row.try_get("id")?,
+        workflow_id: row.try_get("workflow_id")?,
+        version: row.try_get("version")?,
+        dag_json: row.try_get("dag_json")?,
+        checksum: row.try_get("checksum")?,
+        created_by: row.try_get("created_by")?,
+        created_at: row.try_get("created_at")?,
     })
 }

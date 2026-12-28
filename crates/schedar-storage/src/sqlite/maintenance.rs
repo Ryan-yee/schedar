@@ -1,8 +1,9 @@
 //! SQLite lease reaper, retry promoter, scheduler node metadata, and cluster stats.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use schedar_core::{
-    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TaskInstanceStatus,
+    compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TargetKind,
+    TaskInstanceStatus,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -12,9 +13,9 @@ use super::alerts::enqueue_alerts_tx;
 use super::executions::recompute_execution_status_tx;
 use super::rows::{row_to_scheduler_node, row_to_task_instance};
 use super::SqliteStore;
-use crate::common::parse_uuid;
+use crate::common::{parse_enum, parse_uuid};
 use crate::error::StorageResult;
-use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
+use crate::traits::{GcPurgeStats, PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
 
 pub(super) async fn mark_stale_workers_offline(
     store: &SqliteStore,
@@ -155,21 +156,24 @@ pub(super) async fn reap_expired_leases(
             && ti.max_attempts > 1
             && ti.attempt_count >= ti.max_attempts
         {
-            if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
-                "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
-            )
-            .bind(ti.execution_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
+            if let Some(exec_meta) =
+                sqlx::query("SELECT target_kind, target_id FROM executions WHERE id = ?")
+                    .bind(ti.execution_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?
             {
-                let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+                let target_kind: TargetKind =
+                    parse_enum("executions.target_kind", exec_meta.try_get("target_kind")?)?;
+                let target_id =
+                    parse_uuid("executions.target_id", exec_meta.try_get("target_id")?)?;
                 enqueue_alerts_tx(
                     &mut tx,
                     ti.namespace_id,
                     AlertEventKind::RetryExhausted,
                     ti.execution_id,
                     Some(ti.id),
-                    job_id,
+                    target_kind,
+                    target_id,
                     new_status.as_str(),
                     Some(ti.attempt_count),
                     Some(ti.max_attempts),
@@ -341,5 +345,88 @@ pub(super) async fn get_cluster_stats(store: &SqliteStore) -> StorageResult<Clus
         total_worker_slots,
         used_worker_slots,
         online_schedulers,
+    })
+}
+
+pub(super) async fn purge_expired_history(
+    store: &SqliteStore,
+    cutoff: DateTime<Utc>,
+    batch_size: i64,
+) -> StorageResult<GcPurgeStats> {
+    let limit = batch_size.clamp(1, 5000);
+    let cutoff_ms = cutoff.timestamp_millis();
+    let mut tx = store.begin_immediate().await?;
+
+    let del_deliveries = sqlx::query(
+        r#"
+        DELETE FROM alert_deliveries
+        WHERE id IN (
+            SELECT id FROM alert_deliveries
+            WHERE status IN ('succeeded', 'failed') AND updated_at < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    sqlx::query(
+        r#"
+        UPDATE executions
+        SET parent_execution_id = NULL
+        WHERE parent_execution_id IN (
+            SELECT id FROM executions
+            WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'skipped')
+              AND COALESCE(finished_at, updated_at) < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+
+    let del_execs = sqlx::query(
+        r#"
+        DELETE FROM executions
+        WHERE id IN (
+            SELECT id FROM executions
+            WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'skipped')
+              AND COALESCE(finished_at, updated_at) < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let del_audits = sqlx::query(
+        r#"
+        DELETE FROM audit_logs
+        WHERE id IN (
+            SELECT id FROM audit_logs
+            WHERE created_at < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(GcPurgeStats {
+        deleted_executions: del_execs,
+        deleted_alert_deliveries: del_deliveries,
+        deleted_audit_logs: del_audits,
     })
 }

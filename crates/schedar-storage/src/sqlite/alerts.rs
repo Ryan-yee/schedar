@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use schedar_core::{
     compute_retry_ready_at, AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus,
-    AlertEventKind, AlertEventPayload,
+    AlertEventKind, AlertEventPayload, TargetKind,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, Transaction};
@@ -96,7 +96,8 @@ pub(super) async fn enqueue_alerts_tx(
     event_kind: AlertEventKind,
     execution_id: Uuid,
     task_instance_id: Option<Uuid>,
-    job_id: Uuid,
+    target_kind: TargetKind,
+    target_id: Uuid,
     status_str: &str,
     attempt_count: Option<i32>,
     max_attempts: Option<i32>,
@@ -134,18 +135,25 @@ pub(super) async fn enqueue_alerts_tx(
         .await?
         .unwrap_or_else(|| "default".to_string());
 
-    let job_name: String = sqlx::query_scalar("SELECT name FROM jobs WHERE id = ?")
-        .bind(job_id.to_string())
-        .fetch_optional(&mut **tx)
-        .await?
-        .unwrap_or_else(|| job_id.to_string());
+    let target_name: String = match target_kind {
+        TargetKind::Job => sqlx::query_scalar("SELECT name FROM jobs WHERE id = ?")
+            .bind(target_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or_else(|| target_id.to_string()),
+        TargetKind::Workflow => sqlx::query_scalar("SELECT name FROM workflows WHERE id = ?")
+            .bind(target_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or_else(|| target_id.to_string()),
+    };
 
     let occurred_at = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
     let payload = AlertEventPayload {
         event: event_kind,
         namespace: namespace_name,
-        job_id,
-        job_name,
+        job_id: target_id,
+        job_name: target_name,
         execution_id,
         task_instance_id,
         status: status_str.to_string(),

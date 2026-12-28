@@ -248,6 +248,47 @@ pub struct Job {
     pub updated_at: DateTime<Utc>,
 }
 
+/// DAG workflow definition corresponding to the `workflows` table.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Workflow {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub active_version: i32,
+
+    // Schedule configuration
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    // Trigger prefetch claim lease
+    pub claim_owner: Option<String>,
+    pub claim_until: Option<DateTime<Utc>>,
+    pub last_fired_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Immutable version snapshot of a workflow DAG corresponding to `workflow_versions`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowVersion {
+    pub id: Uuid,
+    pub workflow_id: Uuid,
+    pub version: i32,
+    pub dag_json: serde_json::Value,
+    pub checksum: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Unified execution instance for both jobs and workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Execution {
@@ -257,6 +298,8 @@ pub struct Execution {
     pub target_id: Uuid,
     pub workflow_version: Option<i32>,
     pub parent_execution_id: Option<Uuid>,
+    #[serde(default)]
+    pub backfill_id: Option<Uuid>,
     pub trigger_kind: TriggerKind,
     pub scheduled_time: Option<DateTime<Utc>>,
     pub status: ExecutionStatus,
@@ -311,6 +354,12 @@ pub struct TaskInstance {
     pub output_json: Option<serde_json::Value>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub progress_percent: i32,
+    #[serde(default)]
+    pub progress_message: String,
+    #[serde(default)]
+    pub reused_from_attempt_id: Option<Uuid>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -566,6 +615,98 @@ pub struct AlertDelivery {
     pub last_http_status: Option<i32>,
     pub last_error: Option<String>,
     pub delivered_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+string_enum! {
+    /// Execution ordering for backfill slot firing.
+    pub enum BackfillOrder {
+        Asc => "asc",
+        Desc => "desc",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state of a batch `Backfill`.
+    pub enum BackfillStatus {
+        Pending => "pending",
+        Running => "running",
+        Completed => "completed",
+        Canceled => "canceled",
+        Failed => "failed",
+    }
+}
+
+string_enum! {
+    /// Upstream terminal status matcher for a cross-workflow event trigger.
+    pub enum WorkflowTriggerStatus {
+        Succeeded => "succeeded",
+        Failed => "failed",
+        Any => "any",
+    }
+}
+
+string_enum! {
+    /// Selection strategy when rerunning a finished execution.
+    pub enum RerunMode {
+        FromFailed => "from_failed",
+        FromNodes => "from_nodes",
+    }
+}
+
+/// Batch backfill job expanding a cron schedule across a historical time window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Backfill {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub target_kind: TargetKind,
+    pub target_id: Uuid,
+    pub start_time: DateTime<Utc>,
+    pub end_time: DateTime<Utc>,
+    pub order_dir: BackfillOrder,
+    pub max_active_runs: i32,
+    pub reprocess_existing: bool,
+    pub params_override: serde_json::Value,
+    pub status: BackfillStatus,
+    pub total_slots: i32,
+    pub next_slot_index: i32,
+    pub slots: Vec<DateTime<Utc>>,
+    pub completed_slots: i32,
+    pub failed_slots: i32,
+    pub skipped_slots: i32,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Public metadata for an inbound webhook trigger (raw token and signing secret are never returned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WebhookTrigger {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub target_kind: TargetKind,
+    pub target_id: Uuid,
+    pub token_prefix: String,
+    pub has_signing_secret: bool,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Cross-workflow trigger firing a target workflow when a source job/workflow finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowTrigger {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub source_kind: TargetKind,
+    pub source_id: Uuid,
+    pub on_status: WorkflowTriggerStatus,
+    pub target_workflow_id: Uuid,
+    pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

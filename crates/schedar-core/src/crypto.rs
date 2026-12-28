@@ -236,6 +236,37 @@ pub fn hash_token(raw: &str) -> String {
     hex::encode(digest)
 }
 
+/// Generates a new inbound webhook token returning `(raw_token, token_prefix, sha256_hex_hash)`.
+pub fn generate_webhook_token() -> Result<(String, String, String), CoreError> {
+    let rng = SystemRandom::new();
+    let mut random = [0u8; 24];
+    rng.fill(&mut random)
+        .map_err(|_| CoreError::Crypto("failed to generate random webhook token".into()))?;
+    let token = format!("sch_whk_{}", URL_SAFE_NO_PAD.encode(random));
+    let prefix = token.chars().take(16).collect::<String>();
+    let hash = hash_token(&token);
+    Ok((token, prefix, hash))
+}
+
+/// Computes lowercase hex HMAC-SHA256 signature of `payload` under `secret`.
+pub fn sign_hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let tag = ring::hmac::sign(&key, payload);
+    hex::encode(tag.as_ref())
+}
+
+/// Verifies an HMAC-SHA256 hex signature header (accepts optional `sha256=` prefix)
+/// using constant-time comparison.
+pub fn verify_hmac_sha256_hex(secret: &[u8], payload: &[u8], signature_header: &str) -> bool {
+    let provided = signature_header
+        .trim()
+        .strip_prefix("sha256=")
+        .unwrap_or_else(|| signature_header.trim())
+        .to_ascii_lowercase();
+    let expected = sign_hmac_sha256_hex(secret, payload);
+    constant_time_eq(&expected, &provided)
+}
+
 /// Constant-time equality comparison for secrets and bearer tokens.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -314,5 +345,26 @@ mod tests {
         assert!(constant_time_eq(&token, &token));
         assert!(!constant_time_eq(&token, "sk_schedar_other"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn webhook_token_and_hmac_sha256_verification() {
+        let (tok, prefix, hash) = generate_webhook_token().unwrap();
+        assert!(tok.starts_with("sch_whk_"));
+        assert_eq!(prefix.len(), 16);
+        assert_eq!(hash, hash_token(&tok));
+
+        let secret = b"webhook-secret-key";
+        let payload = br#"{"env":"prod"}"#;
+        let sig = sign_hmac_sha256_hex(secret, payload);
+        assert!(verify_hmac_sha256_hex(secret, payload, &sig));
+        assert!(verify_hmac_sha256_hex(
+            secret,
+            payload,
+            &format!("sha256={sig}")
+        ));
+        assert!(!verify_hmac_sha256_hex(secret, br#"{"env":"dev"}"#, &sig));
+        assert!(!verify_hmac_sha256_hex(b"wrong-secret", payload, &sig));
+        assert!(!verify_hmac_sha256_hex(secret, payload, "sha256=deadbeef"));
     }
 }

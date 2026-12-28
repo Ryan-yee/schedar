@@ -7,10 +7,12 @@ use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
 use super::mapreduce::maybe_spawn_reduce_tx;
+use super::triggers::fire_workflow_triggers_tx;
+use super::workflows::{evaluate_workflow_dag_tx, promote_next_queued_workflow_execution_tx};
 
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
-use crate::common::{compute_execution_status, parse_enum, parse_opt_uuid, parse_uuid};
+use crate::common::{compute_execution_status, parse_enum, parse_json, parse_opt_uuid, parse_uuid};
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{CancelAffectedTask, ExecutionDetail, ExecutionFilter};
 
@@ -20,7 +22,7 @@ pub(super) async fn recompute_execution_status_tx(
     now_ms: i64,
     error_message: Option<&str>,
 ) -> StorageResult<ExecutionStatus> {
-    let (status, _) =
+    let (status, _, _) =
         recompute_execution_status_with_reduce_tx(tx, execution_id, now_ms, error_message).await?;
     Ok(status)
 }
@@ -30,9 +32,9 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
     execution_id: Uuid,
     now_ms: i64,
     error_message: Option<&str>,
-) -> StorageResult<(ExecutionStatus, bool)> {
+) -> StorageResult<(ExecutionStatus, bool, usize)> {
     let exec_row = sqlx::query(
-        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = ?",
+        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message, context_json FROM executions WHERE id = ?",
     )
     .bind(execution_id.to_string())
     .fetch_optional(&mut **tx)
@@ -52,8 +54,19 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
         .try_get::<Option<i64>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+    let ctx_raw: String = exec_row.try_get("context_json")?;
+    let ctx_json = parse_json("executions.context_json", &ctx_raw)?;
 
-    let spawned_reduce = maybe_spawn_reduce_tx(tx, execution_id, cancel_requested, now_ms).await?;
+    let (spawned_reduce, mut activated_tasks) = match target_kind {
+        TargetKind::Job => (
+            maybe_spawn_reduce_tx(tx, execution_id, cancel_requested, now_ms).await?,
+            0usize,
+        ),
+        TargetKind::Workflow => (
+            false,
+            evaluate_workflow_dag_tx(tx, execution_id, cancel_requested, now_ms).await?,
+        ),
+    };
 
     let task_rows = sqlx::query("SELECT status FROM task_instances WHERE execution_id = ?")
         .bind(execution_id.to_string())
@@ -91,36 +104,52 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
         .execute(&mut **tx)
         .await?;
 
-        if target_kind == TargetKind::Job {
-            let alert_event = match new_status {
-                ExecutionStatus::Failed => Some(AlertEventKind::ExecutionFailed),
-                ExecutionStatus::TimedOut => Some(AlertEventKind::ExecutionTimedOut),
-                _ => None,
-            };
-            if let Some(ev) = alert_event {
-                enqueue_alerts_tx(
-                    tx,
-                    namespace_id,
-                    ev,
-                    execution_id,
-                    None,
-                    target_id,
-                    new_status.as_str(),
-                    None,
-                    None,
-                    next_err.as_deref(),
-                    now_ms,
-                )
-                .await?;
-            }
+        let alert_event = match new_status {
+            ExecutionStatus::Failed => Some(AlertEventKind::ExecutionFailed),
+            ExecutionStatus::TimedOut => Some(AlertEventKind::ExecutionTimedOut),
+            _ => None,
+        };
+        if let Some(ev) = alert_event {
+            enqueue_alerts_tx(
+                tx,
+                namespace_id,
+                ev,
+                execution_id,
+                None,
+                target_kind,
+                target_id,
+                new_status.as_str(),
+                None,
+                None,
+                next_err.as_deref(),
+                now_ms,
+            )
+            .await?;
         }
 
-        if new_status.is_terminal() && target_kind == TargetKind::Job {
-            promote_next_queued_execution_tx(tx, target_id, now_ms).await?;
+        if new_status.is_terminal() {
+            match target_kind {
+                TargetKind::Job => {
+                    promote_next_queued_execution_tx(tx, target_id, now_ms).await?;
+                }
+                TargetKind::Workflow => {
+                    promote_next_queued_workflow_execution_tx(tx, target_id, now_ms).await?;
+                }
+            }
+            activated_tasks += fire_workflow_triggers_tx(
+                tx,
+                target_kind,
+                target_id,
+                execution_id,
+                new_status,
+                &ctx_json,
+                now_ms,
+            )
+            .await?;
         }
     }
 
-    Ok((new_status, spawned_reduce))
+    Ok((new_status, spawned_reduce, activated_tasks))
 }
 
 pub(super) async fn promote_next_queued_execution_tx(

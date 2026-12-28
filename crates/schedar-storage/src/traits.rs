@@ -4,10 +4,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schedar_core::{
     AlertChannel, AlertChannelKind, AlertDelivery, AlertDeliveryStatus, AlertEventKind, ApiKey,
-    AuditLog, ClusterStats, ConcurrencyPolicy, DispatchMode, Execution, ExecutionStatus,
-    ExecutorType, Job, LogStream, MisfirePolicy, Namespace, Role, ScheduleKind, SchedulerNode,
-    SecretMetadata, SecretRecord, TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance,
-    TaskInstanceStatus, TaskLogChunk, Worker, WorkerStatus,
+    AuditLog, Backfill, BackfillOrder, ClusterStats, ConcurrencyPolicy, DagDefinition,
+    DispatchMode, Execution, ExecutionStatus, ExecutorType, Job, LogStream, MisfirePolicy,
+    Namespace, RerunMode, Role, ScheduleKind, SchedulerNode, SecretMetadata, SecretRecord,
+    TargetKind, TaskAttempt, TaskAttemptStatus, TaskInstance, TaskInstanceStatus, TaskLogChunk,
+    TriggerKind, WebhookTrigger, Worker, WorkerStatus, Workflow, WorkflowTrigger,
+    WorkflowTriggerStatus, WorkflowVersion,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -196,6 +198,161 @@ pub struct CompleteTaskRequest {
     pub retry_ready_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkflow {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub run_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+
+    pub dag: DagDefinition,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWorkflow {
+    pub description: Option<String>,
+    pub enabled: Option<bool>,
+
+    pub schedule_kind: Option<ScheduleKind>,
+    pub cron_expr: Option<Option<String>>,
+    pub timezone: Option<String>,
+    pub run_at: Option<Option<DateTime<Utc>>>,
+    pub next_fire_at: Option<Option<DateTime<Utc>>>,
+    pub misfire_policy: Option<MisfirePolicy>,
+    pub misfire_grace_ms: Option<i32>,
+    pub max_misfire_catchup: Option<i32>,
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+
+    pub dag: Option<DagDefinition>,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkflowFilter {
+    pub namespace_id: Option<Uuid>,
+    pub enabled: Option<bool>,
+    pub name_contains: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDetail {
+    pub workflow: Workflow,
+    pub active_version: WorkflowVersion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedWorkflow {
+    pub id: Uuid,
+    pub namespace_id: Uuid,
+    pub schedule_kind: ScheduleKind,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub next_fire_at: DateTime<Utc>,
+    pub misfire_policy: MisfirePolicy,
+    pub misfire_grace_ms: i32,
+    pub max_misfire_catchup: i32,
+    pub concurrency_policy: ConcurrencyPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireWorkflowScheduleRequest {
+    pub workflow_id: Uuid,
+    pub expected_next_fire_at: DateTime<Utc>,
+    pub scheduled_times: Vec<DateTime<Utc>>,
+    pub new_next_fire_at: Option<DateTime<Utc>>,
+    pub disable_workflow: bool,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerWorkflowRequest {
+    pub workflow_id: Uuid,
+    pub params_json: serde_json::Value,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerunExecutionRequest {
+    pub execution_id: Uuid,
+    pub mode: RerunMode,
+    pub nodes: Vec<String>,
+    pub params_override: Option<serde_json::Value>,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBackfill {
+    pub namespace_id: Uuid,
+    pub target_kind: TargetKind,
+    pub target_id: Uuid,
+    pub start_time: DateTime<Utc>,
+    pub end_time: DateTime<Utc>,
+    pub order_dir: BackfillOrder,
+    pub max_active_runs: i32,
+    pub reprocess_existing: bool,
+    pub params_override: serde_json::Value,
+    pub slots: Vec<DateTime<Utc>>,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackfillFilter {
+    pub namespace_id: Option<Uuid>,
+    pub target_kind: Option<TargetKind>,
+    pub target_id: Option<Uuid>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWebhookTrigger {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub target_kind: TargetKind,
+    pub target_id: Uuid,
+    pub token_prefix: String,
+    pub token_hash: String,
+    pub signing_secret: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookTriggerRecord {
+    pub trigger: WebhookTrigger,
+    pub signing_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkflowTrigger {
+    pub namespace_id: Uuid,
+    pub name: String,
+    pub source_kind: TargetKind,
+    pub source_id: Uuid,
+    pub on_status: WorkflowTriggerStatus,
+    pub target_workflow_id: Uuid,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcPurgeStats {
+    pub deleted_executions: u64,
+    pub deleted_alert_deliveries: u64,
+    pub deleted_audit_logs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteTaskResult {
     pub task_instance_id: Uuid,
@@ -203,6 +360,7 @@ pub struct CompleteTaskResult {
     pub task_status: TaskInstanceStatus,
     pub execution_status: ExecutionStatus,
     pub spawned_reduce: bool,
+    pub activated_tasks: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -712,6 +870,82 @@ pub trait Storage: Send + Sync + 'static {
         ))
     }
 
+    // --- Workflows (DAG) ---
+
+    async fn create_workflow(&self, _req: CreateWorkflow) -> StorageResult<WorkflowDetail> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn get_workflow(&self, _workflow_id: Uuid) -> StorageResult<Option<WorkflowDetail>> {
+        Ok(None)
+    }
+
+    async fn list_workflows(&self, _filter: WorkflowFilter) -> StorageResult<Vec<Workflow>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_workflow_versions(
+        &self,
+        _workflow_id: Uuid,
+    ) -> StorageResult<Vec<WorkflowVersion>> {
+        Ok(Vec::new())
+    }
+
+    async fn update_workflow(
+        &self,
+        _workflow_id: Uuid,
+        _req: UpdateWorkflow,
+    ) -> StorageResult<WorkflowDetail> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn delete_workflow(&self, _workflow_id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn set_workflow_enabled(
+        &self,
+        _workflow_id: Uuid,
+        _enabled: bool,
+        _next_fire_at: Option<DateTime<Utc>>,
+    ) -> StorageResult<Workflow> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn claim_due_workflows(
+        &self,
+        _scheduler_id: &str,
+        _prefetch_window_secs: i64,
+        _claim_ttl_secs: i64,
+        _limit: i64,
+    ) -> StorageResult<Vec<ClaimedWorkflow>> {
+        Ok(Vec::new())
+    }
+
+    async fn fire_workflow_schedule(
+        &self,
+        _req: FireWorkflowScheduleRequest,
+    ) -> StorageResult<FireScheduleResult> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn trigger_workflow_manual(
+        &self,
+        _req: TriggerWorkflowRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        Err(StorageError::Internal(
+            "workflows are not supported by this storage implementation".into(),
+        ))
+    }
+
     // --- Log Archiving ---
 
     async fn get_task_attempt(&self, _attempt_id: Uuid) -> StorageResult<Option<TaskAttempt>> {
@@ -732,5 +966,129 @@ pub trait Storage: Send + Sync + 'static {
         _log_uri: &str,
     ) -> StorageResult<bool> {
         Ok(false)
+    }
+
+    // --- v0.3-S2: Rerun, Task Progress, Backfills, Triggers, GC ---
+
+    async fn rerun_execution(
+        &self,
+        _req: RerunExecutionRequest,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        Err(StorageError::Internal(
+            "execution rerun is not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn update_task_progress(
+        &self,
+        _task_instance_id: Uuid,
+        _attempt_id: Uuid,
+        _percent: i32,
+        _message: &str,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn create_backfill(&self, _req: CreateBackfill) -> StorageResult<Backfill> {
+        Err(StorageError::Internal(
+            "backfills are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn get_backfill(&self, _backfill_id: Uuid) -> StorageResult<Option<Backfill>> {
+        Ok(None)
+    }
+
+    async fn list_backfills(&self, _filter: BackfillFilter) -> StorageResult<Vec<Backfill>> {
+        Ok(Vec::new())
+    }
+
+    async fn cancel_backfill(&self, _backfill_id: Uuid) -> StorageResult<Option<Backfill>> {
+        Ok(None)
+    }
+
+    async fn advance_active_backfills(&self, _limit: i64) -> StorageResult<usize> {
+        Ok(0)
+    }
+
+    async fn create_webhook_trigger(
+        &self,
+        _req: CreateWebhookTrigger,
+    ) -> StorageResult<WebhookTrigger> {
+        Err(StorageError::Internal(
+            "webhook triggers are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn list_webhook_triggers(
+        &self,
+        _namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<WebhookTrigger>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_webhook_trigger(&self, _trigger_id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn lookup_webhook_trigger_by_hash(
+        &self,
+        _token_hash: &str,
+    ) -> StorageResult<Option<WebhookTriggerRecord>> {
+        Ok(None)
+    }
+
+    async fn trigger_job_with_kind(
+        &self,
+        job_id: Uuid,
+        _trigger_kind: TriggerKind,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        self.trigger_job_manual(job_id, params_json, traceparent)
+            .await
+    }
+
+    async fn trigger_workflow_with_kind(
+        &self,
+        workflow_id: Uuid,
+        _trigger_kind: TriggerKind,
+        params_json: serde_json::Value,
+        traceparent: Option<String>,
+    ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+        self.trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id,
+            params_json,
+            traceparent,
+        })
+        .await
+    }
+
+    async fn create_workflow_trigger(
+        &self,
+        _req: CreateWorkflowTrigger,
+    ) -> StorageResult<WorkflowTrigger> {
+        Err(StorageError::Internal(
+            "workflow triggers are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn list_workflow_triggers(
+        &self,
+        _namespace_id: Option<Uuid>,
+    ) -> StorageResult<Vec<WorkflowTrigger>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_workflow_trigger(&self, _trigger_id: Uuid) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    async fn purge_expired_history(
+        &self,
+        _cutoff: DateTime<Utc>,
+        _batch_size: i64,
+    ) -> StorageResult<GcPurgeStats> {
+        Ok(GcPurgeStats::default())
     }
 }

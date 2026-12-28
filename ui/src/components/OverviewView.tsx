@@ -1,4 +1,4 @@
-import type { Execution, Job, StatsResponse, Worker } from '../types/api';
+import type { Execution, Job, StatsResponse, Worker, Workflow } from '../types/api';
 import {
   ACTIVE_EXEC_STATUSES,
   formatDateTime,
@@ -15,6 +15,7 @@ interface OverviewViewProps {
   stats: StatsResponse | null;
   jobs: Job[];
   jobsById: Map<string, Job>;
+  workflowsById: Map<string, Workflow>;
   executions: Execution[];
   workers: Worker[];
   onViewAllExecutions: () => void;
@@ -27,6 +28,7 @@ export function OverviewView({
   stats,
   jobs,
   jobsById,
+  workflowsById,
   executions,
   workers,
   onViewAllExecutions,
@@ -139,7 +141,7 @@ export function OverviewView({
             <thead>
               <tr>
                 <th>Execution</th>
-                <th>Job</th>
+                <th>Target</th>
                 <th>Trigger</th>
                 <th>Status</th>
                 <th>Started</th>
@@ -157,8 +159,10 @@ export function OverviewView({
               ) : (
                 recent.map((exec) => {
                   const active = ACTIVE_EXEC_STATUSES.has(normStatus(exec.status));
-                  const targetLabel =
-                    jobsById.get(exec.target_id)?.name ?? shortId(exec.target_id);
+                  const isWf = exec.target_kind === 'workflow';
+                  const targetLabel = isWf
+                    ? (workflowsById.get(exec.target_id)?.name ?? shortId(exec.target_id))
+                    : (jobsById.get(exec.target_id)?.name ?? shortId(exec.target_id));
                   const startedRef = exec.started_at || exec.created_at;
 
                   return (
@@ -171,7 +175,14 @@ export function OverviewView({
                         {shortId(exec.id)}
                       </td>
                       <td>
-                        <div className="cell-primary">{targetLabel}</div>
+                        <div className="cell-primary">
+                          {targetLabel}
+                          {isWf ? (
+                            <span className="chip pill-wf" style={{ marginLeft: 6 }}>
+                              wf{exec.workflow_version ? ` v${exec.workflow_version}` : ''}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td>
                         <span className="tag">{exec.trigger_kind || 'manual'}</span>

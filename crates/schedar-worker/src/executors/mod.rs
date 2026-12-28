@@ -105,6 +105,50 @@ impl SpawnSubtasksClient {
     }
 }
 
+/// Handle allowing an executing task to emit `TaskProgress` frames to the Scheduler.
+#[derive(Clone)]
+pub struct ProgressReporter {
+    task_instance_id: String,
+    attempt_id: String,
+    control_tx: mpsc::Sender<v1::WorkerMessage>,
+}
+
+impl ProgressReporter {
+    pub(crate) fn new(
+        task_instance_id: String,
+        attempt_id: String,
+        control_tx: mpsc::Sender<v1::WorkerMessage>,
+    ) -> Self {
+        Self {
+            task_instance_id,
+            attempt_id,
+            control_tx,
+        }
+    }
+
+    pub async fn report(&self, percent: u32, message: impl Into<String>) -> Result<(), String> {
+        let clamped = percent.min(100);
+        let msg = crate::runtime::wrap_worker_message(v1::worker_message::Payload::TaskProgress(
+            v1::TaskProgress {
+                attempt_id: self.attempt_id.clone(),
+                task_instance_id: self.task_instance_id.clone(),
+                percent: clamped,
+                message: message.into(),
+            },
+        ));
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| "worker control channel closed".to_string())
+    }
+}
+
+/// Extension point allowing SDK workers to execute `ExecutorType::Sdk` tasks.
+#[async_trait::async_trait]
+pub trait SdkTaskDispatcher: Send + Sync {
+    async fn execute(&self, ctx: &ExecutorContext) -> ExecutionResult;
+}
+
 /// Shared execution context passed to every executor implementation.
 pub struct ExecutorContext {
     pub task_instance_id: String,
@@ -125,6 +169,7 @@ pub struct ExecutorContext {
     pub cancel_token: CancellationToken,
     pub cancel_grace_period_ms: Arc<AtomicU32>,
     pub spawn_client: Option<SpawnSubtasksClient>,
+    pub progress_reporter: Option<ProgressReporter>,
     pub log_handle: AttemptLogHandle,
 }
 
@@ -193,6 +238,16 @@ impl ExecutionResult {
 
 /// Dispatches execution to the concrete executor matching `executor_type`.
 pub async fn execute_task(executor_type: ExecutorType, ctx: ExecutorContext) -> ExecutionResult {
+    execute_task_with_sdk(executor_type, ctx, None).await
+}
+
+/// Dispatches execution to the concrete executor, delegating `ExecutorType::Sdk` to
+/// `sdk_dispatcher` when configured.
+pub async fn execute_task_with_sdk(
+    executor_type: ExecutorType,
+    ctx: ExecutorContext,
+    sdk_dispatcher: Option<Arc<dyn SdkTaskDispatcher>>,
+) -> ExecutionResult {
     let flusher = ctx.log_handle.start_flusher();
     let result = match executor_type {
         ExecutorType::Shell => shell::execute(ctx.clone_meta(), &ctx).await,
@@ -200,15 +255,15 @@ pub async fn execute_task(executor_type: ExecutorType, ctx: ExecutorContext) -> 
         ExecutorType::Grpc => grpc::execute(&ctx).await,
         ExecutorType::Docker => docker::execute(&ctx).await,
         ExecutorType::K8sJob => k8s_job::execute(&ctx).await,
-        other => ExecutionResult::failed(
-            None,
-            "UNSUPPORTED_EXECUTOR",
-            format!(
-                "executor '{}' is not implemented in this worker build",
-                other.as_str()
+        ExecutorType::Sdk => match sdk_dispatcher {
+            Some(dispatcher) => dispatcher.execute(&ctx).await,
+            None => ExecutionResult::failed(
+                None,
+                "UNSUPPORTED_EXECUTOR",
+                "executor 'sdk' requires an SdkTaskDispatcher",
+                String::new(),
             ),
-            String::new(),
-        ),
+        },
     };
     flusher.stop().await;
     ctx.log_handle.flush();

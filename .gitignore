@@ -5,3 +5,12 @@
 *.db-shm
 .env
 /.docs-internal
+/sdks/java/.gradle
+/sdks/java/build
+/sdks/cpp/build
+/sdks/csharp/out
+/sdks/csharp/**/bin
+/sdks/csharp/**/obj
+/sdks/python/**/__pycache__
+/sdks/python/**/*.egg-info
+*.pyc

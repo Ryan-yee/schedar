@@ -5,7 +5,8 @@ use std::io::Write;
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, StatusCode};
 use schedar_core::{
-    AlertChannel, AlertDelivery, Execution, Job, SecretMetadata, TaskAttempt, TaskInstance, Worker,
+    AlertChannel, AlertDelivery, Backfill, Execution, Job, SecretMetadata, TaskAttempt,
+    TaskInstance, Worker, Workflow, WorkflowVersion,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,12 @@ pub struct TestAlertResultDto {
     pub delivered: bool,
     pub http_status: Option<i32>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDetailDto {
+    pub workflow: Workflow,
+    pub active_version: WorkflowVersion,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +158,47 @@ impl SchedarClient {
         self.request_json(Method::POST, &path, Some(&body)).await
     }
 
+    pub async fn list_workflows(&self, namespace: &str) -> Result<Vec<Workflow>> {
+        let path = format!(
+            "/api/v1/workflows?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<Workflow> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn get_workflow(&self, workflow_id: Uuid) -> Result<WorkflowDetailDto> {
+        let path = format!("/api/v1/workflows/{workflow_id}");
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn list_workflow_versions(&self, workflow_id: Uuid) -> Result<Vec<WorkflowVersion>> {
+        let path = format!("/api/v1/workflows/{workflow_id}/versions");
+        let env: ListEnvelope<WorkflowVersion> =
+            self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_workflow(&self, payload: serde_json::Value) -> Result<WorkflowDetailDto> {
+        self.request_json(Method::POST, "/api/v1/workflows", Some(&payload))
+            .await
+    }
+
+    pub async fn trigger_workflow(
+        &self,
+        workflow_id: Uuid,
+        params: serde_json::Value,
+    ) -> Result<Execution> {
+        let path = format!("/api/v1/workflows/{workflow_id}/trigger");
+        let body = serde_json::json!({ "params": params });
+        self.request_json(Method::POST, &path, Some(&body)).await
+    }
+
+    pub async fn delete_workflow(&self, workflow_id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/workflows/{workflow_id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
     pub async fn list_executions(&self, namespace: &str, limit: i64) -> Result<Vec<Execution>> {
         let path = format!(
             "/api/v1/executions?namespace={}&limit={}",
@@ -172,11 +220,63 @@ impl SchedarClient {
         Ok(resp.execution)
     }
 
+    pub async fn rerun_execution(
+        &self,
+        execution_id: Uuid,
+        mode: &str,
+        nodes: &[String],
+        params_override: Option<serde_json::Value>,
+    ) -> Result<Execution> {
+        let path = format!("/api/v1/executions/{execution_id}/rerun");
+        let mut body = serde_json::json!({
+            "mode": mode,
+            "nodes": nodes,
+        });
+        if let Some(params) = params_override {
+            body["params_override"] = params;
+        }
+        self.request_json(Method::POST, &path, Some(&body)).await
+    }
+
+    pub async fn list_backfills(&self, namespace: &str) -> Result<Vec<Backfill>> {
+        let path = format!(
+            "/api/v1/backfills?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<Backfill> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_backfill(&self, payload: serde_json::Value) -> Result<Backfill> {
+        self.request_json(Method::POST, "/api/v1/backfills", Some(&payload))
+            .await
+    }
+
+    pub async fn get_backfill(&self, id: Uuid) -> Result<Backfill> {
+        let path = format!("/api/v1/backfills/{id}");
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn cancel_backfill(&self, id: Uuid) -> Result<Backfill> {
+        let path = format!("/api/v1/backfills/{id}/cancel");
+        self.request_json(Method::POST, &path, None).await
+    }
+
     pub async fn list_workers(&self) -> Result<Vec<Worker>> {
         let env: ListEnvelope<Worker> = self
             .request_json(Method::GET, "/api/v1/workers", None)
             .await?;
         Ok(env.items)
+    }
+
+    pub async fn drain_worker(&self, id: Uuid) -> Result<Worker> {
+        let path = format!("/api/v1/workers/{id}/drain");
+        self.request_json(Method::POST, &path, None).await
+    }
+
+    pub async fn resume_worker(&self, id: Uuid) -> Result<Worker> {
+        let path = format!("/api/v1/workers/{id}/resume");
+        self.request_json(Method::POST, &path, None).await
     }
 
     pub async fn list_secrets(&self, namespace: &str) -> Result<Vec<SecretMetadata>> {

@@ -3,14 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rerun-if-changed=../../proto/schedar/worker/v1/worker.proto");
+    println!("cargo:rerun-if-changed=proto/schedar/worker/v1/worker.proto");
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(
-            &["../../proto/schedar/worker/v1/worker.proto"],
-            &["../../proto"],
-        )?;
+        .compile_protos(&["proto/schedar/worker/v1/worker.proto"], &["proto"])?;
 
     // `rpc Connect` collides with `WorkerServiceClient::connect<D>(dst)` in tonic-build 0.12.
     // Rename only the streaming RPC method on the generated client while preserving the proto

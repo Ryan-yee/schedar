@@ -394,6 +394,145 @@ async fn sse_log_stream_flushes_history_dedups_and_closes_on_done() {
 }
 
 #[tokio::test]
+async fn sse_log_stream_immediately_closes_for_already_terminal_attempt() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "fast-job".to_string(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".to_string(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo done" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".to_string(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-sse-done".to_string(),
+            worker_group: "default".to_string(),
+            hostname: "localhost".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".to_string()],
+            version: "0.3.0".to_string(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".to_string(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let att_id = claimed[0].attempt.id;
+    store
+        .append_log_chunks(
+            att_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"finished fast\n".to_vec(),
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_attempt(schedar_storage::CompleteTaskRequest {
+            task_instance_id: claimed[0].task_instance.id,
+            attempt_id: att_id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Open SSE without sending any live broadcast event; it must flush logs and emit done.
+    let app = build_router(AppState::new(
+        Arc::new(store),
+        Arc::new(TestBridge::default()),
+    ));
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs/stream?after_seq=0"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("SSE response timed out")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = String::from_utf8(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("SSE stream did not close for terminal attempt")
+        .unwrap()
+        .to_bytes()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("event: log"));
+    assert!(body.contains("finished fast"));
+    assert!(body.contains("event: done"));
+    assert!(body.contains(r#""status":"succeeded""#));
+}
+
+#[tokio::test]
 async fn job_validation_supports_v02_policies_and_rejects_invalid_inputs() {
     let storage = Arc::new(MockStorage::default());
     storage.ensure_default_namespace().await.unwrap();
@@ -909,4 +1048,504 @@ async fn log_api_reads_back_archived_logs_after_db_purge() {
     let items = body["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["text"], "archived hello\n");
+}
+
+#[tokio::test]
+async fn workflow_crud_validation_version_bump_trigger_and_rbac() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(
+        AppState::new(Arc::new(store), bridge.clone())
+            .with_auth(AuthConfig::new(true, Some("wf-admin".into()))),
+    );
+
+    // Create API keys for viewer and operator.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"wf-viewer","role":"viewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let viewer_tok = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/api-keys")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"wf-op","role":"operator"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let op_tok = read_json(resp).await["token"].as_str().unwrap().to_string();
+
+    // Reject cycle DAG with 400.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "bad-cycle",
+                        "dag": {
+                            "schema_version": 1,
+                            "nodes": [
+                                { "key": "a", "executor_type": "shell", "executor_config": { "script": "echo a" } },
+                                { "key": "b", "executor_type": "shell", "executor_config": { "script": "echo b" } }
+                            ],
+                            "edges": [
+                                { "from": "a", "to": "b" },
+                                { "from": "b", "to": "a" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Operator cannot create workflow (403).
+    let create_payload = serde_json::json!({
+        "name": "api-wf",
+        "dag": {
+            "schema_version": 1,
+            "nodes": [
+                { "key": "s1", "executor_type": "shell", "executor_config": { "script": "echo 1" } }
+            ],
+            "edges": []
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", format!("Bearer {op_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin creates workflow (v1).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let wf_id = created["workflow"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["workflow"]["active_version"], 1);
+
+    // Viewer can list and get workflows, cannot trigger.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/workflows/{wf_id}"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workflows/{wf_id}/trigger"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin updates logical DAG -> version bumps to 2.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/workflows/{wf_id}"))
+                .header("authorization", "Bearer wf-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dag": {
+                            "schema_version": 1,
+                            "nodes": [
+                                { "key": "s1", "executor_type": "shell", "executor_config": { "script": "echo 1" } },
+                                { "key": "s2", "executor_type": "shell", "executor_config": { "script": "echo 2" } }
+                            ],
+                            "edges": [
+                                { "from": "s1", "to": "s2" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["workflow"]["active_version"], 2);
+
+    // Versions endpoint returns [2, 1].
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/workflows/{wf_id}/versions"))
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["items"].as_array().unwrap().len(), 2);
+
+    // Operator triggers workflow (201) -> notifies dispatcher.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workflows/{wf_id}/trigger"))
+                .header("authorization", format!("Bearer {op_tok}"))
+                .body(Body::from(r#"{"params":{"env":"prod"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let exec = read_json(resp).await;
+    assert_eq!(exec["target_kind"], "workflow");
+    assert_eq!(exec["workflow_version"], 2);
+}
+
+#[tokio::test]
+async fn v03_s2_rerun_backfill_webhook_hmac_workflow_trigger_and_worker_drain() {
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let app = build_router(
+        AppState::new(Arc::new(store.clone()), bridge)
+            .with_auth(AuthConfig::new(true, Some("s2-admin".into()))),
+    );
+
+    // 1. Create a cron job and a non-cron workflow.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/jobs")
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "s2-cron-job",
+                        "schedule_kind": "cron",
+                        "cron_expr": "*/5 * * * *",
+                        "timezone": "UTC",
+                        "executor_type": "shell",
+                        "executor_config": { "script": "echo ok" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let job_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/workflows")
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "s2-downstream-wf",
+                        "dag": {
+                            "schema_version": 1,
+                            "nodes": [
+                                { "key": "step1", "executor_type": "shell", "executor_config": { "script": "echo ok" } }
+                            ],
+                            "edges": []
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let wf_id = read_json(resp).await["workflow"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Backfill create, get, list, cancel.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/backfills")
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_kind": "job",
+                        "target_id": job_id,
+                        "start_time": "2026-06-15T10:00:00Z",
+                        "end_time": "2026-06-15T10:10:00Z",
+                        "max_active_runs": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bf = read_json(resp).await;
+    assert_eq!(bf["total_slots"], 3);
+    let bf_id = bf["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/backfills/{bf_id}/cancel"))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["status"], "canceled");
+
+    // 3. Webhook trigger creation & HMAC-SHA256 verification (public invoke endpoint).
+    let secret = "whsec-test-secret";
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/triggers/webhooks")
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "hook-1",
+                        "target_kind": "job",
+                        "target_id": job_id,
+                        "signing_secret": secret
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created_hook = read_json(resp).await;
+    assert_eq!(created_hook["trigger"]["has_signing_secret"], true);
+    assert!(created_hook["trigger"].get("signing_secret").is_none());
+    let hook_token = created_hook["token"].as_str().unwrap().to_string();
+
+    let payload = r#"{"source":"github"}"#;
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/triggers/webhook/{hook_token}"))
+                .header("content-type", "application/json")
+                .header("x-schedar-signature-256", "sha256=bad")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let sig = schedar_core::sign_hmac_sha256_hex(secret.as_bytes(), payload.as_bytes());
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/triggers/webhook/{hook_token}"))
+                .header("content-type", "application/json")
+                .header("x-schedar-signature-256", format!("sha256={sig}"))
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+    let hook_exec = read_json(ok_resp).await;
+    assert_eq!(hook_exec["execution"]["trigger_kind"], "api");
+    let orig_exec_id = hook_exec["execution_id"].as_str().unwrap().to_string();
+
+    // 4. Cross-workflow trigger CRUD.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/triggers/workflows")
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "wf-chain-1",
+                        "source_kind": "job",
+                        "source_id": job_id,
+                        "on_status": "succeeded",
+                        "target_workflow_id": wf_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let wf_trig_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/triggers/workflows/{wf_trig_id}"))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // 5. Execution rerun rejects pending execution with 409, succeeds after terminal cancel.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/executions/{orig_exec_id}/rerun"))
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"mode":"from_failed"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    app.clone()
+        .oneshot(
+            Request::post(format!("/api/v1/executions/{orig_exec_id}/cancel"))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/executions/{orig_exec_id}/rerun"))
+                .header("authorization", "Bearer s2-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"mode":"from_failed"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let rerun = read_json(resp).await;
+    assert_eq!(rerun["trigger_kind"], "rerun");
+    assert_eq!(rerun["parent_execution_id"], orig_exec_id);
+
+    // 6. Worker drain / resume and offline conflict (409).
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-drain-api".into(),
+            worker_group: "default".into(),
+            hostname: "h1".into(),
+            ip_addr: "127.0.0.1".into(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec![],
+            version: "0.3.0".into(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".into(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workers/{}/drain", w.id))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["status"], "draining");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workers/{}/resume", w.id))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["status"], "online");
+
+    store
+        .set_worker_status(w.id, schedar_core::WorkerStatus::Offline)
+        .await
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/workers/{}/resume", w.id))
+                .header("authorization", "Bearer s2-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let _ = ns;
 }

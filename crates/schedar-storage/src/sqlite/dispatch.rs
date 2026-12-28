@@ -1,7 +1,7 @@
 //! SQLite task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::{AlertEventKind, ExecutorType, TaskInstanceStatus};
+use schedar_core::{AlertEventKind, ExecutorType, TargetKind, TaskInstanceStatus};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -11,7 +11,8 @@ use super::executions::{recompute_execution_status_tx, recompute_execution_statu
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
 use crate::common::{
-    next_task_status_on_complete, parse_uuid, tags_match, validate_terminal_attempt_status,
+    next_task_status_on_complete, parse_enum, parse_string_vec, parse_uuid, sdk_capability_matches,
+    tags_match, validate_terminal_attempt_status,
 };
 use crate::error::StorageResult;
 use crate::traits::{CompleteTaskRequest, CompleteTaskResult, DispatchedTaskRecord};
@@ -54,6 +55,19 @@ pub(super) async fn claim_ready_tasks_for_worker(
     );
 
     let mut tx = store.begin_immediate().await?;
+    let worker_capabilities: Vec<String> = if executors.contains(&ExecutorType::Sdk) {
+        let caps_opt: Option<String> =
+            sqlx::query_scalar("SELECT capabilities FROM workers WHERE id = ?")
+                .bind(&worker_id_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match caps_opt {
+            Some(raw) => parse_string_vec("workers.capabilities", &raw)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let mut picked = Vec::with_capacity(limit as usize);
     let scan_batch = (limit * 4).max(64);
     let mut offset = 0_i64;
@@ -72,7 +86,13 @@ pub(super) async fn claim_ready_tasks_for_worker(
         let fetched = rows.len() as i64;
         for row in rows {
             let ti = row_to_task_instance(&row)?;
-            if tags_match(&ti.target_tags, tags) {
+            if tags_match(&ti.target_tags, tags)
+                && sdk_capability_matches(
+                    ti.executor_type,
+                    &ti.executor_config,
+                    &worker_capabilities,
+                )
+            {
                 picked.push(ti);
                 if (picked.len() as i64) >= limit {
                     break;
@@ -435,21 +455,23 @@ pub(super) async fn complete_task_attempt(
             TaskInstanceStatus::Failed | TaskInstanceStatus::TimedOut
         )
     {
-        if let Some(job_id_str) = sqlx::query_scalar::<_, String>(
-            "SELECT target_id FROM executions WHERE id = ? AND target_kind = 'job'",
-        )
-        .bind(task.execution_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
+        if let Some(exec_meta) =
+            sqlx::query("SELECT target_kind, target_id FROM executions WHERE id = ?")
+                .bind(task.execution_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
         {
-            let job_id = parse_uuid("executions.target_id", &job_id_str)?;
+            let target_kind: TargetKind =
+                parse_enum("executions.target_kind", exec_meta.try_get("target_kind")?)?;
+            let target_id = parse_uuid("executions.target_id", exec_meta.try_get("target_id")?)?;
             enqueue_alerts_tx(
                 &mut tx,
                 task.namespace_id,
                 AlertEventKind::RetryExhausted,
                 task.execution_id,
                 Some(task.id),
-                job_id,
+                target_kind,
+                target_id,
                 task_status.as_str(),
                 Some(task.attempt_count),
                 Some(task.max_attempts),
@@ -460,13 +482,14 @@ pub(super) async fn complete_task_attempt(
         }
     }
 
-    let (execution_status, spawned_reduce) = recompute_execution_status_with_reduce_tx(
-        &mut tx,
-        task.execution_id,
-        now_ms,
-        req.error_message.as_deref(),
-    )
-    .await?;
+    let (execution_status, spawned_reduce, activated_tasks) =
+        recompute_execution_status_with_reduce_tx(
+            &mut tx,
+            task.execution_id,
+            now_ms,
+            req.error_message.as_deref(),
+        )
+        .await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {
@@ -475,5 +498,37 @@ pub(super) async fn complete_task_attempt(
         task_status,
         execution_status,
         spawned_reduce,
+        activated_tasks,
     }))
+}
+
+pub(super) async fn update_task_progress(
+    store: &SqliteStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+    percent: i32,
+    message: &str,
+) -> StorageResult<bool> {
+    let clamped = percent.clamp(0, 100);
+    let trimmed: String = message.chars().take(512).collect();
+    let now_ms = Utc::now().timestamp_millis();
+    let res = sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET progress_percent = ?,
+            progress_message = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND current_attempt_id = ?
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(clamped)
+    .bind(&trimmed)
+    .bind(now_ms)
+    .bind(task_instance_id.to_string())
+    .bind(attempt_id.to_string())
+    .execute(store.write_pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
 }

@@ -2179,14 +2179,16 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "schedar"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures",
  "hex",
+ "libc",
  "metrics",
  "reqwest",
  "ring",
@@ -2197,6 +2199,7 @@ dependencies = [
  "schedar-core",
  "schedar-proto",
  "schedar-scheduler",
+ "schedar-sdk",
  "schedar-storage",
  "schedar-worker",
  "serde",
@@ -2214,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "schedar-api"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2243,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "schedar-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2257,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "schedar-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2276,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "schedar-proto"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "prost",
  "schedar-core",
@@ -2286,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "schedar-scheduler"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2309,8 +2312,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "schedar-sdk"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "clap",
+ "schedar-core",
+ "schedar-proto",
+ "schedar-worker",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "schedar-storage"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2333,9 +2355,10 @@ dependencies = [
 
 [[package]]
 name = "schedar-worker"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",

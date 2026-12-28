@@ -129,6 +129,10 @@ pub struct StandaloneArgs {
     /// Minimum age in seconds after attempt completion before archiving logs.
     #[arg(long, default_value_t = 3600, env = "SCHEDAR_LOG_ARCHIVE_AFTER_SECS")]
     pub log_archive_after_secs: u64,
+
+    /// Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
+    #[arg(long, default_value_t = 0, env = "SCHEDAR_RETENTION_DAYS")]
+    pub retention_days: u32,
 }
 
 #[derive(Debug, Args)]
@@ -212,6 +216,10 @@ pub struct ServerArgs {
     /// Minimum age in seconds after attempt completion before archiving logs.
     #[arg(long, default_value_t = 3600, env = "SCHEDAR_LOG_ARCHIVE_AFTER_SECS")]
     pub log_archive_after_secs: u64,
+
+    /// Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
+    #[arg(long, default_value_t = 0, env = "SCHEDAR_RETENTION_DAYS")]
+    pub retention_days: u32,
 }
 
 #[derive(Debug, Args)]
