@@ -49,12 +49,41 @@ pub fn build_router(state: AppState) -> Router {
         .route("/executions", get(handlers::list_executions))
         .route("/executions/:id", get(handlers::get_execution))
         .route("/executions/:id/cancel", post(handlers::cancel_execution))
+        .route("/executions/:id/rerun", post(handlers::rerun_execution))
+        .route(
+            "/backfills",
+            get(handlers::list_backfills).post(handlers::create_backfill),
+        )
+        .route("/backfills/:id", get(handlers::get_backfill))
+        .route("/backfills/:id/cancel", post(handlers::cancel_backfill))
+        .route(
+            "/triggers/webhooks",
+            get(handlers::list_webhook_triggers).post(handlers::create_webhook_trigger),
+        )
+        .route(
+            "/triggers/webhooks/:id",
+            delete(handlers::delete_webhook_trigger),
+        )
+        .route(
+            "/triggers/webhook/:token",
+            post(handlers::invoke_webhook_trigger),
+        )
+        .route(
+            "/triggers/workflows",
+            get(handlers::list_workflow_triggers).post(handlers::create_workflow_trigger),
+        )
+        .route(
+            "/triggers/workflows/:id",
+            delete(handlers::delete_workflow_trigger),
+        )
         .route("/attempts/:id/logs", get(handlers::list_attempt_logs))
         .route(
             "/attempts/:id/logs/stream",
             get(handlers::stream_attempt_logs),
         )
         .route("/workers", get(handlers::list_workers))
+        .route("/workers/:id/drain", post(handlers::drain_worker))
+        .route("/workers/:id/resume", post(handlers::resume_worker))
         .route(
             "/secrets",
             get(handlers::list_secrets).post(handlers::upsert_secret),

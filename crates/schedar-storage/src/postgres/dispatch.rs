@@ -417,3 +417,32 @@ pub(super) async fn complete_task_attempt(
         activated_tasks,
     }))
 }
+
+pub(super) async fn update_task_progress(
+    store: &PostgresStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+    percent: i32,
+    message: &str,
+) -> StorageResult<bool> {
+    let clamped = percent.clamp(0, 100);
+    let trimmed: String = message.chars().take(512).collect();
+    let res = sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET progress_percent = $1,
+            progress_message = $2,
+            updated_at = NOW()
+        WHERE id = $3
+          AND current_attempt_id = $4
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(clamped)
+    .bind(&trimmed)
+    .bind(task_instance_id)
+    .bind(attempt_id)
+    .execute(store.pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
+}

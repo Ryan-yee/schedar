@@ -1,6 +1,6 @@
 //! SQLite lease reaper, retry promoter, scheduler node metadata, and cluster stats.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use schedar_core::{
     compute_retry_ready_at, AlertEventKind, ClusterStats, SchedulerNode, TargetKind,
     TaskInstanceStatus,
@@ -15,7 +15,7 @@ use super::rows::{row_to_scheduler_node, row_to_task_instance};
 use super::SqliteStore;
 use crate::common::{parse_enum, parse_uuid};
 use crate::error::StorageResult;
-use crate::traits::{PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
+use crate::traits::{GcPurgeStats, PromotedRetry, ReapExpiredResult, UpsertSchedulerNodeRequest};
 
 pub(super) async fn mark_stale_workers_offline(
     store: &SqliteStore,
@@ -345,5 +345,71 @@ pub(super) async fn get_cluster_stats(store: &SqliteStore) -> StorageResult<Clus
         total_worker_slots,
         used_worker_slots,
         online_schedulers,
+    })
+}
+
+pub(super) async fn purge_expired_history(
+    store: &SqliteStore,
+    cutoff: DateTime<Utc>,
+    batch_size: i64,
+) -> StorageResult<GcPurgeStats> {
+    let limit = batch_size.clamp(1, 5000);
+    let cutoff_ms = cutoff.timestamp_millis();
+    let mut tx = store.begin_immediate().await?;
+
+    let del_deliveries = sqlx::query(
+        r#"
+        DELETE FROM alert_deliveries
+        WHERE id IN (
+            SELECT id FROM alert_deliveries
+            WHERE status IN ('succeeded', 'failed') AND updated_at < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let del_execs = sqlx::query(
+        r#"
+        DELETE FROM executions
+        WHERE id IN (
+            SELECT id FROM executions
+            WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'skipped')
+              AND COALESCE(finished_at, updated_at) < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let del_audits = sqlx::query(
+        r#"
+        DELETE FROM audit_logs
+        WHERE id IN (
+            SELECT id FROM audit_logs
+            WHERE created_at < ?
+            LIMIT ?
+        )
+        "#,
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(GcPurgeStats {
+        deleted_executions: del_execs,
+        deleted_alert_deliveries: del_deliveries,
+        deleted_audit_logs: del_audits,
     })
 }

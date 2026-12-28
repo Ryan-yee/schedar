@@ -59,6 +59,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: WorkersCommand,
     },
+    /// Manage batch cron window backfills.
+    Backfills {
+        #[command(subcommand)]
+        command: BackfillsCommand,
+    },
     /// Fetch or stream logs for a task attempt.
     Logs(LogsArgs),
     /// Manage encrypted secrets.
@@ -227,12 +232,82 @@ pub enum ExecutionsCommand {
         /// Execution UUID.
         id: Uuid,
     },
+    /// Rerun a terminal execution (`from_failed` or `from_nodes`).
+    Rerun {
+        /// Original execution UUID.
+        id: Uuid,
+        /// Selection mode (`from_failed` or `from_nodes`).
+        #[arg(long, default_value = "from_failed")]
+        mode: String,
+        /// Comma-separated node keys when `--mode from_nodes`.
+        #[arg(long)]
+        nodes: Option<String>,
+        /// Optional JSON object overriding runtime params.
+        #[arg(long)]
+        params: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackfillsCommand {
+    /// List backfills in a namespace.
+    List {
+        #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Create a batch backfill for a cron job or workflow.
+    Create {
+        /// Target kind (`job` or `workflow`).
+        #[arg(long)]
+        target_kind: String,
+        /// Target job or workflow UUID.
+        #[arg(long)]
+        target_id: Uuid,
+        /// Inclusive window start (RFC3339).
+        #[arg(long)]
+        start: String,
+        /// Inclusive window end (RFC3339).
+        #[arg(long)]
+        end: String,
+        /// Maximum concurrent executions (`1..=32`).
+        #[arg(long, default_value_t = 1)]
+        max_active_runs: i32,
+        /// Order direction (`asc` or `desc`).
+        #[arg(long, default_value = "asc")]
+        order: String,
+        /// Re-run slots that already have an execution record.
+        #[arg(long)]
+        reprocess_existing: bool,
+        /// Optional JSON object overriding runtime params.
+        #[arg(long, default_value = "{}")]
+        params: String,
+    },
+    /// Get backfill status and slot progress.
+    Get {
+        /// Backfill UUID.
+        id: Uuid,
+    },
+    /// Cancel remaining unscheduled slots of a backfill.
+    Cancel {
+        /// Backfill UUID.
+        id: Uuid,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum WorkersCommand {
     /// List registered worker nodes.
     List,
+    /// Mark a worker as draining so no new tasks are dispatched to it.
+    Drain {
+        /// Worker UUID.
+        id: Uuid,
+    },
+    /// Resume a draining worker back to online.
+    Resume {
+        /// Worker UUID.
+        id: Uuid,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -315,11 +390,82 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 let exec = client.cancel_execution(id).await?;
                 output::print_canceled_execution(&exec, json)?;
             }
+            ExecutionsCommand::Rerun {
+                id,
+                mode,
+                nodes,
+                params,
+            } => {
+                let node_list: Vec<String> = nodes
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let params_override = params
+                    .map(|raw| {
+                        serde_json::from_str::<serde_json::Value>(&raw)
+                            .context("invalid JSON in --params")
+                    })
+                    .transpose()?;
+                let exec = client
+                    .rerun_execution(id, &mode, &node_list, params_override)
+                    .await?;
+                output::print_triggered_execution(&exec, json)?;
+            }
+        },
+        Commands::Backfills { command } => match command {
+            BackfillsCommand::List { namespace } => {
+                let items = client.list_backfills(&namespace).await?;
+                output::print_backfills(&items, &namespace, json)?;
+            }
+            BackfillsCommand::Create {
+                target_kind,
+                target_id,
+                start,
+                end,
+                max_active_runs,
+                order,
+                reprocess_existing,
+                params,
+            } => {
+                let params_override: serde_json::Value =
+                    serde_json::from_str(&params).context("invalid JSON in --params")?;
+                let payload = serde_json::json!({
+                    "target_kind": target_kind,
+                    "target_id": target_id,
+                    "start_time": start,
+                    "end_time": end,
+                    "max_active_runs": max_active_runs,
+                    "order_dir": order,
+                    "reprocess_existing": reprocess_existing,
+                    "params_override": params_override,
+                });
+                let bf = client.create_backfill(payload).await?;
+                output::print_backfill(&bf, json)?;
+            }
+            BackfillsCommand::Get { id } => {
+                let bf = client.get_backfill(id).await?;
+                output::print_backfill(&bf, json)?;
+            }
+            BackfillsCommand::Cancel { id } => {
+                let bf = client.cancel_backfill(id).await?;
+                output::print_backfill(&bf, json)?;
+            }
         },
         Commands::Workers { command } => match command {
             WorkersCommand::List => {
                 let workers = client.list_workers().await?;
                 output::print_workers(&workers, json)?;
+            }
+            WorkersCommand::Drain { id } => {
+                let worker = client.drain_worker(id).await?;
+                output::print_worker_status(&worker, json)?;
+            }
+            WorkersCommand::Resume { id } => {
+                let worker = client.resume_worker(id).await?;
+                output::print_worker_status(&worker, json)?;
             }
         },
         Commands::Logs(args) => {

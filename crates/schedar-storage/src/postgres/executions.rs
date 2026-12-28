@@ -9,6 +9,7 @@ use super::alerts::enqueue_alerts_tx;
 use super::events::notify_cancel_tasks_tx;
 use super::mapreduce::maybe_spawn_reduce_tx;
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
+use super::triggers::fire_workflow_triggers_tx;
 use super::workflows::{evaluate_workflow_dag_tx, promote_next_queued_workflow_execution_tx};
 use super::PostgresStore;
 use crate::common::{compute_execution_status, parse_enum};
@@ -31,7 +32,7 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
     error_message: Option<&str>,
 ) -> StorageResult<(ExecutionStatus, bool, usize)> {
     let exec_row = sqlx::query(
-        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = $1 FOR UPDATE",
+        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message, context_json FROM executions WHERE id = $1 FOR UPDATE",
     )
     .bind(execution_id)
     .fetch_optional(&mut **tx)
@@ -51,8 +52,9 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
         .try_get::<Option<DateTime<Utc>>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+    let ctx_json: serde_json::Value = exec_row.try_get("context_json")?;
 
-    let (spawned_reduce, activated_tasks) = match target_kind {
+    let (spawned_reduce, mut activated_tasks) = match target_kind {
         TargetKind::Job => (
             maybe_spawn_reduce_tx(tx, execution_id, cancel_requested).await?,
             0usize,
@@ -136,6 +138,15 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
                     promote_next_queued_workflow_execution_tx(tx, target_id).await?;
                 }
             }
+            activated_tasks += fire_workflow_triggers_tx(
+                tx,
+                target_kind,
+                target_id,
+                execution_id,
+                new_status,
+                &ctx_json,
+            )
+            .await?;
         }
     }
 

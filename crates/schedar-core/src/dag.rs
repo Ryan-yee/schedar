@@ -1009,6 +1009,47 @@ fn eval_cmp(op: CmpOp, left: &serde_json::Value, right: &serde_json::Value) -> b
     }
 }
 
+/// Computes the rerun closure: the validated `seed_nodes` plus every node reachable downstream
+/// via directed edges in `dag`.
+pub fn compute_rerun_nodes(
+    dag: &DagDefinition,
+    seed_nodes: &[String],
+) -> Result<BTreeSet<String>, CoreError> {
+    let valid_keys: BTreeSet<&str> = dag.nodes.iter().map(|n| n.key.as_str()).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &dag.edges {
+        adj.entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+    }
+
+    let mut rerun_set = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seed_nodes {
+        let key = seed.trim();
+        if !valid_keys.contains(key) {
+            return Err(CoreError::InvalidArgument(format!(
+                "unknown DAG node key `{key}` in rerun request"
+            )));
+        }
+        if rerun_set.insert(key.to_string()) {
+            queue.push_back(key);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(children) = adj.get(cur) {
+            for &child in children {
+                if rerun_set.insert(child.to_string()) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    Ok(rerun_set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1287,5 +1328,49 @@ mod tests {
             expr: Some("nodes.build.output.count == (3".into()),
         };
         assert!(evaluate_edge_condition(&bad_expr, TaskInstanceStatus::Succeeded, &ctx).is_err());
+    }
+
+    #[test]
+    fn computes_rerun_downstream_closure() {
+        let dag = DagDefinition {
+            schema_version: 1,
+            nodes: vec![
+                shell_node("a"),
+                shell_node("b"),
+                shell_node("c"),
+                shell_node("d"),
+                shell_node("e"),
+            ],
+            edges: vec![
+                DagEdge {
+                    from: "a".into(),
+                    to: "b".into(),
+                    condition: DagEdgeCondition::OnSuccess,
+                    expr: None,
+                },
+                DagEdge {
+                    from: "b".into(),
+                    to: "d".into(),
+                    condition: DagEdgeCondition::OnSuccess,
+                    expr: None,
+                },
+                DagEdge {
+                    from: "a".into(),
+                    to: "c".into(),
+                    condition: DagEdgeCondition::OnSuccess,
+                    expr: None,
+                },
+                DagEdge {
+                    from: "c".into(),
+                    to: "e".into(),
+                    condition: DagEdgeCondition::OnSuccess,
+                    expr: None,
+                },
+            ],
+            ui: None,
+        };
+        let closure = compute_rerun_nodes(&dag, &["b".into()]).unwrap();
+        assert_eq!(closure, BTreeSet::from(["b".to_string(), "d".to_string()]));
+        assert!(compute_rerun_nodes(&dag, &["missing".into()]).is_err());
     }
 }

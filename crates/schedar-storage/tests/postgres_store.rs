@@ -7,17 +7,19 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use schedar_core::{
-    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, ConcurrencyPolicy, DagDefinition,
-    DagEdge, DagEdgeCondition, DagNode, DagNodeMode, DispatchMode, DynamicMapConfig,
-    DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus, ExecutorType, LogStream, MasterKey,
-    MisfirePolicy, Role, ScheduleKind, TaskAttemptStatus, TaskInstanceStatus, TaskRole,
-    WorkerStatus,
+    decrypt_secret, encrypt_secret, generate_api_key, secret_aad, BackfillOrder, BackfillStatus,
+    ConcurrencyPolicy, DagDefinition, DagEdge, DagEdgeCondition, DagNode, DagNodeMode,
+    DispatchMode, DynamicMapConfig, DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus,
+    ExecutorType, LogStream, MasterKey, MisfirePolicy, RerunMode, Role, ScheduleKind, TargetKind,
+    TaskAttemptStatus, TaskInstanceStatus, TaskRole, TriggerKind, WorkerStatus,
+    WorkflowTriggerStatus,
 };
 use schedar_storage::{
-    AuditLogFilter, CancelNotifyReason, CompleteTaskRequest, CreateApiKey, CreateJob,
-    CreateNamespace, CreateWorkflow, FireScheduleRequest, FireScheduleResult, JobFilter,
-    NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest, RevokeReason, Storage,
-    StorageEvent, TriggerWorkflowRequest, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    AuditLogFilter, CancelNotifyReason, CompleteTaskRequest, CreateApiKey, CreateBackfill,
+    CreateJob, CreateNamespace, CreateWorkflow, CreateWorkflowTrigger, FireScheduleRequest,
+    FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest,
+    RerunExecutionRequest, RevokeReason, Storage, StorageEvent, TriggerWorkflowRequest, UpdateJob,
+    UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -36,7 +38,7 @@ async fn setup_postgres_store(url: &str) -> PostgresStore {
     let store = PostgresStore::connect(url).await.unwrap();
     store.migrate().await.unwrap();
     sqlx::query(
-        "TRUNCATE TABLE alert_deliveries, alert_channels, audit_logs, api_keys, secrets, task_log_chunks, task_attempts, task_instances, executions, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
+        "TRUNCATE TABLE workflow_triggers, webhook_triggers, alert_deliveries, alert_channels, audit_logs, api_keys, secrets, task_log_chunks, task_attempts, task_instances, executions, backfills, workflow_versions, workflows, jobs, workers, scheduler_nodes, namespaces CASCADE",
     )
     .execute(store.pool())
     .await
@@ -951,4 +953,172 @@ async fn pg_workflow_dag_fan_in_and_dynamic_map() {
         store.get_execution(exec.id).await.unwrap().unwrap().status,
         ExecutionStatus::Succeeded
     );
+}
+
+#[tokio::test]
+async fn pg_v03_s2_rerun_backfill_progress_triggers_and_gc() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+    let store = setup_postgres_store(&url).await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-pg-s2",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+
+    let src_job = store
+        .create_job(sample_job(ns.id, "pg-s2-job"))
+        .await
+        .unwrap();
+    let dst_wf = store
+        .create_workflow(CreateWorkflow {
+            namespace_id: ns.id,
+            name: "pg-s2-wf".into(),
+            description: "downstream".into(),
+            enabled: true,
+            schedule_kind: ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            dag: DagDefinition {
+                schema_version: 1,
+                nodes: vec![DagNode {
+                    key: "step1".into(),
+                    label: None,
+                    executor_type: ExecutorType::Shell,
+                    executor_config: json!({ "script": "echo ok" }),
+                    params_json: json!({}),
+                    secret_refs: Vec::new(),
+                    mode: DagNodeMode::Normal,
+                    shard_total: 1,
+                    map_config: None,
+                    target_group: "default".into(),
+                    target_tags: Vec::new(),
+                    priority: 0,
+                    timeout_ms: 30_000,
+                    max_attempts: 1,
+                    retry_backoff_ms: 1_000,
+                    retry_backoff_factor: 2.0,
+                    retry_max_backoff_ms: 10_000,
+                }],
+                edges: Vec::new(),
+                ui: None,
+            },
+            created_by: "tester".into(),
+        })
+        .await
+        .unwrap();
+
+    store
+        .create_workflow_trigger(CreateWorkflowTrigger {
+            namespace_id: ns.id,
+            name: "pg-chain".into(),
+            source_kind: TargetKind::Job,
+            source_id: src_job.id,
+            on_status: WorkflowTriggerStatus::Succeeded,
+            target_workflow_id: dst_wf.workflow.id,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let (exec, _) = store
+        .trigger_job_manual(src_job.id, json!({}), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .update_task_progress(
+            claimed[0].task_instance.id,
+            claimed[0].attempt.id,
+            65,
+            "halfway"
+        )
+        .await
+        .unwrap());
+    let done = store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: claimed[0].task_instance.id,
+            attempt_id: claimed[0].attempt.id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.activated_tasks, 1);
+
+    let (rerun, _) = store
+        .rerun_execution(RerunExecutionRequest {
+            execution_id: exec.id,
+            mode: RerunMode::FromFailed,
+            nodes: Vec::new(),
+            params_override: None,
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerun.trigger_kind, TriggerKind::Rerun);
+
+    let t0 = Utc::now();
+    let bf = store
+        .create_backfill(CreateBackfill {
+            namespace_id: ns.id,
+            target_kind: TargetKind::Job,
+            target_id: src_job.id,
+            start_time: t0,
+            end_time: t0,
+            order_dir: BackfillOrder::Asc,
+            max_active_runs: 1,
+            reprocess_existing: false,
+            params_override: json!({}),
+            slots: vec![t0],
+            created_by: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.advance_active_backfills(10).await.unwrap(), 1);
+    assert_eq!(
+        store.get_backfill(bf.id).await.unwrap().unwrap().status,
+        BackfillStatus::Running
+    );
+
+    sqlx::query("UPDATE executions SET finished_at = NOW() - INTERVAL '40 days', updated_at = NOW() - INTERVAL '40 days' WHERE id = $1")
+        .bind(exec.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let gc = store
+        .purge_expired_history(Utc::now() - Duration::days(30), 100)
+        .await
+        .unwrap();
+    assert_eq!(gc.deleted_executions, 1);
 }

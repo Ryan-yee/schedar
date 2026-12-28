@@ -1,18 +1,20 @@
 use chrono::{Duration, Utc};
 use schedar_core::{
     decrypt_secret, encrypt_secret, generate_api_key, secret_aad, AlertChannelKind,
-    AlertDeliveryStatus, AlertEventKind, ConcurrencyPolicy, DagDefinition, DagEdge,
-    DagEdgeCondition, DagNode, DagNodeMode, DagNodePosition, DagUiLayout, DispatchMode,
-    DynamicMapConfig, DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus, ExecutorType,
-    LogStream, MasterKey, MisfirePolicy, Role, ScheduleKind, TaskAttemptStatus, TaskInstanceStatus,
-    TaskRole, WorkerStatus,
+    AlertDeliveryStatus, AlertEventKind, BackfillOrder, BackfillStatus, ConcurrencyPolicy,
+    DagDefinition, DagEdge, DagEdgeCondition, DagNode, DagNodeMode, DagNodePosition, DagUiLayout,
+    DispatchMode, DynamicMapConfig, DynamicMapEmptyPolicy, EnvelopeCiphertext, ExecutionStatus,
+    ExecutorType, LogStream, MasterKey, MisfirePolicy, RerunMode, Role, ScheduleKind, TargetKind,
+    TaskAttemptStatus, TaskInstanceStatus, TaskRole, TriggerKind, WorkerStatus,
+    WorkflowTriggerStatus,
 };
 use schedar_storage::{
-    AlertDeliveryFilter, AuditLogFilter, CompleteAlertDeliveryRequest, CompleteTaskRequest,
-    CreateAlertChannel, CreateApiKey, CreateJob, CreateNamespace, CreateWorkflow,
-    FireScheduleRequest, FireScheduleResult, FireWorkflowScheduleRequest, JobFilter, NewAuditLog,
-    NewLogChunk, RegisterWorkerRequest, RevokeReason, SpawnSubtasksRequest, SqliteStore, Storage,
-    StorageBackend, StorageError, SubtaskSpecInput, TriggerWorkflowRequest, UpdateJob,
+    AlertDeliveryFilter, AuditLogFilter, BackfillFilter, CompleteAlertDeliveryRequest,
+    CompleteTaskRequest, CreateAlertChannel, CreateApiKey, CreateBackfill, CreateJob,
+    CreateNamespace, CreateWorkflow, CreateWorkflowTrigger, FireScheduleRequest,
+    FireScheduleResult, FireWorkflowScheduleRequest, JobFilter, NewAuditLog, NewLogChunk,
+    RegisterWorkerRequest, RerunExecutionRequest, RevokeReason, SpawnSubtasksRequest, SqliteStore,
+    Storage, StorageBackend, StorageError, SubtaskSpecInput, TriggerWorkflowRequest, UpdateJob,
     UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret,
 };
 use serde_json::json;
@@ -2304,4 +2306,443 @@ async fn workflow_queue_policy_promotes_fifo() {
             .status,
         TaskInstanceStatus::Blocked
     );
+}
+
+#[tokio::test]
+async fn workflow_rerun_from_failed_and_from_nodes_and_job_rerun() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-rerun",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+
+    // Workflow: a -> b -> c
+    let mut b_node = wf_shell_node("b");
+    b_node.params_json = json!({ "from_a": "{{ nodes.a.output.val }}" });
+    let mut c_node = wf_shell_node("c");
+    c_node.params_json = json!({ "from_b": "{{ nodes.b.output.doubled }}" });
+    let wf = store
+        .create_workflow(sample_workflow(
+            ns.id,
+            "wf-rerun",
+            DagDefinition {
+                schema_version: 1,
+                nodes: vec![wf_shell_node("a"), b_node, c_node],
+                edges: vec![
+                    DagEdge {
+                        from: "a".into(),
+                        to: "b".into(),
+                        condition: DagEdgeCondition::OnSuccess,
+                        expr: None,
+                    },
+                    DagEdge {
+                        from: "b".into(),
+                        to: "c".into(),
+                        condition: DagEdgeCondition::OnSuccess,
+                        expr: None,
+                    },
+                ],
+                ui: None,
+            },
+        ))
+        .await
+        .unwrap();
+
+    let (exec1, _) = store
+        .trigger_workflow_manual(TriggerWorkflowRequest {
+            workflow_id: wf.workflow.id,
+            params_json: json!({ "env": "prod" }),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    let (rec_a, _) = claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"val": 7})),
+    )
+    .await;
+    assert_eq!(rec_a.task_instance.node_key, "a");
+    let (rec_b, res_b) =
+        claim_and_complete_next(&store, w.id, TaskAttemptStatus::Failed, None).await;
+    assert_eq!(rec_b.task_instance.node_key, "b");
+    assert_eq!(res_b.execution_status, ExecutionStatus::Failed);
+
+    // Rerun from_failed: node `a` is reused with its succeeded attempt ID, `b` starts Ready, `c` stays Blocked.
+    let (rerun1, rerun_tasks) = store
+        .rerun_execution(RerunExecutionRequest {
+            execution_id: exec1.id,
+            mode: RerunMode::FromFailed,
+            nodes: Vec::new(),
+            params_override: None,
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerun1.trigger_kind, TriggerKind::Rerun);
+    assert_eq!(rerun1.parent_execution_id, Some(exec1.id));
+    let task_a = rerun_tasks.iter().find(|t| t.node_key == "a").unwrap();
+    let task_b = rerun_tasks.iter().find(|t| t.node_key == "b").unwrap();
+    let task_c = rerun_tasks.iter().find(|t| t.node_key == "c").unwrap();
+    assert_eq!(task_a.status, TaskInstanceStatus::Succeeded);
+    assert_eq!(task_a.reused_from_attempt_id, Some(rec_a.attempt.id));
+    assert_eq!(task_b.status, TaskInstanceStatus::Ready);
+    assert_eq!(task_b.params_json["from_a"], 7);
+    assert_eq!(task_c.status, TaskInstanceStatus::Blocked);
+
+    // Complete b and c -> rerun1 succeeds.
+    claim_and_complete_next(
+        &store,
+        w.id,
+        TaskAttemptStatus::Succeeded,
+        Some(json!({"doubled": 14})),
+    )
+    .await;
+    let (rec_c, res_c) =
+        claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(rec_c.task_instance.params_json["from_b"], 14);
+    assert_eq!(res_c.execution_status, ExecutionStatus::Succeeded);
+
+    // Rerun from_nodes=["b"]: reuses `a`, reruns `b` and downstream `c`.
+    let (rerun2, r2_tasks) = store
+        .rerun_execution(RerunExecutionRequest {
+            execution_id: rerun1.id,
+            mode: RerunMode::FromNodes,
+            nodes: vec!["b".into()],
+            params_override: Some(json!({"extra": true})),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerun2.params_json["env"], "prod");
+    assert_eq!(rerun2.params_json["extra"], true);
+    assert_eq!(
+        r2_tasks.iter().find(|t| t.node_key == "a").unwrap().status,
+        TaskInstanceStatus::Succeeded
+    );
+    assert_eq!(
+        r2_tasks.iter().find(|t| t.node_key == "b").unwrap().status,
+        TaskInstanceStatus::Ready
+    );
+    assert_eq!(
+        r2_tasks.iter().find(|t| t.node_key == "c").unwrap().status,
+        TaskInstanceStatus::Blocked
+    );
+
+    // Single job rerun
+    let mut job_req = sample_job(ns.id, "job-rerun");
+    job_req.max_attempts = 1;
+    let job = store.create_job(job_req).await.unwrap();
+    let (jexec, _) = store
+        .trigger_job_manual(job.id, json!({"k": 1}), None)
+        .await
+        .unwrap();
+    // Claim & fail job so it is terminal.
+    let jc = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            5,
+            30,
+        )
+        .await
+        .unwrap();
+    let jt = jc
+        .into_iter()
+        .find(|r| r.task_instance.execution_id == jexec.id)
+        .unwrap();
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: jt.task_instance.id,
+            attempt_id: jt.attempt.id,
+            status: TaskAttemptStatus::Failed,
+            exit_code: Some(1),
+            error_code: None,
+            error_message: Some("err".into()),
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+    let (jrerun, _) = store
+        .rerun_execution(RerunExecutionRequest {
+            execution_id: jexec.id,
+            mode: RerunMode::FromFailed,
+            nodes: Vec::new(),
+            params_override: Some(json!({"k": 2})),
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(jrerun.trigger_kind, TriggerKind::Rerun);
+    assert_eq!(jrerun.parent_execution_id, Some(jexec.id));
+    assert_eq!(jrerun.params_json["k"], 2);
+}
+
+#[tokio::test]
+async fn backfill_sliding_window_skip_existing_and_cancel() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-bf", "default", vec!["linux".to_string()]))
+        .await
+        .unwrap();
+
+    let job = store.create_job(sample_job(ns.id, "bf-job")).await.unwrap();
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-15T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t1 = t0 + Duration::minutes(5);
+    let t2 = t0 + Duration::minutes(10);
+
+    // Pre-create slot t0 via schedule fire so reprocess_existing=false skips it.
+    store
+        .fire_job_schedule(FireScheduleRequest {
+            job_id: job.id,
+            expected_next_fire_at: job.next_fire_at.unwrap(),
+            scheduled_times: vec![t0],
+            new_next_fire_at: Some(t2 + Duration::minutes(5)),
+            disable_job: false,
+            traceparent: None,
+        })
+        .await
+        .unwrap();
+    // Finish pre-existing task so only backfill tasks remain in queue.
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+
+    let bf = store
+        .create_backfill(CreateBackfill {
+            namespace_id: ns.id,
+            target_kind: TargetKind::Job,
+            target_id: job.id,
+            start_time: t0,
+            end_time: t2,
+            order_dir: BackfillOrder::Asc,
+            max_active_runs: 1,
+            reprocess_existing: false,
+            params_override: json!({ "backfill": true }),
+            slots: vec![t0, t1, t2],
+            created_by: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bf.total_slots, 3);
+
+    // First advance skips t0 and fires only t1 (max_active_runs=1).
+    let spawned1 = store.advance_active_backfills(10).await.unwrap();
+    assert_eq!(spawned1, 1);
+    let bf1 = store.get_backfill(bf.id).await.unwrap().unwrap();
+    assert_eq!(bf1.skipped_slots, 1);
+    assert_eq!(bf1.next_slot_index, 2);
+    assert_eq!(bf1.status, BackfillStatus::Running);
+
+    // Advancing while t1 is still active spawns nothing.
+    assert_eq!(store.advance_active_backfills(10).await.unwrap(), 0);
+
+    // Complete t1 -> next advance spawns t2.
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(store.advance_active_backfills(10).await.unwrap(), 1);
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+
+    // Next advance sees 0 active and all slots done -> completed.
+    assert_eq!(store.advance_active_backfills(10).await.unwrap(), 0);
+    let bf_done = store.get_backfill(bf.id).await.unwrap().unwrap();
+    assert_eq!(bf_done.status, BackfillStatus::Completed);
+    assert_eq!(bf_done.completed_slots, 2);
+    assert_eq!(bf_done.skipped_slots, 1);
+
+    // Cancel flow on a pending backfill.
+    let bf2 = store
+        .create_backfill(CreateBackfill {
+            namespace_id: ns.id,
+            target_kind: TargetKind::Job,
+            target_id: job.id,
+            start_time: t0,
+            end_time: t2,
+            order_dir: BackfillOrder::Desc,
+            max_active_runs: 1,
+            reprocess_existing: true,
+            params_override: json!({}),
+            slots: vec![t0, t1, t2],
+            created_by: "tester".into(),
+        })
+        .await
+        .unwrap();
+    let canceled = store.cancel_backfill(bf2.id).await.unwrap().unwrap();
+    assert_eq!(canceled.status, BackfillStatus::Canceled);
+    assert_eq!(
+        store
+            .list_backfills(BackfillFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn task_progress_fencing_and_clamping() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-prog",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+    let job = store
+        .create_job(sample_job(ns.id, "prog-job"))
+        .await
+        .unwrap();
+    let (exec, _) = store
+        .trigger_job_manual(job.id, json!({}), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".to_string()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let tid = claimed[0].task_instance.id;
+    let att = claimed[0].attempt.id;
+
+    // Stale attempt ID is fenced out.
+    assert!(!store
+        .update_task_progress(tid, Uuid::now_v7(), 50, "nope")
+        .await
+        .unwrap());
+    // Active attempt succeeds and clamps > 100 to 100.
+    assert!(store
+        .update_task_progress(tid, att, 150, "almost done")
+        .await
+        .unwrap());
+    let detail = store.get_execution_detail(exec.id).await.unwrap().unwrap();
+    assert_eq!(detail.tasks[0].progress_percent, 100);
+    assert_eq!(detail.tasks[0].progress_message, "almost done");
+}
+
+#[tokio::test]
+async fn cross_workflow_trigger_fires_on_terminal_status() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker(
+            "w-trig",
+            "default",
+            vec!["linux".to_string()],
+        ))
+        .await
+        .unwrap();
+
+    let src_job = store
+        .create_job(sample_job(ns.id, "src-job"))
+        .await
+        .unwrap();
+    let dst_wf = store
+        .create_workflow(sample_workflow(
+            ns.id,
+            "dst-wf",
+            DagDefinition {
+                schema_version: 1,
+                nodes: vec![wf_shell_node("downstream")],
+                edges: Vec::new(),
+                ui: None,
+            },
+        ))
+        .await
+        .unwrap();
+
+    store
+        .create_workflow_trigger(CreateWorkflowTrigger {
+            namespace_id: ns.id,
+            name: "chain-src-to-dst".into(),
+            source_kind: TargetKind::Job,
+            source_id: src_job.id,
+            on_status: WorkflowTriggerStatus::Succeeded,
+            target_workflow_id: dst_wf.workflow.id,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    store
+        .trigger_job_manual(src_job.id, json!({}), None)
+        .await
+        .unwrap();
+    let (_, res) = claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    assert_eq!(res.execution_status, ExecutionStatus::Succeeded);
+    assert_eq!(res.activated_tasks, 1);
+
+    let wf_execs = store
+        .list_executions(schedar_storage::ExecutionFilter {
+            target_kind: Some(TargetKind::Workflow),
+            target_id: Some(dst_wf.workflow.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wf_execs.len(), 1);
+    assert_eq!(wf_execs[0].trigger_kind, TriggerKind::Api);
+}
+
+#[tokio::test]
+async fn purge_expired_history_deletes_old_terminal_rows_only() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-gc", "default", vec!["linux".to_string()]))
+        .await
+        .unwrap();
+    let job = store.create_job(sample_job(ns.id, "gc-job")).await.unwrap();
+
+    let (old_exec, _) = store
+        .trigger_job_manual(job.id, json!({}), None)
+        .await
+        .unwrap();
+    claim_and_complete_next(&store, w.id, TaskAttemptStatus::Succeeded, None).await;
+    let (active_exec, _) = store
+        .trigger_job_manual(job.id, json!({}), None)
+        .await
+        .unwrap();
+
+    let old_ms = (Utc::now() - Duration::days(40)).timestamp_millis();
+    sqlx::query("UPDATE executions SET finished_at = ?, updated_at = ? WHERE id = ?")
+        .bind(old_ms)
+        .bind(old_ms)
+        .bind(old_exec.id.to_string())
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE executions SET updated_at = ? WHERE id = ?")
+        .bind(old_ms)
+        .bind(active_exec.id.to_string())
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+
+    let cutoff = Utc::now() - Duration::days(30);
+    let stats = store.purge_expired_history(cutoff, 100).await.unwrap();
+    assert_eq!(stats.deleted_executions, 1);
+    assert!(store.get_execution(old_exec.id).await.unwrap().is_none());
+    assert!(store.get_execution(active_exec.id).await.unwrap().is_some());
 }

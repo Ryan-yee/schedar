@@ -47,6 +47,7 @@ pub(crate) struct ControlPlaneConfig {
     pub grpc_tls: Option<GrpcTlsConfig>,
     pub log_archive: Option<LogArchiveConfig>,
     pub log_archive_after_secs: u64,
+    pub retention_days: u32,
     pub embedded_worker: Option<EmbeddedWorkerConfig>,
 }
 
@@ -123,6 +124,7 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     };
     sched_cfg.log_archive = log_archive.clone();
     sched_cfg.log_archive_after = Duration::from_secs(cfg.log_archive_after_secs);
+    sched_cfg.retention_days = cfg.retention_days;
 
     let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token);
     let tls_acceptor = match cfg.grpc_tls {

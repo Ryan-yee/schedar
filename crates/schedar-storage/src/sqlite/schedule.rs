@@ -64,7 +64,7 @@ async fn find_broadcast_workers(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_job_execution_and_tasks(
+pub(super) async fn insert_job_execution_and_tasks(
     tx: &mut Transaction<'_, Sqlite>,
     job: &Job,
     trigger_kind: TriggerKind,
@@ -73,6 +73,8 @@ async fn insert_job_execution_and_tasks(
     traceparent: Option<String>,
     initial_task_status: TaskInstanceStatus,
     now: DateTime<Utc>,
+    parent_execution_id: Option<Uuid>,
+    backfill_id: Option<Uuid>,
 ) -> StorageResult<Option<(Execution, Vec<TaskInstance>)>> {
     let now_ms = now.timestamp_millis();
     let exec_id = Uuid::now_v7();
@@ -82,10 +84,10 @@ async fn insert_job_execution_and_tasks(
         r#"
         INSERT INTO executions (
             id, namespace_id, target_kind, target_id, workflow_version, parent_execution_id,
-            trigger_kind, scheduled_time, status, params_json, context_json, timeout_ms,
-            traceparent, created_at, updated_at
+            backfill_id, trigger_kind, scheduled_time, status, params_json, context_json,
+            timeout_ms, traceparent, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, '{}', ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)
         ON CONFLICT (target_kind, target_id, scheduled_time)
             WHERE trigger_kind = 'schedule'
         DO NOTHING
@@ -95,6 +97,8 @@ async fn insert_job_execution_and_tasks(
     .bind(job.namespace_id.to_string())
     .bind(TargetKind::Job.as_str())
     .bind(job.id.to_string())
+    .bind(parent_execution_id.map(|id| id.to_string()))
+    .bind(backfill_id.map(|id| id.to_string()))
     .bind(trigger_kind.as_str())
     .bind(scheduled_time.map(|t| t.timestamp_millis()))
     .bind(ExecutionStatus::Pending.as_str())
@@ -467,6 +471,8 @@ pub(super) async fn fire_job_schedule(
                     req.traceparent.clone(),
                     TaskInstanceStatus::Ready,
                     now,
+                    None,
+                    None,
                 )
                 .await?
                 {
@@ -507,6 +513,8 @@ pub(super) async fn fire_job_schedule(
                     req.traceparent.clone(),
                     TaskInstanceStatus::Ready,
                     now,
+                    None,
+                    None,
                 )
                 .await?
                 {
@@ -545,6 +553,8 @@ pub(super) async fn fire_job_schedule(
                     req.traceparent.clone(),
                     TaskInstanceStatus::Ready,
                     now,
+                    None,
+                    None,
                 )
                 .await?
                 {
@@ -584,6 +594,8 @@ pub(super) async fn fire_job_schedule(
                     req.traceparent.clone(),
                     initial_status,
                     now,
+                    None,
+                    None,
                 )
                 .await?
                 {
@@ -617,6 +629,16 @@ pub(super) async fn trigger_job_manual(
     params_json: serde_json::Value,
     traceparent: Option<String>,
 ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
+    trigger_job_with_kind(store, job_id, TriggerKind::Manual, params_json, traceparent).await
+}
+
+pub(super) async fn trigger_job_with_kind(
+    store: &SqliteStore,
+    job_id: Uuid,
+    trigger_kind: TriggerKind,
+    params_json: serde_json::Value,
+    traceparent: Option<String>,
+) -> StorageResult<(Execution, Vec<TaskInstance>)> {
     let now = Utc::now();
     let mut tx = store.begin_immediate().await?;
     let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
@@ -632,12 +654,14 @@ pub(super) async fn trigger_job_manual(
     let created = insert_job_execution_and_tasks(
         &mut tx,
         &job,
-        TriggerKind::Manual,
+        trigger_kind,
         None,
         params_json,
         traceparent,
         TaskInstanceStatus::Ready,
         now,
+        None,
+        None,
     )
     .await?
     .ok_or_else(|| StorageError::Internal("manual execution insert returned 0 rows".into()))?;

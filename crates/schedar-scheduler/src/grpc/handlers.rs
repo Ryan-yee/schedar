@@ -457,6 +457,36 @@ pub(crate) async fn handle_task_completed(
     }
 }
 
+pub(crate) async fn handle_task_progress(
+    storage: &dyn Storage,
+    worker_id: Uuid,
+    progress: v1::TaskProgress,
+) {
+    let Some((task_instance_id, attempt_id)) =
+        parse_task_attempt_ids(&progress.task_instance_id, &progress.attempt_id)
+    else {
+        tracing::warn!(worker_id = %worker_id, "invalid UUID in TaskProgress");
+        return;
+    };
+    if let Err(err) = storage
+        .update_task_progress(
+            task_instance_id,
+            attempt_id,
+            progress.percent as i32,
+            &progress.message,
+        )
+        .await
+    {
+        tracing::warn!(
+            worker_id = %worker_id,
+            task_instance_id = %task_instance_id,
+            attempt_id = %attempt_id,
+            error = %err,
+            "failed to persist TaskProgress"
+        );
+    }
+}
+
 pub(crate) async fn handle_drain(
     storage: &dyn Storage,
     hub: &ControlHub,

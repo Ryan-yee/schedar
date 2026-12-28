@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
 use super::mapreduce::maybe_spawn_reduce_tx;
+use super::triggers::fire_workflow_triggers_tx;
 use super::workflows::{evaluate_workflow_dag_tx, promote_next_queued_workflow_execution_tx};
 
 use super::rows::{row_to_execution, row_to_task_attempt, row_to_task_instance};
 use super::SqliteStore;
-use crate::common::{compute_execution_status, parse_enum, parse_opt_uuid, parse_uuid};
+use crate::common::{compute_execution_status, parse_enum, parse_json, parse_opt_uuid, parse_uuid};
 use crate::error::{StorageError, StorageResult};
 use crate::traits::{CancelAffectedTask, ExecutionDetail, ExecutionFilter};
 
@@ -33,7 +34,7 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
     error_message: Option<&str>,
 ) -> StorageResult<(ExecutionStatus, bool, usize)> {
     let exec_row = sqlx::query(
-        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message FROM executions WHERE id = ?",
+        "SELECT namespace_id, target_kind, target_id, status, cancel_requested_at, error_message, context_json FROM executions WHERE id = ?",
     )
     .bind(execution_id.to_string())
     .fetch_optional(&mut **tx)
@@ -53,8 +54,10 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
         .try_get::<Option<i64>, _>("cancel_requested_at")?
         .is_some();
     let existing_err: Option<String> = exec_row.try_get("error_message")?;
+    let ctx_raw: String = exec_row.try_get("context_json")?;
+    let ctx_json = parse_json("executions.context_json", &ctx_raw)?;
 
-    let (spawned_reduce, activated_tasks) = match target_kind {
+    let (spawned_reduce, mut activated_tasks) = match target_kind {
         TargetKind::Job => (
             maybe_spawn_reduce_tx(tx, execution_id, cancel_requested, now_ms).await?,
             0usize,
@@ -133,6 +136,16 @@ pub(super) async fn recompute_execution_status_with_reduce_tx(
                     promote_next_queued_workflow_execution_tx(tx, target_id, now_ms).await?;
                 }
             }
+            activated_tasks += fire_workflow_triggers_tx(
+                tx,
+                target_kind,
+                target_id,
+                execution_id,
+                new_status,
+                &ctx_json,
+                now_ms,
+            )
+            .await?;
         }
     }
 

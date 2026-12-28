@@ -1,0 +1,362 @@
+//! Inbound webhook triggers and cross-workflow terminal event trigger handlers.
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use schedar_core::{
+    generate_traceparent, generate_webhook_token, hash_token, verify_hmac_sha256_hex, TargetKind,
+    TriggerKind, WebhookTrigger, WorkflowTrigger, DEFAULT_NAMESPACE,
+};
+use schedar_storage::{CreateWebhookTrigger, CreateWorkflowTrigger};
+use uuid::Uuid;
+
+use super::namespaces::resolve_namespace_for_write;
+use crate::auth::{record_audit, RequireAdmin, RequireViewer};
+use crate::dto::{
+    CreateWebhookTriggerRequest, CreateWebhookTriggerResponse, CreateWorkflowTriggerRequest,
+    ListResponse, NamespaceQuery, WebhookInvokeResponse, WebhookTriggerListResponse,
+    WorkflowTriggerListResponse,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+const SIGNATURE_HEADER: &str = "x-schedar-signature-256";
+
+async fn resolve_namespace_filter(
+    state: &AppState,
+    raw: Option<&str>,
+) -> ApiResult<Option<Option<Uuid>>> {
+    match raw.map(str::trim) {
+        Some("") | None => Ok(Some(None)),
+        Some(name) => match state.storage.get_namespace_by_name(name).await? {
+            Some(ns) => Ok(Some(Some(ns.id))),
+            None if name == DEFAULT_NAMESPACE => Ok(Some(Some(
+                state.storage.ensure_default_namespace().await?.id,
+            ))),
+            None => Ok(None),
+        },
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/triggers/webhooks",
+    tag = "triggers",
+    params(NamespaceQuery),
+    responses((status = 200, description = "List webhook triggers", body = WebhookTriggerListResponse))
+)]
+pub async fn list_webhook_triggers(
+    State(state): State<AppState>,
+    _principal: RequireViewer,
+    Query(query): Query<NamespaceQuery>,
+) -> ApiResult<Json<ListResponse<WebhookTrigger>>> {
+    let Some(namespace_id) = resolve_namespace_filter(&state, query.namespace.as_deref()).await?
+    else {
+        return Ok(Json(ListResponse::new(Vec::new())));
+    };
+    let items = state.storage.list_webhook_triggers(namespace_id).await?;
+    Ok(Json(ListResponse::new(items)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/triggers/webhooks",
+    tag = "triggers",
+    request_body = CreateWebhookTriggerRequest,
+    responses((status = 201, description = "Webhook trigger created", body = CreateWebhookTriggerResponse))
+)]
+pub async fn create_webhook_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Json(req): Json<CreateWebhookTriggerRequest>,
+) -> ApiResult<(StatusCode, Json<CreateWebhookTriggerResponse>)> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("webhook trigger name is required"));
+    }
+    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+
+    // Verify target exists.
+    match req.target_kind {
+        TargetKind::Job => {
+            if state.storage.get_job(req.target_id).await?.is_none() {
+                return Err(ApiError::not_found(format!(
+                    "job `{}` not found",
+                    req.target_id
+                )));
+            }
+        }
+        TargetKind::Workflow => {
+            if state.storage.get_workflow(req.target_id).await?.is_none() {
+                return Err(ApiError::not_found(format!(
+                    "workflow `{}` not found",
+                    req.target_id
+                )));
+            }
+        }
+    }
+
+    let (token, token_prefix, token_hash) = generate_webhook_token()?;
+    let trigger = state
+        .storage
+        .create_webhook_trigger(CreateWebhookTrigger {
+            namespace_id: ns.id,
+            name: name.to_string(),
+            target_kind: req.target_kind,
+            target_id: req.target_id,
+            token_prefix,
+            token_hash,
+            signing_secret: req.signing_secret.filter(|s| !s.trim().is_empty()),
+            enabled: req.enabled,
+        })
+        .await?;
+
+    record_audit(
+        &state,
+        &principal,
+        Some(trigger.namespace_id),
+        "webhook_trigger.create",
+        "webhook_trigger",
+        Some(trigger.id.to_string()),
+        serde_json::json!({ "name": trigger.name, "target_kind": trigger.target_kind, "target_id": trigger.target_id }),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateWebhookTriggerResponse { trigger, token }),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/triggers/webhooks/{id}",
+    tag = "triggers",
+    params(("id" = Uuid, Path, description = "Webhook trigger ID")),
+    responses(
+        (status = 204, description = "Webhook trigger deleted"),
+        (status = 404, description = "Webhook trigger not found")
+    )
+)]
+pub async fn delete_webhook_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    if !state.storage.delete_webhook_trigger(id).await? {
+        return Err(ApiError::not_found(format!(
+            "webhook trigger `{id}` not found"
+        )));
+    }
+    record_audit(
+        &state,
+        &principal,
+        None,
+        "webhook_trigger.delete",
+        "webhook_trigger",
+        Some(id.to_string()),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/triggers/webhook/{token}",
+    tag = "triggers",
+    params(("token" = String, Path, description = "Webhook bearer token")),
+    request_body = serde_json::Value,
+    responses(
+        (status = 202, description = "Webhook accepted and execution queued", body = WebhookInvokeResponse),
+        (status = 401, description = "Invalid webhook token or HMAC signature")
+    )
+)]
+pub async fn invoke_webhook_trigger(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<WebhookInvokeResponse>)> {
+    let token_hash = hash_token(token.trim());
+    let rec = state
+        .storage
+        .lookup_webhook_trigger_by_hash(&token_hash)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("invalid or disabled webhook token"))?;
+
+    if let Some(secret) = rec.signing_secret.as_deref().filter(|s| !s.is_empty()) {
+        let sig = headers
+            .get(SIGNATURE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !verify_hmac_sha256_hex(secret.as_bytes(), &body, sig) {
+            return Err(ApiError::unauthorized("invalid webhook HMAC signature"));
+        }
+    }
+
+    let params_json: serde_json::Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::bad_request(format!("invalid JSON webhook body: {err}")))?
+    };
+
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(generate_traceparent);
+
+    let (execution, _tasks) = match rec.trigger.target_kind {
+        TargetKind::Job => {
+            state
+                .storage
+                .trigger_job_with_kind(
+                    rec.trigger.target_id,
+                    TriggerKind::Api,
+                    params_json,
+                    Some(traceparent),
+                )
+                .await?
+        }
+        TargetKind::Workflow => {
+            state
+                .storage
+                .trigger_workflow_with_kind(
+                    rec.trigger.target_id,
+                    TriggerKind::Api,
+                    params_json,
+                    Some(traceparent),
+                )
+                .await?
+        }
+    };
+    state.bridge.notify_task_ready();
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(WebhookInvokeResponse {
+            execution_id: execution.id,
+            execution,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/triggers/workflows",
+    tag = "triggers",
+    params(NamespaceQuery),
+    responses((status = 200, description = "List cross-workflow triggers", body = WorkflowTriggerListResponse))
+)]
+pub async fn list_workflow_triggers(
+    State(state): State<AppState>,
+    _principal: RequireViewer,
+    Query(query): Query<NamespaceQuery>,
+) -> ApiResult<Json<ListResponse<WorkflowTrigger>>> {
+    let Some(namespace_id) = resolve_namespace_filter(&state, query.namespace.as_deref()).await?
+    else {
+        return Ok(Json(ListResponse::new(Vec::new())));
+    };
+    let items = state.storage.list_workflow_triggers(namespace_id).await?;
+    Ok(Json(ListResponse::new(items)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/triggers/workflows",
+    tag = "triggers",
+    request_body = CreateWorkflowTriggerRequest,
+    responses((status = 201, description = "Workflow trigger created", body = WorkflowTrigger))
+)]
+pub async fn create_workflow_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Json(req): Json<CreateWorkflowTriggerRequest>,
+) -> ApiResult<(StatusCode, Json<WorkflowTrigger>)> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("workflow trigger name is required"));
+    }
+    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+
+    if state
+        .storage
+        .get_workflow(req.target_workflow_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!(
+            "target workflow `{}` not found",
+            req.target_workflow_id
+        )));
+    }
+
+    let trigger = state
+        .storage
+        .create_workflow_trigger(CreateWorkflowTrigger {
+            namespace_id: ns.id,
+            name: name.to_string(),
+            source_kind: req.source_kind,
+            source_id: req.source_id,
+            on_status: req.on_status,
+            target_workflow_id: req.target_workflow_id,
+            enabled: req.enabled,
+        })
+        .await?;
+
+    record_audit(
+        &state,
+        &principal,
+        Some(trigger.namespace_id),
+        "workflow_trigger.create",
+        "workflow_trigger",
+        Some(trigger.id.to_string()),
+        serde_json::json!({
+            "name": trigger.name,
+            "source_kind": trigger.source_kind,
+            "source_id": trigger.source_id,
+            "target_workflow_id": trigger.target_workflow_id,
+        }),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(trigger)))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/triggers/workflows/{id}",
+    tag = "triggers",
+    params(("id" = Uuid, Path, description = "Workflow trigger ID")),
+    responses(
+        (status = 204, description = "Workflow trigger deleted"),
+        (status = 404, description = "Workflow trigger not found")
+    )
+)]
+pub async fn delete_workflow_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    if !state.storage.delete_workflow_trigger(id).await? {
+        return Err(ApiError::not_found(format!(
+            "workflow trigger `{id}` not found"
+        )));
+    }
+    record_audit(
+        &state,
+        &principal,
+        None,
+        "workflow_trigger.delete",
+        "workflow_trigger",
+        Some(id.to_string()),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}

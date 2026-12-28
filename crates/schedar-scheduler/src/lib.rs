@@ -2,10 +2,12 @@
 
 pub mod alerts;
 pub mod archiver;
+pub mod backfill;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
 pub mod events;
+pub mod gc;
 pub mod grpc;
 pub mod hub;
 pub mod reaper;

@@ -230,6 +230,51 @@ pub fn plan_schedule_fire(
     }
 }
 
+/// Hard upper bound on cron slots expanded for a single backfill.
+pub const MAX_BACKFILL_SLOTS: usize = 1000;
+
+/// Expands all UTC fire times of `cron_expr` evaluated in `tz_name` within the inclusive
+/// window `[start_time, end_time]`, rejecting results exceeding `max_slots`.
+pub fn expand_cron_slots(
+    cron_expr: &str,
+    tz_name: &str,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    max_slots: usize,
+) -> Result<Vec<DateTime<Utc>>, CoreError> {
+    if start_time > end_time {
+        return Err(CoreError::InvalidSchedule(
+            "backfill start_time must be <= end_time".into(),
+        ));
+    }
+    if max_slots == 0 {
+        return Err(CoreError::InvalidSchedule("max_slots must be >= 1".into()));
+    }
+    let _ = parse_cron(cron_expr)?;
+    let _ = parse_timezone(tz_name)?;
+
+    let mut slots = Vec::new();
+    let mut cursor = start_time - chrono::Duration::milliseconds(1);
+    loop {
+        let next = match next_fire_time(cron_expr, tz_name, cursor) {
+            Ok(dt) => dt,
+            Err(CoreError::NoNextFireTime { .. }) => break,
+            Err(e) => return Err(e),
+        };
+        if next > end_time {
+            break;
+        }
+        if slots.len() >= max_slots {
+            return Err(CoreError::InvalidSchedule(format!(
+                "backfill time window exceeds maximum of {max_slots} slots"
+            )));
+        }
+        slots.push(next);
+        cursor = next;
+    }
+    Ok(slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +524,60 @@ mod tests {
         assert_eq!(none_plan.next_fire_at, None);
         assert!(!none_plan.disable_job);
         assert_eq!(none_plan.skipped_slots, 0);
+    }
+
+    #[test]
+    fn expand_cron_slots_inclusive_dst_and_cap() {
+        // Inclusive bounds: 10:00, 10:05, 10:10
+        let slots = expand_cron_slots(
+            "*/5 * * * *",
+            "UTC",
+            utc("2026-06-15T10:00:00Z"),
+            utc("2026-06-15T10:10:00Z"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                utc("2026-06-15T10:00:00Z"),
+                utc("2026-06-15T10:05:00Z"),
+                utc("2026-06-15T10:10:00Z"),
+            ]
+        );
+
+        // DST fall-back: 01:30 America/New_York fires only once on 2024-11-03.
+        let dst_slots = expand_cron_slots(
+            "30 1 * * *",
+            "America/New_York",
+            utc("2024-11-03T04:00:00Z"),
+            utc("2024-11-04T08:00:00Z"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            dst_slots,
+            vec![utc("2024-11-03T05:30:00Z"), utc("2024-11-04T06:30:00Z"),]
+        );
+
+        // Exceeds cap.
+        assert!(expand_cron_slots(
+            "*/5 * * * *",
+            "UTC",
+            utc("2026-06-15T10:00:00Z"),
+            utc("2026-06-15T10:15:00Z"),
+            3,
+        )
+        .is_err());
+
+        // Invalid range.
+        assert!(expand_cron_slots(
+            "*/5 * * * *",
+            "UTC",
+            utc("2026-06-15T11:00:00Z"),
+            utc("2026-06-15T10:00:00Z"),
+            10,
+        )
+        .is_err());
     }
 }

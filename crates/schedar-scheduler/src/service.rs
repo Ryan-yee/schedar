@@ -14,10 +14,12 @@ use uuid::Uuid;
 
 pub use crate::alerts::{dispatch_due_alerts, run_alert_dispatcher_loop, AlertDispatcherConfig};
 pub use crate::archiver::{archive_due_attempts, run_log_archiver_loop, LogArchiverConfig};
+pub use crate::backfill::{run_backfill_loop, BackfillLoopConfig};
 pub use crate::config::SchedulerConfig;
 use crate::dispatcher::{run_dispatcher_loop, DispatcherConfig};
 pub use crate::error::SchedulerError;
 use crate::events::run_event_listener_loop;
+pub use crate::gc::{run_gc_loop, GcConfig};
 use crate::grpc::{GrpcConfig, WorkerGrpcService};
 use crate::hub::{ControlHub, LogHub};
 use crate::reaper::{run_reaper_loop, run_scheduler_heartbeat_loop, ReaperConfig};
@@ -101,6 +103,14 @@ impl SchedulerHandle {
         attempt_id: Uuid,
     ) -> broadcast::Receiver<TaskAttemptStatus> {
         self.hub.subscribe_task_done(attempt_id).await
+    }
+
+    /// Updates local draining state for a connected worker and wakes the dispatcher on resume.
+    pub async fn set_worker_draining(&self, worker_id: Uuid, draining: bool) {
+        self.hub.workers().set_draining(worker_id, draining).await;
+        if !draining {
+            self.hub.notify_task_ready();
+        }
     }
 }
 
@@ -233,6 +243,28 @@ impl SchedulerService {
             loop_token.clone(),
         ));
 
+        let backfill_handle = tokio::spawn(run_backfill_loop(
+            Arc::clone(&self.storage),
+            self.hub.clone(),
+            BackfillLoopConfig {
+                poll_interval: self.config.backfill_poll_interval,
+                ..BackfillLoopConfig::default()
+            },
+            loop_token.clone(),
+        ));
+
+        let gc_handle = (self.config.retention_days > 0).then(|| {
+            tokio::spawn(run_gc_loop(
+                Arc::clone(&self.storage),
+                GcConfig {
+                    retention_days: self.config.retention_days,
+                    interval: self.config.gc_interval,
+                    batch_size: 500,
+                },
+                loop_token.clone(),
+            ))
+        });
+
         let archiver_handle = self.config.log_archive.clone().map(|archive| {
             tokio::spawn(run_log_archiver_loop(
                 Arc::clone(&self.storage),
@@ -284,8 +316,12 @@ impl SchedulerService {
                 heartbeat_handle,
                 events_handle,
                 alerts_handle,
+                backfill_handle,
             );
             if let Some(h) = archiver_handle {
+                let _ = h.await;
+            }
+            if let Some(h) = gc_handle {
                 let _ = h.await;
             }
         };

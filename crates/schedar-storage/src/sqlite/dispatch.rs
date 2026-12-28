@@ -482,3 +482,34 @@ pub(super) async fn complete_task_attempt(
         activated_tasks,
     }))
 }
+
+pub(super) async fn update_task_progress(
+    store: &SqliteStore,
+    task_instance_id: Uuid,
+    attempt_id: Uuid,
+    percent: i32,
+    message: &str,
+) -> StorageResult<bool> {
+    let clamped = percent.clamp(0, 100);
+    let trimmed: String = message.chars().take(512).collect();
+    let now_ms = Utc::now().timestamp_millis();
+    let res = sqlx::query(
+        r#"
+        UPDATE task_instances
+        SET progress_percent = ?,
+            progress_message = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND current_attempt_id = ?
+          AND status IN ('dispatched', 'running')
+        "#,
+    )
+    .bind(clamped)
+    .bind(&trimmed)
+    .bind(now_ms)
+    .bind(task_instance_id.to_string())
+    .bind(attempt_id.to_string())
+    .execute(store.write_pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
+}

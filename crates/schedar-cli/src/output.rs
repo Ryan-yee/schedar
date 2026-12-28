@@ -4,8 +4,8 @@ use std::io;
 
 use anyhow::Result;
 use schedar_core::{
-    AlertChannel, AlertDelivery, Execution, Job, ScheduleKind, SecretMetadata, Worker, Workflow,
-    WorkflowVersion,
+    AlertChannel, AlertDelivery, Backfill, Execution, Job, ScheduleKind, SecretMetadata, Worker,
+    Workflow, WorkflowVersion,
 };
 use serde::Serialize;
 
@@ -401,5 +401,60 @@ pub fn print_workflow_versions(versions: &[WorkflowVersion], json: bool) -> Resu
             v.created_at.to_rfc3339()
         );
     }
+    Ok(())
+}
+
+pub fn print_backfills(backfills: &[Backfill], namespace: &str, json: bool) -> Result<()> {
+    if json {
+        return print_json(&backfills);
+    }
+    if backfills.is_empty() {
+        println!("No backfills in namespace `{namespace}`.");
+        return Ok(());
+    }
+    println!(
+        "{:<38} {:<10} {:<10} {:<10} {:<12} CREATED AT",
+        "ID", "TARGET", "STATUS", "PROGRESS", "SKIP/FAIL"
+    );
+    for bf in backfills {
+        println!(
+            "{:<38} {:<10} {:<10} {:<10} {:<12} {}",
+            bf.id,
+            bf.target_kind,
+            bf.status,
+            format!("{}/{}", bf.next_slot_index, bf.total_slots),
+            format!("{}/{}", bf.skipped_slots, bf.failed_slots),
+            bf.created_at.to_rfc3339()
+        );
+    }
+    Ok(())
+}
+
+pub fn print_backfill(bf: &Backfill, json: bool) -> Result<()> {
+    if json {
+        return print_json(bf);
+    }
+    println!("Backfill: {} ({})", bf.id, bf.status);
+    println!("  Target:   {} {}", bf.target_kind, bf.target_id);
+    println!(
+        "  Window:   {} .. {}",
+        bf.start_time.to_rfc3339(),
+        bf.end_time.to_rfc3339()
+    );
+    println!(
+        "  Slots:    {}/{} scheduled (completed={}, failed={}, skipped={})",
+        bf.next_slot_index, bf.total_slots, bf.completed_slots, bf.failed_slots, bf.skipped_slots
+    );
+    Ok(())
+}
+
+pub fn print_worker_status(worker: &Worker, json: bool) -> Result<()> {
+    if json {
+        return print_json(worker);
+    }
+    println!(
+        "Worker {} ({}) status: {}",
+        worker.worker_key, worker.id, worker.status
+    );
     Ok(())
 }

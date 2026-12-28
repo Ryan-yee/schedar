@@ -320,6 +320,25 @@ pub(crate) fn tags_match(required: &[String], worker_tags: &[String]) -> bool {
     required.iter().all(|req| worker_tags.contains(req))
 }
 
+/// Merges override JSON keys onto a base JSON object (falling back to `override_val` if either
+/// side is not an object).
+pub(crate) fn merge_json_params(
+    base: &serde_json::Value,
+    override_val: &serde_json::Value,
+) -> serde_json::Value {
+    match (base, override_val) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+            let mut merged = b.clone();
+            for (k, v) in o {
+                merged.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(merged)
+        }
+        (_, serde_json::Value::Null) => base.clone(),
+        (_, other) => other.clone(),
+    }
+}
+
 pub(crate) fn validate_create_workflow(req: &CreateWorkflow) -> StorageResult<()> {
     if req.name.trim().is_empty() {
         return Err(StorageError::InvalidArgument(
