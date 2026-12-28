@@ -121,8 +121,8 @@ jobs:
   build-binaries:
     name: Build (${{ matrix.target }})
     needs: [verify-tag, build-ui]
-    fail-fast: false
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -311,6 +311,17 @@ jobs:
           python -m pip install --upgrade build
           python -m build sdks/python
 
+      - id: check-pypi
+        name: Check PyPI configuration
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "${PYPI_API_TOKEN}" ]; then
+            echo "has_token=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_token=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Publish to PyPI (OIDC Trusted Publishing)
         if: vars.ENABLE_PYPI_PUBLISH == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -318,14 +329,14 @@ jobs:
           packages-dir: sdks/python/dist
 
       - name: Publish to PyPI (API token fallback)
-        if: vars.ENABLE_PYPI_PUBLISH != 'true' && secrets.PYPI_API_TOKEN != ''
+        if: vars.ENABLE_PYPI_PUBLISH != 'true' && steps.check-pypi.outputs.has_token == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: sdks/python/dist
           password: ${{ secrets.PYPI_API_TOKEN }}
 
       - name: Skip notice when PyPI is not configured
-        if: vars.ENABLE_PYPI_PUBLISH != 'true' && secrets.PYPI_API_TOKEN == ''
+        if: vars.ENABLE_PYPI_PUBLISH != 'true' && steps.check-pypi.outputs.has_token != 'true'
         run: |
           echo "SKIP: Neither ENABLE_PYPI_PUBLISH=true (OIDC) nor PYPI_API_TOKEN is configured."
 
@@ -343,6 +354,8 @@ jobs:
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.0"
 
       - name: Build, test, and stage Maven artifacts
         env:
@@ -385,8 +398,19 @@ jobs:
       - name: Pack NuGet package
         run: dotnet pack sdks/csharp/src/Schedar.Sdk/Schedar.Sdk.csproj -c Release -o dist-nuget
 
+      - id: check-nuget
+        name: Check NuGet configuration
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -n "${NUGET_API_KEY}" ]; then
+            echo "has_key=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_key=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: NuGet Login (OIDC Trusted Publishing)
-        if: secrets.NUGET_API_KEY == ''
+        if: steps.check-nuget.outputs.has_key != 'true'
         id: nuget-login
         uses: NuGet/login@v1
         with:
