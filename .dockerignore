@@ -7,3 +7,6 @@ ui/node_modules
 *.db-shm
 .env
 docs
+sdks
+deploy
+tests
