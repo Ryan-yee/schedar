@@ -3,6 +3,9 @@ name = "schedar-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Worker runtime, executors, log redaction, and gRPC session agent for Schedar"
 
 [dependencies]
 schedar-core = { workspace = true }

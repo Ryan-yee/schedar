@@ -53,6 +53,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check proto copy is in sync
+        run: diff -u proto/schedar/worker/v1/worker.proto crates/schedar-proto/proto/schedar/worker/v1/worker.proto
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

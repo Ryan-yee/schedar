@@ -2,6 +2,20 @@
 
 Lightweight C++17 worker SDK for registering and executing Schedar `sdk` handlers over the persistent bidirectional gRPC stream. Includes a self-contained JSON parser/serializer and raw/Base64 secret redactor with zero third-party JSON dependencies.
 
+## Install via CMake `FetchContent`
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    schedar_sdk
+    GIT_REPOSITORY https://github.com/Ryan-yee/schedar.git
+    GIT_TAG        v0.3.0
+    SOURCE_SUBDIR  sdks/cpp
+)
+FetchContent_MakeAvailable(schedar_sdk)
+target_link_libraries(my_worker PRIVATE schedar_sdk)
+```
+
 ## Build & Test
 
 ```bash

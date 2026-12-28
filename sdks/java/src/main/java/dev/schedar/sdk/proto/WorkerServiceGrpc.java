@@ -1,4 +1,4 @@
-package io.schedar.sdk.proto;
+package dev.schedar.sdk.proto;
 
 import io.grpc.CallOptions;
 import io.grpc.Channel;

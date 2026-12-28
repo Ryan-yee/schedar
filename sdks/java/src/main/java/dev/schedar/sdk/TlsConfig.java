@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 /** Optional TLS / mTLS client configuration for the scheduler gRPC endpoint. */
 public final class TlsConfig {

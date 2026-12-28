@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 /** Specification for a dynamically spawned MapReduce subtask. */
 public record SubtaskSpec(String nodeKey, Object params, Object executorConfig, int priority) {

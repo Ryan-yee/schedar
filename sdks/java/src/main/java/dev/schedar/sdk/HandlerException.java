@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 /** Structured exception returned by task handlers to control failure codes and exit codes. */
 public class HandlerException extends RuntimeException {

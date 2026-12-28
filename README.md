@@ -97,6 +97,21 @@ docker run --rm -p 8080:8080 -p 50051:50051 -v schedar-data:/var/lib/schedar sch
 
 ---
 
+## Official SDKs
+
+All 6 worker SDKs share the same bidirectional gRPC protocol (`schedar.worker.v1.WorkerService/Connect`). See [Multi-Language SDKs](./docs/sdks.md) for the full contract and conformance suite.
+
+| Language | Package / Module | Install Command |
+| --- | --- | --- |
+| Rust | `schedar-sdk` | `cargo add schedar-sdk` |
+| Go | `schedar.dev/sdk/go` | `go get schedar.dev/sdk/go@v0.3.0` |
+| Python | `schedar-sdk` | `pip install schedar-sdk` |
+| Java 17+ | `dev.schedar:schedar-sdk` | `implementation("dev.schedar:schedar-sdk:0.3.0")` |
+| C++17+ | `schedar_sdk` | CMake `FetchContent` (`GIT_TAG v0.3.0`, `SOURCE_SUBDIR sdks/cpp`) |
+| C# / .NET 8+ | `Schedar.Sdk` | `dotnet add package Schedar.Sdk --version 0.3.0` |
+
+---
+
 ## Documentation
 
 - [Architecture Overview](./docs/architecture.md)

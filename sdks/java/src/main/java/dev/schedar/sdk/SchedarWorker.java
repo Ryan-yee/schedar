@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
@@ -14,8 +14,8 @@ import io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.schedar.sdk.proto.WorkerProto;
-import io.schedar.sdk.proto.WorkerServiceGrpc;
+import dev.schedar.sdk.proto.WorkerProto;
+import dev.schedar.sdk.proto.WorkerServiceGrpc;
 import java.io.File;
 import java.net.InetAddress;
 import java.net.URI;

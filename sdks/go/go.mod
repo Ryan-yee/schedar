@@ -1,4 +1,4 @@
-module github.com/schedar-io/schedar/sdks/go
+module schedar.dev/sdk/go
 
 go 1.24.0
 

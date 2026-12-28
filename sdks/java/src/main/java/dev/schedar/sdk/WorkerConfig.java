@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 import java.time.Duration;
 import java.util.List;

@@ -62,4 +62,15 @@ if(SCHEDAR_BUILD_GRPC)
 
     add_executable(schedar_conformance_worker examples/conformance_worker.cpp)
     target_link_libraries(schedar_conformance_worker PRIVATE schedar_sdk)
+
+    include(GNUInstallDirs)
+    install(
+        TARGETS schedar_sdk
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+    install(
+        DIRECTORY include/schedar
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
 endif()

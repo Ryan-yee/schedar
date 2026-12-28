@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	workerv1 "github.com/schedar-io/schedar/sdks/go/proto/workerv1"
+	workerv1 "schedar.dev/sdk/go/proto/workerv1"
 )
 
 func TestSecretRedactorPlainAndBase64(t *testing.T) {

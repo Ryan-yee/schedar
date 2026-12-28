@@ -5,7 +5,7 @@ Lightweight Java 17+ worker SDK for registering and executing Schedar `sdk` hand
 ## Quickstart
 
 ```java
-import io.schedar.sdk.SchedarWorker;
+import dev.schedar.sdk.SchedarWorker;
 import java.util.Map;
 
 SchedarWorker worker = SchedarWorker.builder("http://127.0.0.1:50051", "billing-worker-1")

@@ -1,4 +1,4 @@
-package io.schedar.sdk.proto;
+package dev.schedar.sdk.proto;
 
 import com.google.protobuf.CodedInputStream;
 import com.google.protobuf.CodedOutputStream;

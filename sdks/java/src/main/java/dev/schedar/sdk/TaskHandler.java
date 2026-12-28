@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 /** Functional handler invoked for matching {@code executor_type: "sdk"} tasks. */
 @FunctionalInterface

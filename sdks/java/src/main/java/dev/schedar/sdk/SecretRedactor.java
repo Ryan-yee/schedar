@@ -1,4 +1,4 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;

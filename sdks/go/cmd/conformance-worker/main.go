@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	schedar "github.com/schedar-io/schedar/sdks/go"
+	schedar "schedar.dev/sdk/go"
 )
 
 func envOr(key, fallback string) string {

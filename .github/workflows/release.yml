@@ -57,6 +57,21 @@ jobs:
           if cargo_ver != version:
               raise SystemExit(f"Version mismatch: tag={version} vs Cargo.toml={cargo_ver}")
 
+          py_text = pathlib.Path("sdks/python/pyproject.toml").read_text(encoding="utf-8")
+          py_m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', py_text)
+          if not py_m or py_m.group(1) != version:
+              raise SystemExit(f"Version mismatch: tag={version} vs sdks/python/pyproject.toml={py_m.group(1) if py_m else None}")
+
+          java_text = pathlib.Path("sdks/java/build.gradle.kts").read_text(encoding="utf-8")
+          java_m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', java_text)
+          if not java_m or java_m.group(1) != version:
+              raise SystemExit(f"Version mismatch: tag={version} vs sdks/java/build.gradle.kts={java_m.group(1) if java_m else None}")
+
+          cs_text = pathlib.Path("sdks/csharp/src/Schedar.Sdk/Schedar.Sdk.csproj").read_text(encoding="utf-8")
+          cs_m = re.search(r"<Version>([^<]+)</Version>", cs_text)
+          if not cs_m or cs_m.group(1) != version:
+              raise SystemExit(f"Version mismatch: tag={version} vs Schedar.Sdk.csproj={cs_m.group(1) if cs_m else None}")
+
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           sec = re.search(
               rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
@@ -243,3 +258,159 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish-rust-sdk:
+    name: Publish Rust SDK (crates.io)
+    needs: [verify-tag]
+    if: needs.verify-tag.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "SKIP: CARGO_REGISTRY_TOKEN is not configured."
+            exit 0
+          fi
+          for crate in schedar-core schedar-proto schedar-worker schedar-sdk; do
+            cargo publish --locked -p "${crate}"
+            if [ "${crate}" != "schedar-sdk" ]; then
+              sleep 30
+            fi
+          done
+
+  publish-python-sdk:
+    name: Publish Python SDK (PyPI)
+    needs: [verify-tag]
+    if: needs.verify-tag.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build sdks/python
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: vars.ENABLE_PYPI_PUBLISH == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: sdks/python/dist
+
+      - name: Publish to PyPI (API token fallback)
+        if: vars.ENABLE_PYPI_PUBLISH != 'true' && secrets.PYPI_API_TOKEN != ''
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: sdks/python/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+      - name: Skip notice when PyPI is not configured
+        if: vars.ENABLE_PYPI_PUBLISH != 'true' && secrets.PYPI_API_TOKEN == ''
+        run: echo "SKIP: Neither ENABLE_PYPI_PUBLISH=true (OIDC) nor PYPI_API_TOKEN is configured."
+
+  publish-java-sdk:
+    name: Publish Java SDK (Maven Central)
+    needs: [verify-tag]
+    if: needs.verify-tag.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build, test, and stage Maven artifacts
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: gradle -p sdks/java --no-daemon check publishMavenJavaPublicationToStagingRepository
+
+      - name: Upload bundle to Sonatype Central Portal
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "${MAVEN_CENTRAL_USERNAME}" ] || [ -z "${MAVEN_CENTRAL_PASSWORD}" ] || [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "SKIP: MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_PASSWORD, or GPG_PRIVATE_KEY is not configured."
+            exit 0
+          fi
+          (cd sdks/java/build/staging-deploy && zip -r "${RUNNER_TEMP}/schedar-java-bundle.zip" .)
+          curl --fail-with-body -X POST \
+            -u "${MAVEN_CENTRAL_USERNAME}:${MAVEN_CENTRAL_PASSWORD}" \
+            -F "bundle=@${RUNNER_TEMP}/schedar-java-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC"
+
+  publish-csharp-sdk:
+    name: Publish C# SDK (NuGet)
+    needs: [verify-tag]
+    if: needs.verify-tag.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Pack NuGet package
+        run: dotnet pack sdks/csharp/src/Schedar.Sdk/Schedar.Sdk.csproj -c Release -o dist-nuget
+
+      - name: Push to NuGet.org
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -z "${NUGET_API_KEY}" ]; then
+            echo "SKIP: NUGET_API_KEY is not configured."
+            exit 0
+          fi
+          dotnet nuget push dist-nuget/*.nupkg \
+            --api-key "${NUGET_API_KEY}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+  warm-go-proxy:
+    name: Warm Go Module Proxy (schedar.dev/sdk/go)
+    needs: [verify-tag]
+    if: needs.verify-tag.outputs.is_tag_push == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Trigger proxy.golang.org indexing when Go tag exists
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          GO_TAG="sdks/go/${TAG}"
+          if ! git rev-parse -q --verify "refs/tags/${GO_TAG}" >/dev/null; then
+            echo "SKIP: Git tag ${GO_TAG} does not exist yet."
+            exit 0
+          fi
+          curl -fsS "https://proxy.golang.org/schedar.dev/sdk/go/@v/${TAG}.info" \
+            || echo "WARNING: Could not warm proxy.golang.org (ensure deploy/cloudflare-vanity worker is deployed)."

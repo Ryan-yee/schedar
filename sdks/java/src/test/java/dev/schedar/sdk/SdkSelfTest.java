@@ -1,6 +1,6 @@
-package io.schedar.sdk;
+package dev.schedar.sdk;
 
-import io.schedar.sdk.proto.WorkerProto;
+import dev.schedar.sdk.proto.WorkerProto;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;

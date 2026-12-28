@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	workerv1 "github.com/schedar-io/schedar/sdks/go/proto/workerv1"
+	workerv1 "schedar.dev/sdk/go/proto/workerv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"

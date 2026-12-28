@@ -1,8 +1,8 @@
-package io.schedar.sdk.examples;
+package dev.schedar.sdk.examples;
 
-import io.schedar.sdk.HandlerException;
-import io.schedar.sdk.SchedarWorker;
-import io.schedar.sdk.SubtaskSpec;
+import dev.schedar.sdk.HandlerException;
+import dev.schedar.sdk.SchedarWorker;
+import dev.schedar.sdk.SubtaskSpec;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.LinkedHashMap;
