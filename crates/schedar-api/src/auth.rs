@@ -1,21 +1,36 @@
-//! Control-plane authentication, RBAC role extractors, and governance audit logging.
+//! Control-plane authentication, namespace-scoped RBAC extractors, and governance audit logging.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use schedar_core::{constant_time_eq, hash_token, Role};
-use schedar_storage::NewAuditLog;
+use schedar_core::{constant_time_eq, hash_token, normalize_namespace_scopes, Role};
+use schedar_storage::{NewAuditLog, Storage};
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
+use crate::oidc::OidcClient;
 use crate::state::AppState;
 
 /// Control-plane authentication configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthConfig {
     pub enabled: bool,
     pub bootstrap_admin_token: Option<String>,
+    pub oidc: Option<Arc<OidcClient>>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("enabled", &self.enabled)
+            .field("has_bootstrap_token", &self.bootstrap_admin_token.is_some())
+            .field("oidc_enabled", &self.oidc.is_some())
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -24,6 +39,7 @@ impl AuthConfig {
         Self {
             enabled: false,
             bootstrap_admin_token: None,
+            oidc: None,
         }
     }
 
@@ -39,7 +55,17 @@ impl AuthConfig {
         Self {
             enabled: enabled || token.is_some(),
             bootstrap_admin_token: token,
+            oidc: None,
         }
+    }
+
+    /// Attaches an OIDC client and enables authentication on control-plane routes.
+    pub fn with_oidc(mut self, oidc: Option<Arc<OidcClient>>) -> Self {
+        if oidc.is_some() {
+            self.enabled = true;
+        }
+        self.oidc = oidc;
+        self
     }
 }
 
@@ -48,7 +74,119 @@ impl AuthConfig {
 pub struct AuthPrincipal {
     pub actor: String,
     pub role: Role,
+    /// Empty means global access across all namespaces; non-empty restricts access to listed names.
+    pub namespaces: Vec<String>,
     pub auth_enabled: bool,
+}
+
+impl AuthPrincipal {
+    pub fn is_global(&self) -> bool {
+        self.namespaces.is_empty()
+    }
+
+    pub fn is_global_admin(&self) -> bool {
+        self.is_global() && self.role.allows(Role::Admin)
+    }
+
+    pub fn can_access_namespace(&self, namespace_name: &str) -> bool {
+        self.is_global() || self.namespaces.iter().any(|n| n == namespace_name)
+    }
+
+    pub fn require_global(&self, action_desc: &str) -> Result<(), ApiError> {
+        if self.is_global() {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(format!(
+                "namespace-scoped principal `{}` cannot {action_desc}",
+                self.actor
+            )))
+        }
+    }
+
+    pub fn require_global_admin(&self) -> Result<(), ApiError> {
+        if !self.role.allows(Role::Admin) {
+            return Err(ApiError::forbidden(format!(
+                "role `{}` does not have `admin` permission",
+                self.role
+            )));
+        }
+        self.require_global("perform global admin actions")
+    }
+
+    pub fn require_namespace_role(&self, namespace_name: &str, required: Role) -> Result<(), ApiError> {
+        if !self.role.allows(required) {
+            return Err(ApiError::forbidden(format!(
+                "role `{}` does not have `{}` permission",
+                self.role, required
+            )));
+        }
+        if !self.can_access_namespace(namespace_name) {
+            return Err(ApiError::forbidden(format!(
+                "principal `{}` does not have access to namespace `{namespace_name}`",
+                self.actor
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn require_namespace_id_role(
+        &self,
+        storage: &dyn Storage,
+        namespace_id: Uuid,
+        required: Role,
+    ) -> ApiResult<()> {
+        if !self.role.allows(required) {
+            return Err(ApiError::forbidden(format!(
+                "role `{}` does not have `{}` permission",
+                self.role, required
+            )));
+        }
+        if self.is_global() {
+            return Ok(());
+        }
+        let namespaces = storage.list_namespaces().await?;
+        let Some(ns) = namespaces.into_iter().find(|n| n.id == namespace_id) else {
+            return Err(ApiError::forbidden(format!(
+                "principal `{}` does not have access to namespace `{namespace_id}`",
+                self.actor
+            )));
+        };
+        if !self.can_access_namespace(&ns.name) {
+            return Err(ApiError::forbidden(format!(
+                "principal `{}` does not have access to namespace `{}`",
+                self.actor, ns.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `None` for global principals, or `Some(allowed_ids)` for scoped principals.
+    pub async fn allowed_namespace_ids(
+        &self,
+        storage: &dyn Storage,
+    ) -> ApiResult<Option<HashSet<Uuid>>> {
+        if self.is_global() {
+            return Ok(None);
+        }
+        let all = storage.list_namespaces().await?;
+        let allowed = all
+            .into_iter()
+            .filter(|ns| self.can_access_namespace(&ns.name))
+            .map(|ns| ns.id)
+            .collect();
+        Ok(Some(allowed))
+    }
+
+    /// Returns `true` if this principal may manage an API key scoped to `target_namespaces`.
+    /// Global admins can manage any key; scoped admins can only manage keys strictly bound
+    /// to a non-empty subset of their own namespaces.
+    pub fn can_manage_scoped_namespaces(&self, target_namespaces: &[String]) -> bool {
+        if self.is_global() {
+            return true;
+        }
+        let normalized = normalize_namespace_scopes(target_namespaces);
+        !normalized.is_empty() && normalized.iter().all(|n| self.can_access_namespace(n))
+    }
 }
 
 fn extract_bearer_token(parts: &Parts) -> Option<String> {
@@ -91,6 +229,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<AuthPrincipal, 
         return Ok(AuthPrincipal {
             actor: "anonymous".to_string(),
             role: Role::Admin,
+            namespaces: Vec::new(),
             auth_enabled: false,
         });
     }
@@ -104,6 +243,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<AuthPrincipal, 
             return Ok(AuthPrincipal {
                 actor: "bootstrap-admin".to_string(),
                 role: Role::Admin,
+                namespaces: Vec::new(),
                 auth_enabled: true,
             });
         }
@@ -114,8 +254,30 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<AuthPrincipal, 
         return Ok(AuthPrincipal {
             actor: format!("key:{}", key.name),
             role: key.role,
+            namespaces: normalize_namespace_scopes(&key.namespaces),
             auth_enabled: true,
         });
+    }
+
+    if let Some(ref oidc) = state.auth.oidc {
+        if token.split('.').count() == 3 {
+            if let Some(session) = oidc.verify_session_token(&token)? {
+                return Ok(AuthPrincipal {
+                    actor: session.sub,
+                    role: session.role,
+                    namespaces: normalize_namespace_scopes(&session.namespaces),
+                    auth_enabled: true,
+                });
+            }
+            let claims = oidc.verify_external_jwt(&token, None).await?;
+            let mapped = oidc.map_claims_to_identity(&claims)?;
+            return Ok(AuthPrincipal {
+                actor: format!("oidc:{}", mapped.username),
+                role: mapped.role,
+                namespaces: mapped.namespaces,
+                auth_enabled: true,
+            });
+        }
     }
 
     Err(ApiError::unauthorized("invalid or expired bearer token"))

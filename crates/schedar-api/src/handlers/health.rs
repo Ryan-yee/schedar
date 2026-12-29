@@ -87,10 +87,25 @@ pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
 )]
 pub async fn get_stats(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
 ) -> ApiResult<Json<StatsResponse>> {
     let cluster = state.storage.get_cluster_stats().await?;
-    let namespaces = state.storage.list_namespaces().await?;
+    let all_namespaces = state.storage.list_namespaces().await?;
+    let allowed_ns_ids: Option<std::collections::HashSet<uuid::Uuid>> = if principal.is_global() {
+        None
+    } else {
+        Some(
+            all_namespaces
+                .iter()
+                .filter(|ns| principal.can_access_namespace(&ns.name))
+                .map(|ns| ns.id)
+                .collect(),
+        )
+    };
+    let visible_ns_count = match allowed_ns_ids {
+        Some(ref ids) => ids.len() as i64,
+        None => all_namespaces.len() as i64,
+    };
 
     let cutoff = Utc::now() - chrono::Duration::hours(24);
     let recent_execs = state
@@ -105,6 +120,11 @@ pub async fn get_stats(
     let mut failed = 0i64;
     let mut canceled = 0i64;
     for exec in recent_execs {
+        if let Some(ref ids) = allowed_ns_ids {
+            if !ids.contains(&exec.namespace_id) {
+                continue;
+            }
+        }
         let ref_ts = exec.finished_at.unwrap_or(exec.updated_at);
         if ref_ts < cutoff {
             continue;
@@ -118,7 +138,7 @@ pub async fn get_stats(
     }
 
     Ok(Json(StatsResponse {
-        namespaces: namespaces.len() as i64,
+        namespaces: visible_ns_count,
         jobs_total: cluster.total_jobs,
         jobs_enabled: cluster.enabled_jobs,
         workers_online: cluster.online_workers,

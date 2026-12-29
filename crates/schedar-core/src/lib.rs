@@ -18,7 +18,7 @@ pub use constants::*;
 pub use crypto::{
     constant_time_eq, decrypt_secret, encrypt_secret, generate_api_key, generate_webhook_token,
     hash_token, secret_aad, sign_hmac_sha256_hex, verify_hmac_sha256_hex, EnvelopeCiphertext,
-    MasterKey,
+    MasterKey, MasterKeyRing,
 };
 pub use dag::{
     compute_rerun_nodes, dag_checksum, evaluate_edge_condition, render_template_value,

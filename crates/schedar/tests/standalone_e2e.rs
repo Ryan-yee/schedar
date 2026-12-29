@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use reqwest::Client;
 use schedar_api::{build_router, AppState, SchedulerBridge};
-use schedar_core::{ExecutorType, MasterKey, TaskAttemptStatus, TaskLogChunk};
+use schedar_core::{ExecutorType, MasterKey, MasterKeyRing, TaskAttemptStatus, TaskLogChunk};
 use schedar_scheduler::{SchedulerConfig, SchedulerHandle, SchedulerService};
 use schedar_storage::CancelAffectedTask;
 use schedar_worker::{WorkerAgent, WorkerConfig};
@@ -110,7 +110,9 @@ impl E2eHarness {
         let http_addr = http_listener.local_addr().expect("http local_addr");
         let grpc_addr = grpc_listener.local_addr().expect("grpc local_addr");
 
-        let master_key = Arc::new(MasterKey::generate().expect("generate master key"));
+        let master_key = Arc::new(MasterKeyRing::from_master_key(
+            MasterKey::generate().expect("generate master key"),
+        ));
         let sched_cfg = SchedulerConfig {
             scheduler_id: "e2e-scheduler".to_string(),
             advertise_addr: grpc_addr.to_string(),

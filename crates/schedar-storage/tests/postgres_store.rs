@@ -726,6 +726,7 @@ async fn pg_secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix,
             key_hash: hash.clone(),
             role: Role::Operator,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: None,
         })

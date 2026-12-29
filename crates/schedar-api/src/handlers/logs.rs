@@ -16,7 +16,7 @@ use tokio::sync::broadcast::Receiver;
 use tokio::time::{Interval, MissedTickBehavior};
 use uuid::Uuid;
 
-use crate::auth::RequireViewer;
+use crate::auth::{AuthPrincipal, RequireViewer};
 use crate::dto::{
     ListResponse, LogChunkDto, LogDoneEvent, LogListResponse, LogStreamQuery, LogsQuery,
 };
@@ -170,6 +170,34 @@ async fn load_attempt_log_chunks(
     Ok(matched)
 }
 
+async fn enforce_attempt_access(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    attempt_id: Uuid,
+) -> ApiResult<()> {
+    if principal.is_global() {
+        return Ok(());
+    }
+    let Some(attempt) = state.storage.get_task_attempt(attempt_id).await? else {
+        return Err(crate::error::ApiError::not_found(format!(
+            "task attempt `{attempt_id}` not found"
+        )));
+    };
+    let Some(execution) = state.storage.get_execution(attempt.execution_id).await? else {
+        return Err(crate::error::ApiError::not_found(format!(
+            "execution `{}` not found",
+            attempt.execution_id
+        )));
+    };
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            execution.namespace_id,
+            schedar_core::Role::Viewer,
+        )
+        .await
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/attempts/{id}/logs",
@@ -182,10 +210,11 @@ async fn load_attempt_log_chunks(
 )]
 pub async fn list_attempt_logs(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
     Query(query): Query<LogsQuery>,
 ) -> ApiResult<Json<ListResponse<LogChunkDto>>> {
+    enforce_attempt_access(&state, &principal, id).await?;
     let limit = query.limit.unwrap_or(500).clamp(1, 2000);
     let after_seq = if query.after_seq > 0 {
         Some(query.after_seq)
@@ -279,10 +308,11 @@ async fn finalize_with_status(st: &mut LogStreamState, status: String) {
 
 pub async fn stream_attempt_logs(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
     Query(query): Query<LogStreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    enforce_attempt_access(&state, &principal, id).await?;
     // Subscribe BEFORE flushing historical chunks from DB so no chunk emitted in between is lost.
     let log_rx = state.bridge.subscribe_logs(id).await;
     let done_rx = state.bridge.subscribe_attempt_done(id).await;
@@ -428,11 +458,11 @@ pub async fn stream_attempt_logs(
         }
     });
 
-    Sse::new(stream).keep_alive(
+    Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),
-    )
+    ))
 }
 
 #[cfg(test)]

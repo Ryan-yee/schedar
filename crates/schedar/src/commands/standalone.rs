@@ -18,6 +18,7 @@ pub async fn run(args: StandaloneArgs) -> Result<()> {
         secret_master_key: args.secret_master_key,
         admin_token: args.admin_token,
         auth_enabled: args.auth_enabled,
+        oidc: args.oidc,
         grpc_tls: None,
         log_archive: parse_log_archive_config(
             args.log_archive_uri,

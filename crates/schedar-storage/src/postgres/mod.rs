@@ -38,8 +38,8 @@ use crate::traits::{
     DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
     FireScheduleResult, FireWorkflowScheduleRequest, GcPurgeStats, JobFilter, NewAuditLog,
     NewLogChunk, PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RerunExecutionRequest,
-    RevokeAttempt, SpawnSubtasksRequest, SpawnSubtasksResult, Storage, StorageEvent,
-    TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
+    RevokeAttempt, RotateSecretCiphertext, SpawnSubtasksRequest, SpawnSubtasksResult, Storage,
+    StorageEvent, TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
     UpsertSchedulerNodeRequest, UpsertSecret, WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
 };
 
@@ -334,6 +334,19 @@ impl Storage for PostgresStore {
         names: &[String],
     ) -> StorageResult<Vec<SecretRecord>> {
         security::get_secrets_by_names(self, namespace_id, names).await
+    }
+
+    async fn list_secrets_for_rotation(
+        &self,
+        target_version: i32,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> StorageResult<Vec<SecretRecord>> {
+        security::list_secrets_for_rotation(self, target_version, after_id, limit).await
+    }
+
+    async fn rotate_secret_ciphertext(&self, req: RotateSecretCiphertext) -> StorageResult<bool> {
+        security::rotate_secret_ciphertext(self, req).await
     }
 
     async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {

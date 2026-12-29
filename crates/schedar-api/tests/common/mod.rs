@@ -619,6 +619,7 @@ impl Storage for MockStorage {
             name: req.name,
             key_prefix: req.key_prefix,
             role: req.role,
+            namespaces: schedar_core::normalize_namespace_scopes(&req.namespaces),
             enabled: true,
             created_by: req.created_by,
             last_used_at: None,

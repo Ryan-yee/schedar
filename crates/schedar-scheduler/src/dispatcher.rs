@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use schedar_core::{
-    decrypt_secret, new_id, secret_aad, EnvelopeCiphertext, MasterKey, TaskAttemptStatus,
+    new_id, secret_aad, EnvelopeCiphertext, MasterKeyRing, TaskAttemptStatus,
 };
 use schedar_proto::v1;
 use schedar_storage::{CompleteTaskRequest, DispatchedTaskRecord, Storage};
@@ -21,7 +21,7 @@ pub struct DispatcherConfig {
     pub scheduler_id: String,
     pub poll_interval: Duration,
     pub dispatch_ack_timeout_secs: i64,
-    pub secret_master_key: Option<Arc<MasterKey>>,
+    pub secret_master_key: Option<Arc<MasterKeyRing>>,
 }
 
 /// Runs the push-first dispatcher loop until `shutdown` is cancelled.
@@ -220,7 +220,7 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
 
 async fn resolve_task_secrets(
     storage: &dyn Storage,
-    master_key: Option<&MasterKey>,
+    master_key: Option<&MasterKeyRing>,
     namespace_id: Uuid,
     secret_refs: &[String],
 ) -> Result<HashMap<String, String>, String> {
@@ -249,7 +249,8 @@ async fn resolve_task_secrets(
             ciphertext: record.ciphertext,
             data_nonce: record.data_nonce,
         };
-        let plaintext = decrypt_secret(key, &aad, &enc)
+        let plaintext = key
+            .decrypt(&aad, &enc)
             .map_err(|err| format!("failed to decrypt secret `{name}`: {err}"))?;
         let value = String::from_utf8(plaintext)
             .map_err(|_| format!("secret `{name}` is not valid UTF-8"))?;

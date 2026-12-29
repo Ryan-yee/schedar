@@ -23,8 +23,8 @@ use crate::traits::{
     DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, FireScheduleRequest,
     FireScheduleResult, FireWorkflowScheduleRequest, GcPurgeStats, JobFilter, NewAuditLog,
     NewLogChunk, PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RerunExecutionRequest,
-    RevokeAttempt, SpawnSubtasksRequest, SpawnSubtasksResult, Storage, StorageEvent,
-    TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
+    RevokeAttempt, RotateSecretCiphertext, SpawnSubtasksRequest, SpawnSubtasksResult, Storage,
+    StorageEvent, TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
     UpsertSchedulerNodeRequest, UpsertSecret, WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
 };
 
@@ -308,6 +308,19 @@ impl Storage for StorageBackend {
         names: &[String],
     ) -> StorageResult<Vec<SecretRecord>> {
         delegate!(self, s => s.get_secrets_by_names(namespace_id, names).await)
+    }
+
+    async fn list_secrets_for_rotation(
+        &self,
+        target_version: i32,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> StorageResult<Vec<SecretRecord>> {
+        delegate!(self, s => s.list_secrets_for_rotation(target_version, after_id, limit).await)
+    }
+
+    async fn rotate_secret_ciphertext(&self, req: RotateSecretCiphertext) -> StorageResult<bool> {
+        delegate!(self, s => s.rotate_secret_ciphertext(req).await)
     }
 
     async fn create_api_key(&self, req: CreateApiKey) -> StorageResult<ApiKey> {

@@ -576,8 +576,41 @@ pub struct AlertDeliveryQuery {
 pub struct AuthMeResponse {
     pub actor: String,
     pub role: Role,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub is_global: bool,
     pub auth_enabled: bool,
     pub secrets_enabled: bool,
+    #[serde(default)]
+    pub active_secret_key_version: Option<i32>,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcConfigResponse {
+    pub enabled: bool,
+    pub provider_name: Option<String>,
+    pub issuer: Option<String>,
+    pub login_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct OidcExchangeRequest {
+    #[serde(default)]
+    pub id_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcExchangeResponse {
+    pub token: String,
+    pub actor: String,
+    pub role: Role,
+    pub namespaces: Vec<String>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -594,6 +627,8 @@ pub struct UpsertSecretRequest {
 pub struct CreateApiKeyRequest {
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
 }

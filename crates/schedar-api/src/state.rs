@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use schedar_core::MasterKey;
+use schedar_core::MasterKeyRing;
 use schedar_storage::{LogArchiveStore, Storage};
 
 use crate::auth::AuthConfig;
@@ -99,7 +99,7 @@ pub struct AppState {
     pub bridge: Arc<dyn SchedulerBridge>,
     pub metrics: PrometheusHandle,
     pub auth: AuthConfig,
-    pub secret_master_key: Option<Arc<MasterKey>>,
+    pub secret_master_key: Option<Arc<MasterKeyRing>>,
     pub log_archive: Option<Arc<dyn LogArchiveStore>>,
     pub retention_policy: RetentionPolicyInfo,
     pub sse_tail_poll_interval: Duration,
@@ -141,7 +141,7 @@ impl AppState {
         self
     }
 
-    pub fn with_secret_master_key(mut self, key: Option<Arc<MasterKey>>) -> Self {
+    pub fn with_secret_master_key(mut self, key: Option<Arc<MasterKeyRing>>) -> Self {
         self.secret_master_key = key;
         self
     }

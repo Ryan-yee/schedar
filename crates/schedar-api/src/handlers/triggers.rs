@@ -5,13 +5,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use schedar_core::{
-    generate_traceparent, generate_webhook_token, hash_token, verify_hmac_sha256_hex, TargetKind,
-    TriggerKind, WebhookTrigger, WorkflowTrigger, DEFAULT_NAMESPACE,
+    generate_traceparent, generate_webhook_token, hash_token, verify_hmac_sha256_hex, Role,
+    TargetKind, TriggerKind, WebhookTrigger, WorkflowTrigger,
 };
 use schedar_storage::{CreateWebhookTrigger, CreateWorkflowTrigger};
 use uuid::Uuid;
 
-use super::namespaces::resolve_namespace_for_write;
+use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
 use crate::auth::{record_audit, RequireAdmin, RequireViewer};
 use crate::dto::{
     CreateWebhookTriggerRequest, CreateWebhookTriggerResponse, CreateWorkflowTriggerRequest,
@@ -23,22 +23,6 @@ use crate::state::AppState;
 
 const SIGNATURE_HEADER: &str = "x-schedar-signature-256";
 
-async fn resolve_namespace_filter(
-    state: &AppState,
-    raw: Option<&str>,
-) -> ApiResult<Option<Option<Uuid>>> {
-    match raw.map(str::trim) {
-        Some("") | None => Ok(Some(None)),
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Ok(Some(Some(ns.id))),
-            None if name == DEFAULT_NAMESPACE => Ok(Some(Some(
-                state.storage.ensure_default_namespace().await?.id,
-            ))),
-            None => Ok(None),
-        },
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/api/v1/triggers/webhooks",
@@ -48,14 +32,24 @@ async fn resolve_namespace_filter(
 )]
 pub async fn list_webhook_triggers(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<WebhookTrigger>>> {
-    let Some(namespace_id) = resolve_namespace_filter(&state, query.namespace.as_deref()).await?
-    else {
-        return Ok(Json(ListResponse::new(Vec::new())));
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state.storage.list_webhook_triggers(Some(ns_id)).await?
+        }
+        NamespaceListScope::All => state.storage.list_webhook_triggers(None).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_webhook_triggers(None)
+            .await?
+            .into_iter()
+            .filter(|t| ids.contains(&t.namespace_id))
+            .collect(),
     };
-    let items = state.storage.list_webhook_triggers(namespace_id).await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -75,25 +69,31 @@ pub async fn create_webhook_trigger(
     if name.is_empty() {
         return Err(ApiError::bad_request("webhook trigger name is required"));
     }
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
 
-    // Verify target exists.
+    // Verify target exists and belongs to an authorized namespace.
     match req.target_kind {
         TargetKind::Job => {
-            if state.storage.get_job(req.target_id).await?.is_none() {
-                return Err(ApiError::not_found(format!(
-                    "job `{}` not found",
-                    req.target_id
-                )));
-            }
+            let job = state
+                .storage
+                .get_job(req.target_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("job `{}` not found", req.target_id)))?;
+            principal
+                .require_namespace_id_role(&*state.storage, job.namespace_id, Role::Admin)
+                .await?;
         }
         TargetKind::Workflow => {
-            if state.storage.get_workflow(req.target_id).await?.is_none() {
-                return Err(ApiError::not_found(format!(
-                    "workflow `{}` not found",
-                    req.target_id
-                )));
-            }
+            let wf = state
+                .storage
+                .get_workflow(req.target_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("workflow `{}` not found", req.target_id))
+                })?;
+            principal
+                .require_namespace_id_role(&*state.storage, wf.workflow.namespace_id, Role::Admin)
+                .await?;
         }
     }
 
@@ -144,6 +144,16 @@ pub async fn delete_webhook_trigger(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .list_webhook_triggers(None)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("webhook trigger `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
     if !state.storage.delete_webhook_trigger(id).await? {
         return Err(ApiError::not_found(format!(
             "webhook trigger `{id}` not found"
@@ -152,7 +162,7 @@ pub async fn delete_webhook_trigger(
     record_audit(
         &state,
         &principal,
-        None,
+        Some(existing.namespace_id),
         "webhook_trigger.delete",
         "webhook_trigger",
         Some(id.to_string()),
@@ -262,14 +272,24 @@ pub async fn invoke_webhook_trigger(
 )]
 pub async fn list_workflow_triggers(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<WorkflowTrigger>>> {
-    let Some(namespace_id) = resolve_namespace_filter(&state, query.namespace.as_deref()).await?
-    else {
-        return Ok(Json(ListResponse::new(Vec::new())));
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state.storage.list_workflow_triggers(Some(ns_id)).await?
+        }
+        NamespaceListScope::All => state.storage.list_workflow_triggers(None).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_workflow_triggers(None)
+            .await?
+            .into_iter()
+            .filter(|t| ids.contains(&t.namespace_id))
+            .collect(),
     };
-    let items = state.storage.list_workflow_triggers(namespace_id).await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -289,19 +309,42 @@ pub async fn create_workflow_trigger(
     if name.is_empty() {
         return Err(ApiError::bad_request("workflow trigger name is required"));
     }
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
 
-    if state
+    match req.source_kind {
+        TargetKind::Job => {
+            if let Some(job) = state.storage.get_job(req.source_id).await? {
+                principal
+                    .require_namespace_id_role(&*state.storage, job.namespace_id, Role::Admin)
+                    .await?;
+            }
+        }
+        TargetKind::Workflow => {
+            if let Some(wf) = state.storage.get_workflow(req.source_id).await? {
+                principal
+                    .require_namespace_id_role(
+                        &*state.storage,
+                        wf.workflow.namespace_id,
+                        Role::Admin,
+                    )
+                    .await?;
+            }
+        }
+    }
+
+    let target_wf = state
         .storage
         .get_workflow(req.target_workflow_id)
         .await?
-        .is_none()
-    {
-        return Err(ApiError::not_found(format!(
-            "target workflow `{}` not found",
-            req.target_workflow_id
-        )));
-    }
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "target workflow `{}` not found",
+                req.target_workflow_id
+            ))
+        })?;
+    principal
+        .require_namespace_id_role(&*state.storage, target_wf.workflow.namespace_id, Role::Admin)
+        .await?;
 
     let trigger = state
         .storage
@@ -350,6 +393,16 @@ pub async fn delete_workflow_trigger(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .list_workflow_triggers(None)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("workflow trigger `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
     if !state.storage.delete_workflow_trigger(id).await? {
         return Err(ApiError::not_found(format!(
             "workflow trigger `{id}` not found"
@@ -358,7 +411,7 @@ pub async fn delete_workflow_trigger(
     record_audit(
         &state,
         &principal,
-        None,
+        Some(existing.namespace_id),
         "workflow_trigger.delete",
         "workflow_trigger",
         Some(id.to_string()),

@@ -7,12 +7,12 @@ use axum::Json;
 use chrono::Utc;
 use schedar_core::{
     compute_initial_next_fire_at, generate_traceparent, validate_dag, Execution, ScheduleKind,
-    Workflow, WorkflowVersion, DEFAULT_NAMESPACE,
+    Workflow, WorkflowVersion,
 };
 use schedar_storage::{CreateWorkflow, TriggerWorkflowRequest, UpdateWorkflow, WorkflowFilter};
 use uuid::Uuid;
 
-use super::namespaces::resolve_namespace_for_write;
+use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateWorkflowRequest, ListResponse, NamespaceQuery, TriggerWorkflowApiRequest,
@@ -31,27 +31,30 @@ use crate::state::AppState;
 )]
 pub async fn list_workflows(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<Workflow>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_workflows(WorkflowFilter {
+                    namespace_id: Some(ns_id),
+                    ..Default::default()
+                })
+                .await?
+        }
+        NamespaceListScope::All => state.storage.list_workflows(WorkflowFilter::default()).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_workflows(WorkflowFilter::default())
+            .await?
+            .into_iter()
+            .filter(|w| ids.contains(&w.namespace_id))
+            .collect(),
     };
-
-    let items = state
-        .storage
-        .list_workflows(WorkflowFilter {
-            namespace_id,
-            ..Default::default()
-        })
-        .await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -79,7 +82,7 @@ pub async fn create_workflow(
     }
     validate_dag(&req.dag)?;
 
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
     let cron_expr = normalize_optional_str(req.cron_expr.as_deref());
     let timezone = normalize_timezone(&req.timezone);
 
@@ -145,7 +148,7 @@ pub async fn create_workflow(
 )]
 pub async fn get_workflow(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<WorkflowDetailResponse>> {
     let detail = state
@@ -153,6 +156,13 @@ pub async fn get_workflow(
         .get_workflow(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            detail.workflow.namespace_id,
+            schedar_core::Role::Viewer,
+        )
+        .await?;
     Ok(Json(WorkflowDetailResponse {
         workflow: detail.workflow,
         active_version: detail.active_version,
@@ -181,6 +191,13 @@ pub async fn update_workflow(
         .get_workflow(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
 
     if let Some(grace) = req.misfire_grace_ms {
         if grace < 0 {
@@ -255,6 +272,18 @@ pub async fn delete_workflow(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .get_workflow(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
     let deleted = state.storage.delete_workflow(id).await?;
     if !deleted {
         return Err(ApiError::not_found(format!("workflow `{id}` not found")));
@@ -262,7 +291,7 @@ pub async fn delete_workflow(
     record_audit(
         &state,
         &principal,
-        None,
+        Some(existing.workflow.namespace_id),
         "workflow.delete",
         "workflow",
         Some(id.to_string()),
@@ -284,13 +313,21 @@ pub async fn delete_workflow(
 )]
 pub async fn list_workflow_versions(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ListResponse<WorkflowVersion>>> {
-    let exists = state.storage.get_workflow(id).await?.is_some();
-    if !exists {
-        return Err(ApiError::not_found(format!("workflow `{id}` not found")));
-    }
+    let existing = state
+        .storage
+        .get_workflow(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Viewer,
+        )
+        .await?;
     let items = state.storage.list_workflow_versions(id).await?;
     Ok(Json(ListResponse::new(items)))
 }
@@ -315,6 +352,13 @@ pub async fn enable_workflow(
         .get_workflow(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
 
     let next_fire_at = match existing.workflow.schedule_kind {
         ScheduleKind::None => None,
@@ -359,6 +403,18 @@ pub async fn disable_workflow(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Workflow>> {
+    let existing = state
+        .storage
+        .get_workflow(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
     let updated = state.storage.set_workflow_enabled(id, false, None).await?;
     record_audit(
         &state,
@@ -391,6 +447,19 @@ pub async fn trigger_workflow(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Execution>)> {
+    let existing = state
+        .storage
+        .get_workflow(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("workflow `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.workflow.namespace_id,
+            schedar_core::Role::Operator,
+        )
+        .await?;
+
     let req: TriggerWorkflowApiRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         TriggerWorkflowApiRequest {
             params: serde_json::json!({}),

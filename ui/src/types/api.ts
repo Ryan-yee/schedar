@@ -241,8 +241,20 @@ export type ConnectionState = 'connecting' | 'ok' | 'err';
 export interface AuthMeResponse {
   actor: string;
   role: Role;
+  namespaces?: string[];
+  is_global?: boolean;
   auth_enabled: boolean;
   secrets_enabled: boolean;
+  active_secret_key_version?: number | null;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string | null;
+}
+
+export interface OidcConfigResponse {
+  enabled: boolean;
+  provider_name: string | null;
+  issuer: string | null;
+  login_url: string | null;
 }
 
 export interface SecretMetadata {
@@ -260,6 +272,7 @@ export interface ApiKey {
   name: string;
   key_prefix: string;
   role: Role;
+  namespaces?: string[];
   enabled: boolean;
   created_by: string;
   last_used_at: string | null;

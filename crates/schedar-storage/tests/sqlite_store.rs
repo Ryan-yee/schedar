@@ -1255,6 +1255,7 @@ async fn secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix,
             key_hash: hash.clone(),
             role: Role::Operator,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: None,
         })
@@ -1272,6 +1273,7 @@ async fn secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix2,
             key_hash: hash2.clone(),
             role: Role::Viewer,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: Some(Utc::now() - Duration::seconds(10)),
         })
@@ -2804,4 +2806,106 @@ async fn sdk_handler_capability_routing() {
         claimed_b[0].task_instance.executor_config["handler"],
         "reports.daily"
     );
+}
+
+#[tokio::test]
+async fn api_key_namespace_scopes_and_secret_key_rotation_storage() {
+    let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    // Scoped API key persists normalized sorted namespace list.
+    let (_tok, prefix, hash) = generate_api_key().unwrap();
+    let key = store
+        .create_api_key(CreateApiKey {
+            name: "team-a-op".to_string(),
+            key_prefix: prefix,
+            key_hash: hash.clone(),
+            role: Role::Operator,
+            namespaces: vec!["team-b".into(), "team-a".into(), "team-a".into()],
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(key.namespaces, vec!["team-a", "team-b"]);
+    let authed = store.authenticate_api_key(&hash).await.unwrap().unwrap();
+    assert_eq!(authed.namespaces, vec!["team-a", "team-b"]);
+
+    // Wildcard normalizes to empty (global).
+    let (_tok2, prefix2, hash2) = generate_api_key().unwrap();
+    let global_key = store
+        .create_api_key(CreateApiKey {
+            name: "global-key".to_string(),
+            key_prefix: prefix2,
+            key_hash: hash2,
+            role: Role::Admin,
+            namespaces: vec!["team-a".into(), "*".into()],
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(global_key.namespaces.is_empty());
+
+    // Secret key rotation cursor listing & optimistic-concurrency guard.
+    let k1 = MasterKey::generate().unwrap();
+    let k2 = MasterKey::generate().unwrap();
+    let aad1 = secret_aad(ns.id, "S1");
+    let enc1 = encrypt_secret(&k1, 1, &aad1, b"val-1").unwrap();
+    let s1 = store
+        .upsert_secret(UpsertSecret {
+            namespace_id: ns.id,
+            name: "S1".into(),
+            description: String::new(),
+            key_version: enc1.key_version,
+            encrypted_dek: enc1.encrypted_dek,
+            dek_nonce: enc1.dek_nonce,
+            ciphertext: enc1.ciphertext,
+            data_nonce: enc1.data_nonce,
+        })
+        .await
+        .unwrap();
+
+    let pending = store.list_secrets_for_rotation(2, None, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].metadata.id, s1.id);
+    assert!(store
+        .list_secrets_for_rotation(2, Some(s1.id), 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let new_enc = encrypt_secret(&k2, 2, &aad1, b"val-1").unwrap();
+    // Stale expected_key_version must not update.
+    assert!(!store
+        .rotate_secret_ciphertext(schedar_storage::RotateSecretCiphertext {
+            secret_id: s1.id,
+            expected_key_version: 99,
+            new_key_version: 2,
+            encrypted_dek: new_enc.encrypted_dek.clone(),
+            dek_nonce: new_enc.dek_nonce.clone(),
+            ciphertext: new_enc.ciphertext.clone(),
+            data_nonce: new_enc.data_nonce.clone(),
+        })
+        .await
+        .unwrap());
+    // Matching expected_key_version succeeds.
+    assert!(store
+        .rotate_secret_ciphertext(schedar_storage::RotateSecretCiphertext {
+            secret_id: s1.id,
+            expected_key_version: 1,
+            new_key_version: 2,
+            encrypted_dek: new_enc.encrypted_dek,
+            dek_nonce: new_enc.dek_nonce,
+            ciphertext: new_enc.ciphertext,
+            data_nonce: new_enc.data_nonce,
+        })
+        .await
+        .unwrap());
+    assert!(store
+        .list_secrets_for_rotation(2, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }

@@ -7,9 +7,11 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::{map_sqlite_conflict, SqliteStore};
-use crate::common::{ms_to_dt, opt_ms_to_dt, parse_enum, parse_json, parse_opt_uuid, parse_uuid};
+use crate::common::{
+    ms_to_dt, opt_ms_to_dt, parse_enum, parse_json, parse_opt_uuid, parse_string_vec, parse_uuid,
+};
 use crate::error::StorageResult;
-use crate::traits::{AuditLogFilter, CreateApiKey, NewAuditLog, UpsertSecret};
+use crate::traits::{AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret};
 
 fn row_to_secret_meta(row: &SqliteRow) -> StorageResult<SecretMetadata> {
     Ok(SecretMetadata {
@@ -34,11 +36,13 @@ fn row_to_secret_record(row: &SqliteRow) -> StorageResult<SecretRecord> {
 }
 
 fn row_to_api_key(row: &SqliteRow) -> StorageResult<ApiKey> {
+    let raw_ns: String = row.try_get("namespaces")?;
     Ok(ApiKey {
         id: parse_uuid("api_keys.id", row.try_get("id")?)?,
         name: row.try_get("name")?,
         key_prefix: row.try_get("key_prefix")?,
         role: parse_enum("api_keys.role", row.try_get("role")?)?,
+        namespaces: parse_string_vec("api_keys.namespaces", &raw_ns)?,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
         created_by: row.try_get("created_by")?,
         last_used_at: opt_ms_to_dt("api_keys.last_used_at", row.try_get("last_used_at")?)?,
@@ -166,16 +170,74 @@ pub(super) async fn get_secrets_by_names(
     rows.iter().map(row_to_secret_record).collect()
 }
 
+pub(super) async fn list_secrets_for_rotation(
+    store: &SqliteStore,
+    target_version: i32,
+    after_id: Option<Uuid>,
+    limit: i64,
+) -> StorageResult<Vec<SecretRecord>> {
+    let limit = limit.clamp(1, 500);
+    let after = after_id.map(|id| id.to_string());
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM secrets
+        WHERE key_version <> ?
+          AND (? IS NULL OR id > ?)
+        ORDER BY id ASC
+        LIMIT ?
+        "#,
+    )
+    .bind(target_version)
+    .bind(&after)
+    .bind(&after)
+    .bind(limit)
+    .fetch_all(store.read_pool())
+    .await?;
+    rows.iter().map(row_to_secret_record).collect()
+}
+
+pub(super) async fn rotate_secret_ciphertext(
+    store: &SqliteStore,
+    req: RotateSecretCiphertext,
+) -> StorageResult<bool> {
+    let now_ms = Utc::now().timestamp_millis();
+    let res = sqlx::query(
+        r#"
+        UPDATE secrets
+        SET key_version = ?,
+            encrypted_dek = ?,
+            dek_nonce = ?,
+            ciphertext = ?,
+            data_nonce = ?,
+            updated_at = ?
+        WHERE id = ? AND key_version = ?
+        "#,
+    )
+    .bind(req.new_key_version)
+    .bind(&req.encrypted_dek)
+    .bind(&req.dek_nonce)
+    .bind(&req.ciphertext)
+    .bind(&req.data_nonce)
+    .bind(now_ms)
+    .bind(req.secret_id.to_string())
+    .bind(req.expected_key_version)
+    .execute(store.write_pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub(super) async fn create_api_key(
     store: &SqliteStore,
     req: CreateApiKey,
 ) -> StorageResult<ApiKey> {
     let id = Uuid::now_v7();
     let now_ms = Utc::now().timestamp_millis();
+    let normalized_ns = schedar_core::normalize_namespace_scopes(&req.namespaces);
+    let ns_json = serde_json::to_string(&normalized_ns)?;
     sqlx::query(
         r#"
-        INSERT INTO api_keys (id, name, key_prefix, key_hash, role, enabled, created_by, expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+        INSERT INTO api_keys (id, name, key_prefix, key_hash, role, namespaces, enabled, created_by, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         "#,
     )
     .bind(id.to_string())
@@ -183,6 +245,7 @@ pub(super) async fn create_api_key(
     .bind(&req.key_prefix)
     .bind(&req.key_hash)
     .bind(req.role.as_str())
+    .bind(&ns_json)
     .bind(&req.created_by)
     .bind(req.expires_at.map(|d| d.timestamp_millis()))
     .bind(now_ms)

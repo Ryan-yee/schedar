@@ -492,12 +492,25 @@ pub struct UpsertSecret {
     pub data_nonce: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RotateSecretCiphertext {
+    pub secret_id: Uuid,
+    pub expected_key_version: i32,
+    pub new_key_version: i32,
+    pub encrypted_dek: Vec<u8>,
+    pub dek_nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub data_nonce: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateApiKey {
     pub name: String,
     pub key_prefix: String,
     pub key_hash: String,
     pub role: Role,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
     pub created_by: String,
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -783,6 +796,19 @@ pub trait Storage: Send + Sync + 'static {
         _names: &[String],
     ) -> StorageResult<Vec<SecretRecord>> {
         Ok(Vec::new())
+    }
+
+    async fn list_secrets_for_rotation(
+        &self,
+        _target_version: i32,
+        _after_id: Option<Uuid>,
+        _limit: i64,
+    ) -> StorageResult<Vec<SecretRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn rotate_secret_ciphertext(&self, _req: RotateSecretCiphertext) -> StorageResult<bool> {
+        Ok(false)
     }
 
     // --- API Keys ---

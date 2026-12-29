@@ -1,16 +1,16 @@
-//! Security, secrets, API key, and audit log handlers.
+//! Security, secrets, API key, and audit log handlers with namespace-scoped RBAC.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use schedar_core::{
-    encrypt_secret, generate_api_key, secret_aad, ApiKey, AuditLog, SecretMetadata,
-    DEFAULT_NAMESPACE,
+    generate_api_key, normalize_namespace_scopes, secret_aad, ApiKey, AuditLog, Role,
+    SecretMetadata, DEFAULT_NAMESPACE,
 };
 use schedar_storage::{AuditLogFilter, CreateApiKey, UpsertSecret};
 use uuid::Uuid;
 
-use super::namespaces::resolve_namespace_for_write;
+use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
 use crate::auth::{record_audit, RequireAdmin, RequireViewer};
 use crate::dto::{
     ApiKeyListResponse, AuditLogListResponse, AuditLogQuery, AuthMeResponse, CreateApiKeyRequest,
@@ -37,11 +37,21 @@ pub async fn auth_me(
     State(state): State<AppState>,
     RequireViewer(principal): RequireViewer,
 ) -> Json<AuthMeResponse> {
+    let is_global = principal.is_global();
     Json(AuthMeResponse {
         actor: principal.actor,
         role: principal.role,
+        namespaces: principal.namespaces,
+        is_global,
         auth_enabled: principal.auth_enabled,
         secrets_enabled: state.secret_master_key.is_some(),
+        active_secret_key_version: state.secret_master_key.as_ref().map(|r| r.active_version()),
+        oidc_enabled: state.auth.oidc.is_some(),
+        oidc_provider_name: state
+            .auth
+            .oidc
+            .as_ref()
+            .map(|o| o.provider_name().to_string()),
     })
 }
 
@@ -54,20 +64,22 @@ pub async fn auth_me(
 )]
 pub async fn list_secrets(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<SecretMetadata>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => state.storage.list_secrets(Some(ns_id)).await?,
+        NamespaceListScope::All => state.storage.list_secrets(None).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_secrets(None)
+            .await?
+            .into_iter()
+            .filter(|s| ids.contains(&s.namespace_id))
+            .collect(),
     };
-    let items = state.storage.list_secrets(namespace_id).await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -95,9 +107,9 @@ pub async fn upsert_secret(
         ));
     };
 
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
     let aad = secret_aad(ns.id, name);
-    let enc = encrypt_secret(master_key, 1, &aad, req.value.as_bytes())?;
+    let enc = master_key.encrypt(&aad, req.value.as_bytes())?;
 
     let meta = state
         .storage
@@ -149,6 +161,7 @@ pub async fn delete_secret(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_NAMESPACE);
+    principal.require_namespace_role(ns_name, Role::Admin)?;
     let ns = state
         .storage
         .get_namespace_by_name(ns_name)
@@ -185,9 +198,15 @@ pub async fn delete_secret(
 )]
 pub async fn list_api_keys(
     State(state): State<AppState>,
-    _principal: RequireAdmin,
+    RequireAdmin(principal): RequireAdmin,
 ) -> ApiResult<Json<ListResponse<ApiKey>>> {
-    let items = state.storage.list_api_keys().await?;
+    let items: Vec<ApiKey> = state
+        .storage
+        .list_api_keys()
+        .await?
+        .into_iter()
+        .filter(|k| principal.can_manage_scoped_namespaces(&k.namespaces))
+        .collect();
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -207,6 +226,12 @@ pub async fn create_api_key(
     if name.is_empty() {
         return Err(ApiError::bad_request("api key name is required"));
     }
+    let normalized_ns = normalize_namespace_scopes(&req.namespaces);
+    if !principal.can_manage_scoped_namespaces(&normalized_ns) {
+        return Err(ApiError::forbidden(
+            "namespace-scoped admins can only create API keys bound to a subset of their own namespaces",
+        ));
+    }
 
     let (token, key_prefix, key_hash) = generate_api_key()?;
     let api_key = state
@@ -216,6 +241,7 @@ pub async fn create_api_key(
             key_prefix,
             key_hash,
             role: req.role,
+            namespaces: normalized_ns,
             created_by: principal.actor.clone(),
             expires_at: req.expires_at,
         })
@@ -228,7 +254,12 @@ pub async fn create_api_key(
         "api_key.create",
         "api_key",
         Some(api_key.id.to_string()),
-        serde_json::json!({ "name": api_key.name, "role": api_key.role, "prefix": api_key.key_prefix }),
+        serde_json::json!({
+            "name": api_key.name,
+            "role": api_key.role,
+            "namespaces": api_key.namespaces,
+            "prefix": api_key.key_prefix,
+        }),
     )
     .await;
 
@@ -250,6 +281,19 @@ pub async fn revoke_api_key(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .list_api_keys()
+        .await?
+        .into_iter()
+        .find(|k| k.id == id && k.enabled)
+        .ok_or_else(|| ApiError::not_found(format!("active api key `{id}` not found")))?;
+    if !principal.can_manage_scoped_namespaces(&existing.namespaces) {
+        return Err(ApiError::forbidden(
+            "cannot revoke an API key outside your authorized namespaces",
+        ));
+    }
+
     let revoked = state.storage.revoke_api_key(id).await?;
     if !revoked {
         return Err(ApiError::not_found(format!(
@@ -280,31 +324,57 @@ pub async fn revoke_api_key(
 )]
 pub async fn list_audit_logs(
     State(state): State<AppState>,
-    _principal: RequireAdmin,
+    RequireAdmin(principal): RequireAdmin,
     Query(query): Query<AuditLogQuery>,
 ) -> ApiResult<Json<ListResponse<AuditLog>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let action = query
+        .action
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resource_type = query
+        .resource_type
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_audit_logs(AuditLogFilter {
+                    namespace_id: Some(ns_id),
+                    action,
+                    resource_type,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::All => {
+            state
+                .storage
+                .list_audit_logs(AuditLogFilter {
+                    namespace_id: None,
+                    action,
+                    resource_type,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_audit_logs(AuditLogFilter {
+                namespace_id: None,
+                action,
+                resource_type,
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?
+            .into_iter()
+            .filter(|log| log.namespace_id.is_some_and(|ns_id| ids.contains(&ns_id)))
+            .collect(),
     };
-    let items = state
-        .storage
-        .list_audit_logs(AuditLogFilter {
-            namespace_id,
-            action: query
-                .action
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            resource_type: query
-                .resource_type
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            limit: query.limit,
-            offset: query.offset,
-        })
-        .await?;
     Ok(Json(ListResponse::new(items)))
 }

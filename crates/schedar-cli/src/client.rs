@@ -55,6 +55,40 @@ pub struct WorkflowDetailDto {
     pub active_version: WorkflowVersion,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthMeDto {
+    pub actor: String,
+    pub role: String,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub is_global: bool,
+    pub auth_enabled: bool,
+    pub secrets_enabled: bool,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfigDto {
+    pub enabled: bool,
+    pub provider_name: Option<String>,
+    pub issuer: Option<String>,
+    pub login_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcExchangeDto {
+    pub token: String,
+    pub actor: String,
+    pub role: String,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    pub expires_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SchedarClient {
     base_url: String,
@@ -144,6 +178,22 @@ impl SchedarClient {
             bail!("API error ({status}): {text}");
         }
         Ok(())
+    }
+
+    pub async fn auth_me(&self) -> Result<AuthMeDto> {
+        self.request_json(Method::GET, "/api/v1/auth/me", None)
+            .await
+    }
+
+    pub async fn oidc_config(&self) -> Result<OidcConfigDto> {
+        self.request_json(Method::GET, "/api/v1/auth/oidc/config", None)
+            .await
+    }
+
+    pub async fn oidc_exchange(&self, id_token: &str) -> Result<OidcExchangeDto> {
+        let body = serde_json::json!({ "id_token": id_token });
+        self.request_json(Method::POST, "/api/v1/auth/oidc/exchange", Some(&body))
+            .await
     }
 
     pub async fn list_jobs(&self, namespace: &str) -> Result<Vec<Job>> {

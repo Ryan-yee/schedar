@@ -19,6 +19,7 @@ import type {
   LogChunk,
   LogStream,
   Namespace,
+  OidcConfigResponse,
   RerunExecutionPayload,
   Role,
   SecretMetadata,
@@ -89,6 +90,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 
 export const api = {
   authMe: () => apiRequest<AuthMeResponse>('api/v1/auth/me'),
+  oidcConfig: () => apiRequest<OidcConfigResponse>('api/v1/auth/oidc/config'),
   stats: () => apiRequest<StatsResponse>('api/v1/stats'),
   namespaces: () => apiRequest<ListResponse<Namespace>>('api/v1/namespaces'),
   listJobs: (namespace: string) =>
@@ -156,7 +158,7 @@ export const api = {
       { method: 'DELETE' }
     ),
   listApiKeys: () => apiRequest<ListResponse<ApiKey>>('api/v1/api-keys'),
-  createApiKey: (payload: { name: string; role: Role }) =>
+  createApiKey: (payload: { name: string; role: Role; namespaces?: string[] }) =>
     apiRequest<CreateApiKeyResponse>('api/v1/api-keys', {
       method: 'POST',
       body: JSON.stringify(payload),

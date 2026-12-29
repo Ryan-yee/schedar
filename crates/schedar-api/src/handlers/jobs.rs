@@ -7,12 +7,12 @@ use axum::Json;
 use chrono::Utc;
 use schedar_core::{
     compute_initial_next_fire_at, generate_traceparent, Execution, Job, ScheduleKind,
-    DEFAULT_NAMESPACE, DEFAULT_WORKER_GROUP,
+    DEFAULT_WORKER_GROUP,
 };
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
 use uuid::Uuid;
 
-use super::namespaces::resolve_namespace_for_write;
+use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateJobRequest, JobListResponse, ListResponse, NamespaceQuery, TriggerJobRequest,
@@ -30,27 +30,30 @@ use crate::state::AppState;
 )]
 pub async fn list_jobs(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<Job>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_jobs(JobFilter {
+                    namespace_id: Some(ns_id),
+                    ..Default::default()
+                })
+                .await?
+        }
+        NamespaceListScope::All => state.storage.list_jobs(JobFilter::default()).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_jobs(JobFilter::default())
+            .await?
+            .into_iter()
+            .filter(|j| ids.contains(&j.namespace_id))
+            .collect(),
     };
-
-    let items = state
-        .storage
-        .list_jobs(JobFilter {
-            namespace_id,
-            ..Default::default()
-        })
-        .await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -79,7 +82,7 @@ pub async fn create_job(
         Some(req.shard_total),
     )?;
 
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
     let cron_expr = normalize_optional_str(req.cron_expr.as_deref());
     let timezone = normalize_timezone(&req.timezone);
 
@@ -152,7 +155,7 @@ pub async fn create_job(
 )]
 pub async fn get_job(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
     let job = state
@@ -160,6 +163,9 @@ pub async fn get_job(
         .get_job(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, job.namespace_id, schedar_core::Role::Viewer)
+        .await?;
     Ok(Json(job))
 }
 
@@ -185,6 +191,13 @@ pub async fn update_job(
         .get_job(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
 
     validate_job_limits(
         req.max_attempts,
@@ -263,6 +276,18 @@ pub async fn delete_job(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .get_job(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
     let deleted = state.storage.delete_job(id).await?;
     if !deleted {
         return Err(ApiError::not_found(format!("job `{id}` not found")));
@@ -270,7 +295,7 @@ pub async fn delete_job(
     record_audit(
         &state,
         &principal,
-        None,
+        Some(existing.namespace_id),
         "job.delete",
         "job",
         Some(id.to_string()),
@@ -300,6 +325,13 @@ pub async fn enable_job(
         .get_job(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
 
     let next_fire_at = match existing.schedule_kind {
         ScheduleKind::None => None,
@@ -344,6 +376,18 @@ pub async fn disable_job(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
+    let existing = state
+        .storage
+        .get_job(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            existing.namespace_id,
+            schedar_core::Role::Admin,
+        )
+        .await?;
     let updated = state.storage.set_job_enabled(id, false, None).await?;
     record_audit(
         &state,
@@ -376,6 +420,19 @@ pub async fn trigger_job(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Execution>)> {
+    let job = state
+        .storage
+        .get_job(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(
+            &*state.storage,
+            job.namespace_id,
+            schedar_core::Role::Operator,
+        )
+        .await?;
+
     let req: TriggerJobRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         TriggerJobRequest {
             params: serde_json::json!({}),
