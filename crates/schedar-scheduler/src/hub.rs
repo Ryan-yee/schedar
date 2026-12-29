@@ -74,6 +74,22 @@ impl LogHub {
         tx.subscribe()
     }
 
+    /// Returns `true` if at least one local subscriber is currently listening for logs.
+    pub async fn has_log_subscribers(&self, attempt_id: Uuid) -> bool {
+        let guard = self.logs.read().await;
+        guard
+            .get(&attempt_id)
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// Returns `true` if at least one local subscriber is currently listening for completion.
+    pub async fn has_done_subscribers(&self, attempt_id: Uuid) -> bool {
+        let guard = self.done.read().await;
+        guard
+            .get(&attempt_id)
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
     /// Drops broadcast channels that currently have no subscribers to avoid unbounded growth.
     pub async fn cleanup_idle_channels(&self) {
         {

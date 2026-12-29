@@ -99,6 +99,47 @@ pub async fn run_event_listener_loop(
                     }
                 }
             }
+            StorageEvent::LogAppended {
+                attempt_id,
+                min_seq,
+                max_seq,
+                chunks,
+            } => {
+                metrics::counter!("schedar_storage_events_total", "kind" => "log_chunk")
+                    .increment(1);
+                if !hub.log_hub().has_log_subscribers(attempt_id).await {
+                    continue;
+                }
+                if let Some(inline) = chunks.filter(|c| !c.is_empty()) {
+                    hub.publish_log_chunks(attempt_id, &inline).await;
+                } else {
+                    let after_seq = (min_seq > 1).then_some(min_seq - 1);
+                    let limit = max_seq
+                        .saturating_sub(min_seq)
+                        .saturating_add(1)
+                        .clamp(1, 2000);
+                    match storage.list_log_chunks(attempt_id, after_seq, limit).await {
+                        Ok(fetched) if !fetched.is_empty() => {
+                            hub.publish_log_chunks(attempt_id, &fetched).await;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::debug!(
+                                attempt_id = %attempt_id,
+                                min_seq,
+                                max_seq,
+                                error = %err,
+                                "failed to fetch cross-node log chunks after NOTIFY"
+                            );
+                        }
+                    }
+                }
+            }
+            StorageEvent::AttemptDone { attempt_id, status } => {
+                metrics::counter!("schedar_storage_events_total", "kind" => "attempt_done")
+                    .increment(1);
+                hub.publish_task_done(attempt_id, status).await;
+            }
         }
     }
 }

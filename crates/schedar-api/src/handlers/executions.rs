@@ -94,6 +94,11 @@ pub async fn cancel_execution(
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<CancelExecutionResponse>> {
+    let prev_status = state
+        .storage
+        .get_execution(id)
+        .await?
+        .map(|e| e.status);
     let affected = state.storage.request_cancel_execution(id).await?;
     if !affected.is_empty() {
         state.bridge.dispatch_cancel(&affected).await;
@@ -104,6 +109,13 @@ pub async fn cancel_execution(
         .get_execution(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    if prev_status.is_some_and(|s| !s.is_terminal()) && execution.status.is_terminal() {
+        metrics::counter!(
+            "schedar_executions_total",
+            "status" => execution.status.as_str()
+        )
+        .increment(1);
+    }
     record_audit(
         &state,
         &principal,
@@ -149,6 +161,13 @@ pub async fn rerun_execution(
             traceparent: Some(traceparent),
         })
         .await?;
+    if execution.status.is_terminal() {
+        metrics::counter!(
+            "schedar_executions_total",
+            "status" => execution.status.as_str()
+        )
+        .increment(1);
+    }
     state.bridge.notify_task_ready();
     record_audit(
         &state,

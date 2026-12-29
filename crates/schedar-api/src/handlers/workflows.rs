@@ -422,6 +422,13 @@ pub async fn trigger_workflow(
             traceparent: Some(traceparent),
         })
         .await?;
+    if execution.status.is_terminal() {
+        metrics::counter!(
+            "schedar_executions_total",
+            "status" => execution.status.as_str()
+        )
+        .increment(1);
+    }
     state.bridge.notify_task_ready();
     record_audit(
         &state,

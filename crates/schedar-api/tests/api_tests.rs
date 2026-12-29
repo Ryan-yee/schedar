@@ -1549,3 +1549,525 @@ async fn v03_s2_rerun_backfill_webhook_hmac_workflow_trigger_and_worker_drain() 
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let _ = ns;
 }
+
+#[tokio::test]
+async fn sse_log_stream_db_tail_fallback_without_local_hub() {
+    let store = Arc::new(
+        schedar_storage::SqliteStore::connect("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "tail-fallback".into(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo tail" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".into(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-tail-fb".into(),
+            worker_group: "default".into(),
+            hostname: "localhost".into(),
+            ip_addr: "127.0.0.1".into(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".into()],
+            version: "0.4.0".into(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s-other".into(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s-other",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let ti_id = claimed[0].task_instance.id;
+    let att_id = claimed[0].attempt.id;
+
+    // NoopBridge drops its broadcast senders immediately, simulating a remote node with no local hub.
+    let app = build_router(
+        AppState::new(
+            store.clone(),
+            Arc::new(schedar_api::NoopBridge::new()),
+        )
+        .with_sse_tail_poll_interval(std::time::Duration::from_millis(30)),
+    );
+
+    let writer_store = store.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        writer_store
+            .append_log_chunks(
+                att_id,
+                &[NewLogChunk {
+                    seq: 1,
+                    stream: LogStream::Stdout,
+                    data: b"remote chunk 1\n".to_vec(),
+                    ts: Utc::now(),
+                }],
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        writer_store
+            .append_log_chunks(
+                att_id,
+                &[NewLogChunk {
+                    seq: 2,
+                    stream: LogStream::Stderr,
+                    data: b"remote chunk 2\n".to_vec(),
+                    ts: Utc::now(),
+                }],
+            )
+            .await
+            .unwrap();
+        writer_store
+            .complete_task_attempt(schedar_storage::CompleteTaskRequest {
+                task_instance_id: ti_id,
+                attempt_id: att_id,
+                status: TaskAttemptStatus::Succeeded,
+                exit_code: Some(0),
+                error_code: None,
+                error_message: None,
+                output_json: None,
+                metrics_json: None,
+                finished_at: Utc::now(),
+                retry_ready_at: None,
+            })
+            .await
+            .unwrap();
+    });
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs/stream?after_seq=0"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = String::from_utf8(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("SSE tail fallback timed out")
+        .unwrap()
+        .to_bytes()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("remote chunk 1"), "body: {body}");
+    assert!(body.contains("remote chunk 2"), "body: {body}");
+    assert!(body.contains(r#""status":"succeeded""#), "body: {body}");
+}
+
+#[tokio::test]
+async fn sse_log_stream_fills_sequence_gap_from_storage() {
+    let storage = Arc::new(MockStorage::default());
+    let bridge = Arc::new(TestBridge::default());
+    let attempt_id = new_id();
+    let now = Utc::now();
+
+    storage
+        .append_log_chunks(
+            attempt_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"seq one\n".to_vec(),
+                ts: now,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let log_tx = bridge.log_sender(attempt_id);
+    let done_tx = bridge.done_sender(attempt_id);
+    let writer = storage.clone();
+
+    let app = build_router(AppState::new(storage, bridge));
+    let resp = app
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/attempts/{attempt_id}/logs/stream?after_seq=0"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Persist seq 2 in storage only, then broadcast seq 3 live to force gap-fill.
+        writer
+            .append_log_chunks(
+                attempt_id,
+                &[NewLogChunk {
+                    seq: 2,
+                    stream: LogStream::Stdout,
+                    data: b"seq two gap\n".to_vec(),
+                    ts: now,
+                }],
+            )
+            .await
+            .unwrap();
+        let _ = log_tx.send(TaskLogChunk {
+            attempt_id,
+            seq: 3,
+            stream: LogStream::Stdout,
+            data: b"seq three live\n".to_vec(),
+            ts: now,
+        });
+        let _ = done_tx.send(TaskAttemptStatus::Succeeded);
+    });
+
+    let body = String::from_utf8(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp.into_body().collect(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes()
+        .to_vec(),
+    )
+    .unwrap();
+    let idx1 = body.find("seq one").expect("missing seq 1");
+    let idx2 = body.find("seq two gap").expect("missing gap-filled seq 2");
+    let idx3 = body.find("seq three live").expect("missing seq 3");
+    assert!(idx1 < idx2 && idx2 < idx3, "out of order body: {body}");
+}
+
+#[tokio::test]
+async fn log_keyword_search_supports_db_and_archive_and_ansi_stripping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive: Arc<dyn schedar_storage::LogArchiveStore> = Arc::new(
+        schedar_storage::LocalFileArchiveStore::new(tmp.path().to_path_buf()).unwrap(),
+    );
+    let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "search-logs".into(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo search" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".into(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    let (exec, _) = store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(schedar_storage::RegisterWorkerRequest {
+            worker_key: "w-search".into(),
+            worker_group: "default".into(),
+            hostname: "localhost".into(),
+            ip_addr: "127.0.0.1".into(),
+            tags: vec![],
+            executors: vec![schedar_core::ExecutorType::Shell],
+            capabilities: vec!["exec:shell".into()],
+            version: "0.4.0".into(),
+            max_slots: 2,
+            used_slots: 0,
+            connected_scheduler: "s1".into(),
+            active_attempt_ids: vec![],
+            lease_ttl_secs: 30,
+        })
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "s1",
+            "default",
+            &[schedar_core::ExecutorType::Shell],
+            &[],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let att_id = claimed[0].attempt.id;
+    let now = Utc::now();
+    store
+        .append_log_chunks(
+            att_id,
+            &[
+                NewLogChunk {
+                    seq: 1,
+                    stream: LogStream::Stdout,
+                    data: b"starting job\n".to_vec(),
+                    ts: now,
+                },
+                NewLogChunk {
+                    seq: 2,
+                    stream: LogStream::Stderr,
+                    data: b"\x1b[31mFATAL\x1b[0m: timeout reached\n".to_vec(),
+                    ts: now,
+                },
+                NewLogChunk {
+                    seq: 3,
+                    stream: LogStream::Stdout,
+                    data: b"fatal recovered ok\n".to_vec(),
+                    ts: now,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let storage = Arc::new(store.clone());
+    let app = build_router(
+        AppState::new(storage, Arc::new(TestBridge::default()))
+            .with_log_archive(Some(archive.clone())),
+    );
+
+    // Search DB chunks: case-insensitive + ANSI stripped + stream filter.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/attempts/{att_id}/logs?q=fatal&stream=stderr"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let items = read_json(resp).await["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["seq"], 2);
+
+    // Search across both streams with limit=1.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/attempts/{att_id}/logs?q=FATAL&limit=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let items = read_json(resp).await["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["seq"], 2);
+
+    // Archive and purge DB chunks, then verify keyword search still works against archive.
+    let all_chunks = store.list_log_chunks(att_id, None, 100).await.unwrap();
+    let encoded = schedar_storage::encode_log_chunks_ndjson(&all_chunks).unwrap();
+    let uri = archive
+        .put_object(&format!("logs/{}/{att_id}.ndjson", exec.id), encoded)
+        .await
+        .unwrap();
+    assert!(store
+        .mark_attempt_logs_archived(att_id, &uri)
+        .await
+        .unwrap());
+
+    let resp = app
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/attempts/{att_id}/logs?q=recovered&stream=stdout"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let items = read_json(resp).await["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["seq"], 3);
+}
+
+#[tokio::test]
+async fn stats_exposes_retention_policy_and_metrics_record_canceled_executions() {
+    let store = Arc::new(
+        schedar_storage::SqliteStore::connect("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job = store
+        .create_job(schedar_storage::CreateJob {
+            namespace_id: ns.id,
+            name: "metrics-cancel".into(),
+            description: String::new(),
+            enabled: true,
+            schedule_kind: schedar_core::ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: schedar_core::MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 10,
+            concurrency_policy: schedar_core::ConcurrencyPolicy::Allow,
+            executor_type: schedar_core::ExecutorType::Shell,
+            executor_config: serde_json::json!({ "script": "echo hi" }),
+            default_params: serde_json::json!({}),
+            secret_refs: vec![],
+            dispatch_mode: schedar_core::DispatchMode::Normal,
+            shard_total: 1,
+            target_group: "default".into(),
+            target_tags: vec![],
+            priority: 0,
+            timeout_ms: 10_000,
+            max_attempts: 1,
+            retry_backoff_ms: 1_000,
+            retry_backoff_factor: 2.0,
+            retry_max_backoff_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    let (exec, _) = store
+        .trigger_job_manual(job.id, serde_json::json!({}), None)
+        .await
+        .unwrap();
+
+    let policy = schedar_api::RetentionPolicyInfo {
+        retention_days: 30,
+        gc_enabled: true,
+        gc_interval_secs: 3600,
+        log_archive_enabled: true,
+        log_archive_backend: Some("s3".into()),
+        log_archive_after_secs: 7200,
+    };
+    let app = build_router(
+        AppState::new(store, Arc::new(TestBridge::default())).with_retention_policy(policy),
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/stats").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stats = read_json(resp).await;
+    assert_eq!(stats["retention"]["retention_days"], 30);
+    assert_eq!(stats["retention"]["gc_enabled"], true);
+    assert_eq!(stats["retention"]["gc_interval_secs"], 3600);
+    assert_eq!(stats["retention"]["log_archive_enabled"], true);
+    assert_eq!(stats["retention"]["log_archive_backend"], "s3");
+    assert_eq!(stats["retention"]["log_archive_after_secs"], 7200);
+
+    // Cancel pending execution -> transitions immediately to canceled -> increments metric.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/executions/{}/cancel", exec.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let metrics_body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_body.contains("schedar_executions_total"),
+        "metrics: {metrics_body}"
+    );
+    assert!(
+        metrics_body.contains(r#"status="canceled""#),
+        "metrics: {metrics_body}"
+    );
+}

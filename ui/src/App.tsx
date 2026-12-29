@@ -364,6 +364,7 @@ export function App() {
               workflows={workflows}
               jobsById={jobsById}
               workflowsById={workflowsById}
+              retention={stats?.retention}
               backfillDraftTarget={backfillDraftTarget}
               onClearBackfillDraft={() => setBackfillDraftTarget(null)}
               onInspectExecution={setDrawerExecutionId}
@@ -383,7 +384,12 @@ export function App() {
           {view === 'alerts' ? <AlertsView namespace={namespace} toast={toast} /> : null}
 
           {view === 'security' ? (
-            <SecurityView namespace={namespace} authMe={authMe} toast={toast} />
+            <SecurityView
+              namespace={namespace}
+              authMe={authMe}
+              retention={stats?.retention}
+              toast={toast}
+            />
           ) : null}
         </main>
 

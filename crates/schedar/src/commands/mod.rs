@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
-use schedar_api::{build_router, AppState, AuthConfig, SchedulerBridge};
+use schedar_api::{build_router, AppState, AuthConfig, RetentionPolicyInfo, SchedulerBridge};
 use schedar_core::{ExecutorType, MasterKey};
 use schedar_scheduler::{SchedulerConfig, SchedulerService};
 use schedar_storage::{build_log_archive_store, LogArchiveConfig, Storage};
@@ -132,6 +132,25 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
         None => None,
     };
 
+    let log_archive_backend = cfg.log_archive.as_ref().map(|archive_cfg| {
+        let lower = archive_cfg.uri.trim().to_ascii_lowercase();
+        if lower.starts_with("s3://") {
+            "s3".to_string()
+        } else if lower.starts_with("file://") {
+            "file".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
+    let retention_policy = RetentionPolicyInfo {
+        retention_days: cfg.retention_days,
+        gc_enabled: cfg.retention_days > 0,
+        gc_interval_secs: sched_cfg.gc_interval.as_secs(),
+        log_archive_enabled: log_archive.is_some(),
+        log_archive_backend,
+        log_archive_after_secs: cfg.log_archive_after_secs,
+    };
+
     let scheduler_id = sched_cfg.scheduler_id.clone();
     let scheduler = SchedulerService::new(Arc::clone(&storage), sched_cfg);
     let handle = scheduler.handle();
@@ -141,7 +160,8 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     let app_state = AppState::new(Arc::clone(&storage), bridge)
         .with_auth(auth_cfg.clone())
         .with_secret_master_key(secret_master_key.clone())
-        .with_log_archive(log_archive);
+        .with_log_archive(log_archive)
+        .with_retention_policy(retention_policy);
     let app = build_router(app_state);
 
     let server_shutdown = CancellationToken::new();

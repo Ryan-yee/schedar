@@ -128,5 +128,6 @@ pub async fn get_stats(
             failed,
             canceled,
         },
+        retention: state.retention_policy.clone(),
     }))
 }

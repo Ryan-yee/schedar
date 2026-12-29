@@ -420,6 +420,7 @@ pub struct RevokeAttempt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReapExpiredResult {
     pub task_instance_id: Uuid,
+    pub attempt_id: Option<Uuid>,
     pub execution_id: Uuid,
     pub task_status: TaskInstanceStatus,
     pub execution_status: ExecutionStatus,
@@ -456,6 +457,18 @@ pub enum StorageEvent {
         task_instance_id: Uuid,
         attempt_id: Uuid,
         reason: CancelNotifyReason,
+    },
+    LogAppended {
+        attempt_id: Uuid,
+        min_seq: i64,
+        max_seq: i64,
+        /// Inline decoded chunks when the batch fit within the PG `NOTIFY` payload limit;
+        /// `None` signals subscribers to fetch `[min_seq..=max_seq]` from the database.
+        chunks: Option<Vec<TaskLogChunk>>,
+    },
+    AttemptDone {
+        attempt_id: Uuid,
+        status: TaskAttemptStatus,
     },
 }
 

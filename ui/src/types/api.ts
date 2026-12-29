@@ -50,6 +50,15 @@ export interface ListResponse<T> {
   items: T[];
 }
 
+export interface RetentionPolicyInfo {
+  retention_days: number;
+  gc_enabled: boolean;
+  gc_interval_secs: number;
+  log_archive_enabled: boolean;
+  log_archive_backend: string | null;
+  log_archive_after_secs: number;
+}
+
 export interface StatsResponse {
   namespaces: number;
   jobs_total: number;
@@ -61,6 +70,7 @@ export interface StatsResponse {
     failed: number;
     canceled: number;
   };
+  retention?: RetentionPolicyInfo;
 }
 
 export interface Namespace {

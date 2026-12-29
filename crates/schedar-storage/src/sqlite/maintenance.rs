@@ -194,6 +194,7 @@ pub(super) async fn reap_expired_leases(
 
         results.push(ReapExpiredResult {
             task_instance_id: ti.id,
+            attempt_id: ti.current_attempt_id,
             execution_id: ti.execution_id,
             task_status: new_status,
             execution_status,

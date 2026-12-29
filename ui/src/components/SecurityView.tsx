@@ -1,18 +1,27 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { ApiKey, AuditLog, AuthMeResponse, Role, SecretMetadata, ToastKind } from '../types/api';
+import type {
+  ApiKey,
+  AuditLog,
+  AuthMeResponse,
+  RetentionPolicyInfo,
+  Role,
+  SecretMetadata,
+  ToastKind,
+} from '../types/api';
 import { formatDateTime } from '../utils/format';
 import { IconTrash } from './Icons';
 
 interface SecurityViewProps {
   namespace: string;
   authMe: AuthMeResponse | null;
+  retention?: RetentionPolicyInfo;
   toast: (message: string, kind?: ToastKind, durationMs?: number) => void;
 }
 
 type SecurityTab = 'secrets' | 'api-keys' | 'audit';
 
-export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
+export function SecurityView({ namespace, authMe, retention, toast }: SecurityViewProps) {
   const [tab, setTab] = useState<SecurityTab>('secrets');
   const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
@@ -145,11 +154,20 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
             Audit Logs
           </button>
         </div>
-        {authMe ? (
-          <span className="tag">
-            {authMe.actor} · {authMe.role}
-          </span>
-        ) : null}
+        <div className="toolbar-meta" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {tab === 'audit' && retention ? (
+            <span className="policy-inline-pill">
+              {retention.gc_enabled
+                ? `Retention: ${retention.retention_days}d`
+                : 'Retention: Unlimited'}
+            </span>
+          ) : null}
+          {authMe ? (
+            <span className="tag">
+              {authMe.actor} · {authMe.role}
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {error ? <div className="form-error">{error}</div> : null}

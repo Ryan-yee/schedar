@@ -527,6 +527,8 @@ async fn scheduler_service_starts_and_shuts_down_cleanly() {
 
 struct EventMockStorage {
     rx: tokio::sync::Mutex<Option<mpsc::Receiver<StorageEvent>>>,
+    logs: tokio::sync::Mutex<Vec<TaskLogChunk>>,
+    log_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -671,11 +673,20 @@ impl Storage for EventMockStorage {
     }
     async fn list_log_chunks(
         &self,
-        _: Uuid,
-        _: Option<i64>,
-        _: i64,
+        attempt_id: Uuid,
+        after_seq: Option<i64>,
+        limit: i64,
     ) -> StorageResult<Vec<TaskLogChunk>> {
-        Ok(vec![])
+        self.log_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let min_seq = after_seq.unwrap_or(0);
+        let guard = self.logs.lock().await;
+        Ok(guard
+            .iter()
+            .filter(|c| c.attempt_id == attempt_id && c.seq > min_seq)
+            .take(limit.max(0) as usize)
+            .cloned()
+            .collect())
     }
     async fn upsert_scheduler_node(
         &self,
@@ -693,6 +704,8 @@ async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
     let (ev_tx, ev_rx) = mpsc::channel(16);
     let storage: Arc<dyn Storage> = Arc::new(EventMockStorage {
         rx: tokio::sync::Mutex::new(Some(ev_rx)),
+        logs: tokio::sync::Mutex::new(vec![]),
+        log_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     let registry = LocalWorkerRegistry::new();
     let hub = ControlHub::new(registry.clone());
@@ -753,6 +766,109 @@ async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
         }
         other => panic!("expected CancelTask, got {other:?}"),
     }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn event_listener_routes_inline_and_pointer_logs_and_attempt_done() {
+    let (ev_tx, ev_rx) = mpsc::channel(16);
+    let attempt_id = new_id();
+    let now = Utc::now();
+    let pointer_chunk = TaskLogChunk {
+        attempt_id,
+        seq: 2,
+        stream: schedar_core::LogStream::Stderr,
+        data: b"fetched from db\n".to_vec(),
+        ts: now,
+    };
+    let mock = Arc::new(EventMockStorage {
+        rx: tokio::sync::Mutex::new(Some(ev_rx)),
+        logs: tokio::sync::Mutex::new(vec![pointer_chunk.clone()]),
+        log_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let storage: Arc<dyn Storage> = mock.clone();
+    let hub = ControlHub::new(LocalWorkerRegistry::new());
+    let shutdown = CancellationToken::new();
+    let loop_task = tokio::spawn(run_event_listener_loop(
+        storage,
+        hub.clone(),
+        shutdown.clone(),
+    ));
+
+    // 1. Without subscribers, pointer-only LogAppended must NOT trigger a DB read.
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 2,
+            max_seq: 2,
+            chunks: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(mock.log_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Subscribe and send inline LogAppended, pointer-only LogAppended, and AttemptDone.
+    let mut log_rx = hub.subscribe_logs(attempt_id).await;
+    let mut done_rx = hub.subscribe_task_done(attempt_id).await;
+
+    let inline_chunk = TaskLogChunk {
+        attempt_id,
+        seq: 1,
+        stream: schedar_core::LogStream::Stdout,
+        data: b"inline chunk\n".to_vec(),
+        ts: now,
+    };
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 1,
+            max_seq: 1,
+            chunks: Some(vec![inline_chunk.clone()]),
+        })
+        .await
+        .unwrap();
+    let got1 = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got1.seq, 1);
+    assert_eq!(got1.data, b"inline chunk\n".to_vec());
+
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 2,
+            max_seq: 2,
+            chunks: None,
+        })
+        .await
+        .unwrap();
+    let got2 = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got2.seq, 2);
+    assert_eq!(got2.data, b"fetched from db\n".to_vec());
+    assert_eq!(mock.log_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    ev_tx
+        .send(StorageEvent::AttemptDone {
+            attempt_id,
+            status: TaskAttemptStatus::Succeeded,
+        })
+        .await
+        .unwrap();
+    let got_done = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_done, TaskAttemptStatus::Succeeded);
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), loop_task)

@@ -14,3 +14,4 @@
 /sdks/python/**/__pycache__
 /sdks/python/**/*.egg-info
 *.pyc
+/website/

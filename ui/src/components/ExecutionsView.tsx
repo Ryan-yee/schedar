@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Execution, Job, TargetKind, ToastKind, Workflow } from '../types/api';
+import type {
+  Execution,
+  Job,
+  RetentionPolicyInfo,
+  TargetKind,
+  ToastKind,
+  Workflow,
+} from '../types/api';
 import {
   ACTIVE_EXEC_STATUSES,
   formatDateTime,
@@ -19,6 +26,7 @@ interface ExecutionsViewProps {
   workflows: Workflow[];
   jobsById: Map<string, Job>;
   workflowsById: Map<string, Workflow>;
+  retention?: RetentionPolicyInfo;
   backfillDraftTarget: { targetKind: TargetKind; targetId: string } | null;
   onClearBackfillDraft: () => void;
   onInspectExecution: (execId: string) => void;
@@ -33,6 +41,7 @@ export function ExecutionsView({
   workflows,
   jobsById,
   workflowsById,
+  retention,
   backfillDraftTarget,
   onClearBackfillDraft,
   onInspectExecution,
@@ -136,6 +145,13 @@ export function ExecutionsView({
             </div>
             <div className="toolbar-meta">
               {filtered.length} execution{filtered.length === 1 ? '' : 's'}
+              {retention ? (
+                <span className="policy-inline-pill">
+                  {retention.gc_enabled
+                    ? `Retention: ${retention.retention_days}d`
+                    : 'Retention: Unlimited'}
+                </span>
+              ) : null}
             </div>
           </div>
         ) : null}

@@ -86,6 +86,12 @@ pub(super) async fn reap_expired_leases(
             .bind(attempt_id)
             .execute(&mut *tx)
             .await?;
+            super::events::notify_attempt_done_tx(
+                &mut tx,
+                attempt_id,
+                schedar_core::TaskAttemptStatus::Lost,
+            )
+            .await?;
         }
 
         let (new_status, new_ready_at, finished_at) = if ti.cancel_requested_at.is_some() {
@@ -164,6 +170,7 @@ pub(super) async fn reap_expired_leases(
 
         results.push(ReapExpiredResult {
             task_instance_id: ti.id,
+            attempt_id: ti.current_attempt_id,
             execution_id: ti.execution_id,
             task_status: new_status,
             execution_status,

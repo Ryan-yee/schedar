@@ -41,6 +41,21 @@ pub async fn run_gc_loop(storage: Arc<dyn Storage>, config: GcConfig, shutdown: 
                 let cutoff = Utc::now() - chrono::Duration::days(i64::from(config.retention_days));
                 match storage.purge_expired_history(cutoff, config.batch_size).await {
                     Ok(stats) => {
+                        if stats.deleted_executions > 0 {
+                            metrics::counter!("schedar_gc_purged_total", "resource" => "executions")
+                                .increment(stats.deleted_executions);
+                        }
+                        if stats.deleted_alert_deliveries > 0 {
+                            metrics::counter!(
+                                "schedar_gc_purged_total",
+                                "resource" => "alert_deliveries"
+                            )
+                            .increment(stats.deleted_alert_deliveries);
+                        }
+                        if stats.deleted_audit_logs > 0 {
+                            metrics::counter!("schedar_gc_purged_total", "resource" => "audit_logs")
+                                .increment(stats.deleted_audit_logs);
+                        }
                         let total = stats.deleted_executions
                             + stats.deleted_alert_deliveries
                             + stats.deleted_audit_logs;

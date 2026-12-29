@@ -375,8 +375,19 @@ impl SchedarClient {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<LogChunkItem>> {
-        let path =
-            format!("/api/v1/attempts/{attempt_id}/logs?after_seq={after_seq}&limit={limit}");
+        self.list_attempt_logs_filtered(attempt_id, after_seq, limit, None, None)
+            .await
+    }
+
+    pub async fn list_attempt_logs_filtered(
+        &self,
+        attempt_id: Uuid,
+        after_seq: i64,
+        limit: i64,
+        query: Option<&str>,
+        stream: Option<&str>,
+    ) -> Result<Vec<LogChunkItem>> {
+        let path = build_attempt_logs_path(attempt_id, after_seq, limit, query, stream);
         let env: ListEnvelope<LogChunkItem> = self.request_json(Method::GET, &path, None).await?;
         Ok(env.items)
     }
@@ -478,6 +489,26 @@ impl SchedarClient {
     }
 }
 
+pub(crate) fn build_attempt_logs_path(
+    attempt_id: Uuid,
+    after_seq: i64,
+    limit: i64,
+    query: Option<&str>,
+    stream: Option<&str>,
+) -> String {
+    let mut path =
+        format!("/api/v1/attempts/{attempt_id}/logs?after_seq={after_seq}&limit={limit}");
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&q=");
+        path.push_str(&url_encode_minimal(q));
+    }
+    if let Some(s) = stream.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&stream=");
+        path.push_str(&url_encode_minimal(s));
+    }
+    path
+}
+
 /// Minimal RFC 3986 query-value encoder to avoid adding an extra crate dependency.
 pub(crate) fn url_encode_minimal(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -517,5 +548,18 @@ mod tests {
     #[test]
     fn rejects_empty_server_url() {
         assert!(SchedarClient::new("").is_err());
+    }
+
+    #[test]
+    fn builds_filtered_logs_path() {
+        let id = Uuid::nil();
+        assert_eq!(
+            build_attempt_logs_path(id, 5, 100, None, None),
+            format!("/api/v1/attempts/{id}/logs?after_seq=5&limit=100")
+        );
+        assert_eq!(
+            build_attempt_logs_path(id, 0, 50, Some("err timeout"), Some("stderr")),
+            format!("/api/v1/attempts/{id}/logs?after_seq=0&limit=50&q=err%20timeout&stream=stderr")
+        );
     }
 }

@@ -36,6 +36,17 @@ pub struct ExecutionsLast24h {
     pub canceled: i64,
 }
 
+/// Retention and cold log archiving policy visible to operators.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RetentionPolicyInfo {
+    pub retention_days: u32,
+    pub gc_enabled: bool,
+    pub gc_interval_secs: u64,
+    pub log_archive_enabled: bool,
+    pub log_archive_backend: Option<String>,
+    pub log_archive_after_secs: u64,
+}
+
 /// Dashboard statistics returned by `GET /api/v1/stats`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StatsResponse {
@@ -45,6 +56,7 @@ pub struct StatsResponse {
     pub workers_online: i64,
     pub executions_running: i64,
     pub executions_last_24h: ExecutionsLast24h,
+    pub retention: RetentionPolicyInfo,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -73,6 +85,10 @@ pub struct LogsQuery {
     #[serde(default)]
     pub after_seq: i64,
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub stream: Option<LogStream>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]

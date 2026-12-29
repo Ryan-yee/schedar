@@ -17,6 +17,7 @@ import type {
   JobPayload,
   ListResponse,
   LogChunk,
+  LogStream,
   Namespace,
   RerunExecutionPayload,
   Role,
@@ -123,10 +124,22 @@ export const api = {
     apiRequest<{ execution: Execution }>(`api/v1/executions/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',
     }),
-  getAttemptLogs: (id: string, afterSeq = 0, limit = 500) =>
-    apiRequest<ListResponse<LogChunk>>(
-      `api/v1/attempts/${encodeURIComponent(id)}/logs?after_seq=${encodeURIComponent(afterSeq)}&limit=${encodeURIComponent(limit)}`
-    ),
+  getAttemptLogs: (
+    id: string,
+    afterSeq = 0,
+    limit = 500,
+    opts?: { q?: string; stream?: LogStream }
+  ) => {
+    const params = new URLSearchParams({
+      after_seq: String(afterSeq),
+      limit: String(limit),
+    });
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    if (opts?.stream) params.set('stream', opts.stream);
+    return apiRequest<ListResponse<LogChunk>>(
+      `api/v1/attempts/${encodeURIComponent(id)}/logs?${params.toString()}`
+    );
+  },
   listWorkers: () => apiRequest<ListResponse<Worker>>('api/v1/workers'),
   listSecrets: (namespace: string) =>
     apiRequest<ListResponse<SecretMetadata>>(

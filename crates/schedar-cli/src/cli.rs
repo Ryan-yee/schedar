@@ -320,6 +320,12 @@ pub struct LogsArgs {
     /// Maximum number of historical log chunks to fetch (when not using --follow).
     #[arg(long, default_value_t = 500)]
     pub limit: i64,
+    /// Case-insensitive keyword filter applied to log text.
+    #[arg(short = 'q', long = "query", alias = "grep")]
+    pub query: Option<String>,
+    /// Filter logs to a single stream (`stdout`, `stderr`, or `system`).
+    #[arg(long)]
+    pub stream: Option<String>,
     /// Follow live logs via SSE until the attempt completes.
     #[arg(short, long)]
     pub follow: bool,
@@ -471,8 +477,30 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Logs(args) => {
             let mut stdout = io::stdout().lock();
             if args.follow {
+                let query_lower = args
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase);
+                let stream_lower = args
+                    .stream
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase);
                 let done_status = client
                     .stream_attempt_logs(args.attempt_id, args.after_seq, |item| {
+                        if let Some(ref s) = stream_lower {
+                            if item.stream.to_lowercase() != *s {
+                                return;
+                            }
+                        }
+                        if let Some(ref q) = query_lower {
+                            if !item.text.to_lowercase().contains(q) {
+                                return;
+                            }
+                        }
                         output::print_log_item(&mut stdout, &item, json);
                     })
                     .await?;
@@ -481,7 +509,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
             } else {
                 let items = client
-                    .list_attempt_logs(args.attempt_id, args.after_seq, args.limit)
+                    .list_attempt_logs_filtered(
+                        args.attempt_id,
+                        args.after_seq,
+                        args.limit,
+                        args.query.as_deref(),
+                        args.stream.as_deref(),
+                    )
                     .await?;
                 output::print_log_list(&mut stdout, &items, json)?;
             }
@@ -563,4 +597,53 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_logs_query_and_stream_filters() {
+        let id = Uuid::nil();
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "logs",
+            &id.to_string(),
+            "--query",
+            "timeout",
+            "--stream",
+            "stderr",
+            "--limit",
+            "200",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Logs(args) => {
+                assert_eq!(args.attempt_id, id);
+                assert_eq!(args.query.as_deref(), Some("timeout"));
+                assert_eq!(args.stream.as_deref(), Some("stderr"));
+                assert_eq!(args.limit, 200);
+                assert!(!args.follow);
+            }
+            _ => panic!("expected Logs command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "logs",
+            &id.to_string(),
+            "-q",
+            "err",
+            "--follow",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Logs(args) => {
+                assert_eq!(args.query.as_deref(), Some("err"));
+                assert!(args.follow);
+            }
+            _ => panic!("expected Logs command"),
+        }
+    }
 }

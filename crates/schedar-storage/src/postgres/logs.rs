@@ -16,6 +16,7 @@ pub(super) async fn append_log_chunks(
 ) -> StorageResult<i64> {
     let mut tx = store.pool().begin().await?;
     let mut added_bytes = 0_i64;
+    let mut inserted: Vec<&NewLogChunk> = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let res = sqlx::query(
             r#"
@@ -33,6 +34,7 @@ pub(super) async fn append_log_chunks(
         .await?;
         if res.rows_affected() > 0 {
             added_bytes += chunk.data.len() as i64;
+            inserted.push(chunk);
         }
     }
 
@@ -50,6 +52,10 @@ pub(super) async fn append_log_chunks(
     .bind(attempt_id)
     .fetch_one(&mut *tx)
     .await?;
+
+    if !inserted.is_empty() {
+        super::events::notify_log_chunks_tx(&mut tx, attempt_id, &inserted).await?;
+    }
 
     tx.commit().await?;
     Ok(max_seq)

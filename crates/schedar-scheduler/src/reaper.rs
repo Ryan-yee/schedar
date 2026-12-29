@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use schedar_core::WorkerStatus;
+use schedar_core::{TaskAttemptStatus, WorkerStatus};
 use schedar_storage::{Storage, UpsertSchedulerNodeRequest};
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +61,24 @@ async fn reap_and_promote(
         Ok(reaped) if !reaped.is_empty() => {
             metrics::counter!("schedar_lease_failovers_total").increment(reaped.len() as u64);
             tracing::warn!(count = reaped.len(), "reaped expired task leases");
+            for r in &reaped {
+                if let Some(attempt_id) = r.attempt_id {
+                    metrics::counter!(
+                        "schedar_task_attempts_total",
+                        "status" => TaskAttemptStatus::Lost.as_str()
+                    )
+                    .increment(1);
+                    hub.publish_task_done(attempt_id, TaskAttemptStatus::Lost)
+                        .await;
+                }
+                if r.execution_status.is_terminal() {
+                    metrics::counter!(
+                        "schedar_executions_total",
+                        "status" => r.execution_status.as_str()
+                    )
+                    .increment(1);
+                }
+            }
             if reaped.iter().any(|r| r.execution_status.is_terminal()) {
                 hub.notify_task_ready();
             }

@@ -250,13 +250,24 @@ pub(crate) async fn handle_dispatch_ack(
     tracing::info!(worker_id = %worker_id, task_instance_id = %task_instance_id, attempt_id = %attempt_id, reason = ack.reason, detail = %ack.detail, "worker rejected dispatched task; rolling back to ready");
 
     hub.workers().release_attempt(worker_id, attempt_id).await;
-    if let Err(err) = storage
+    match storage
         .reject_dispatched_task(task_instance_id, attempt_id)
         .await
     {
-        tracing::warn!(worker_id = %worker_id, task_instance_id = %task_instance_id, attempt_id = %attempt_id, error = %err, "failed to reject dispatched task in storage");
-    } else {
-        hub.notify_task_ready();
+        Ok(true) => {
+            metrics::counter!(
+                "schedar_task_attempts_total",
+                "status" => TaskAttemptStatus::Canceled.as_str()
+            )
+            .increment(1);
+            hub.notify_task_ready();
+        }
+        Ok(false) => {
+            hub.notify_task_ready();
+        }
+        Err(err) => {
+            tracing::warn!(worker_id = %worker_id, task_instance_id = %task_instance_id, attempt_id = %attempt_id, error = %err, "failed to reject dispatched task in storage");
+        }
     }
 }
 
@@ -422,6 +433,13 @@ pub(crate) async fn handle_task_completed(
                 "status" => status.as_str()
             )
             .increment(1);
+            if res.execution_status.is_terminal() {
+                metrics::counter!(
+                    "schedar_executions_total",
+                    "status" => res.execution_status.as_str()
+                )
+                .increment(1);
+            }
             hub.publish_task_done(attempt_id, status).await;
             if res.task_status == TaskInstanceStatus::RetryWait
                 || res.task_status == TaskInstanceStatus::Ready
