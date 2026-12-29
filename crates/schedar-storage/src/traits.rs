@@ -335,6 +335,16 @@ pub struct WebhookTriggerRecord {
     pub signing_secret: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWebhookTrigger {
+    pub name: Option<String>,
+    pub target_kind: Option<TargetKind>,
+    pub target_id: Option<Uuid>,
+    /// `None` preserves existing secret; `Some(None)` clears it; `Some(Some(s))` updates it.
+    pub signing_secret: Option<Option<String>>,
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateWorkflowTrigger {
     pub namespace_id: Uuid,
@@ -344,6 +354,16 @@ pub struct CreateWorkflowTrigger {
     pub on_status: WorkflowTriggerStatus,
     pub target_workflow_id: Uuid,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWorkflowTrigger {
+    pub name: Option<String>,
+    pub source_kind: Option<TargetKind>,
+    pub source_id: Option<Uuid>,
+    pub on_status: Option<WorkflowTriggerStatus>,
+    pub target_workflow_id: Option<Uuid>,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,6 +1079,20 @@ pub trait Storage: Send + Sync + 'static {
         ))
     }
 
+    async fn get_webhook_trigger(&self, _trigger_id: Uuid) -> StorageResult<Option<WebhookTrigger>> {
+        Ok(None)
+    }
+
+    async fn update_webhook_trigger(
+        &self,
+        _trigger_id: Uuid,
+        _req: UpdateWebhookTrigger,
+    ) -> StorageResult<WebhookTrigger> {
+        Err(StorageError::Internal(
+            "webhook triggers are not supported by this storage implementation".into(),
+        ))
+    }
+
     async fn list_webhook_triggers(
         &self,
         _namespace_id: Option<Uuid>,
@@ -1106,6 +1140,23 @@ pub trait Storage: Send + Sync + 'static {
     async fn create_workflow_trigger(
         &self,
         _req: CreateWorkflowTrigger,
+    ) -> StorageResult<WorkflowTrigger> {
+        Err(StorageError::Internal(
+            "workflow triggers are not supported by this storage implementation".into(),
+        ))
+    }
+
+    async fn get_workflow_trigger(
+        &self,
+        _trigger_id: Uuid,
+    ) -> StorageResult<Option<WorkflowTrigger>> {
+        Ok(None)
+    }
+
+    async fn update_workflow_trigger(
+        &self,
+        _trigger_id: Uuid,
+        _req: UpdateWorkflowTrigger,
     ) -> StorageResult<WorkflowTrigger> {
         Err(StorageError::Internal(
             "workflow triggers are not supported by this storage implementation".into(),

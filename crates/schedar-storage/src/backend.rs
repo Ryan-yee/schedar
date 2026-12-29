@@ -24,8 +24,9 @@ use crate::traits::{
     FireScheduleResult, FireWorkflowScheduleRequest, GcPurgeStats, JobFilter, NewAuditLog,
     NewLogChunk, PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RerunExecutionRequest,
     RevokeAttempt, RotateSecretCiphertext, SpawnSubtasksRequest, SpawnSubtasksResult, Storage,
-    StorageEvent, TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWorkflow,
-    UpsertSchedulerNodeRequest, UpsertSecret, WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
+    StorageEvent, TriggerWorkflowRequest, UpdateAlertChannel, UpdateJob, UpdateWebhookTrigger,
+    UpdateWorkflow, UpdateWorkflowTrigger, UpsertSchedulerNodeRequest, UpsertSecret,
+    WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
 };
 
 /// Concrete storage backend selected from a database URL scheme.
@@ -531,6 +532,18 @@ impl Storage for StorageBackend {
         delegate!(self, s => s.create_webhook_trigger(req).await)
     }
 
+    async fn get_webhook_trigger(&self, trigger_id: Uuid) -> StorageResult<Option<WebhookTrigger>> {
+        delegate!(self, s => s.get_webhook_trigger(trigger_id).await)
+    }
+
+    async fn update_webhook_trigger(
+        &self,
+        trigger_id: Uuid,
+        req: UpdateWebhookTrigger,
+    ) -> StorageResult<WebhookTrigger> {
+        delegate!(self, s => s.update_webhook_trigger(trigger_id, req).await)
+    }
+
     async fn list_webhook_triggers(
         &self,
         namespace_id: Option<Uuid>,
@@ -574,6 +587,21 @@ impl Storage for StorageBackend {
         req: CreateWorkflowTrigger,
     ) -> StorageResult<WorkflowTrigger> {
         delegate!(self, s => s.create_workflow_trigger(req).await)
+    }
+
+    async fn get_workflow_trigger(
+        &self,
+        trigger_id: Uuid,
+    ) -> StorageResult<Option<WorkflowTrigger>> {
+        delegate!(self, s => s.get_workflow_trigger(trigger_id).await)
+    }
+
+    async fn update_workflow_trigger(
+        &self,
+        trigger_id: Uuid,
+        req: UpdateWorkflowTrigger,
+    ) -> StorageResult<WorkflowTrigger> {
+        delegate!(self, s => s.update_workflow_trigger(trigger_id, req).await)
     }
 
     async fn list_workflow_triggers(

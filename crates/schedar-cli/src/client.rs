@@ -5,8 +5,8 @@ use std::io::Write;
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, StatusCode};
 use schedar_core::{
-    AlertChannel, AlertDelivery, Backfill, Execution, Job, SecretMetadata, TaskAttempt,
-    TaskInstance, Worker, Workflow, WorkflowVersion,
+    AlertChannel, AlertDelivery, Backfill, Execution, Job, Namespace, SecretMetadata, TaskAttempt,
+    TaskInstance, WebhookTrigger, Worker, Workflow, WorkflowTrigger, WorkflowVersion,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,12 @@ pub struct TestAlertResultDto {
 pub struct WorkflowDetailDto {
     pub workflow: Workflow,
     pub active_version: WorkflowVersion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWebhookTriggerDto {
+    pub trigger: WebhookTrigger,
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,10 +202,38 @@ impl SchedarClient {
             .await
     }
 
+    pub async fn list_namespaces(&self) -> Result<Vec<Namespace>> {
+        let env: ListEnvelope<Namespace> = self
+            .request_json(Method::GET, "/api/v1/namespaces", None)
+            .await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_namespace(&self, name: &str, description: &str) -> Result<Namespace> {
+        let body = serde_json::json!({ "name": name, "description": description });
+        self.request_json(Method::POST, "/api/v1/namespaces", Some(&body))
+            .await
+    }
+
     pub async fn list_jobs(&self, namespace: &str) -> Result<Vec<Job>> {
         let path = format!("/api/v1/jobs?namespace={}", url_encode_minimal(namespace));
         let env: ListEnvelope<Job> = self.request_json(Method::GET, &path, None).await?;
         Ok(env.items)
+    }
+
+    pub async fn create_job(&self, payload: serde_json::Value) -> Result<Job> {
+        self.request_json(Method::POST, "/api/v1/jobs", Some(&payload))
+            .await
+    }
+
+    pub async fn update_job(&self, job_id: Uuid, payload: serde_json::Value) -> Result<Job> {
+        let path = format!("/api/v1/jobs/{job_id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_job(&self, job_id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/jobs/{job_id}");
+        self.request_empty(Method::DELETE, &path).await
     }
 
     pub async fn trigger_job(&self, job_id: Uuid, params: serde_json::Value) -> Result<Execution> {
@@ -232,6 +266,15 @@ impl SchedarClient {
     pub async fn create_workflow(&self, payload: serde_json::Value) -> Result<WorkflowDetailDto> {
         self.request_json(Method::POST, "/api/v1/workflows", Some(&payload))
             .await
+    }
+
+    pub async fn update_workflow(
+        &self,
+        workflow_id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowDetailDto> {
+        let path = format!("/api/v1/workflows/{workflow_id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
     }
 
     pub async fn trigger_workflow(
@@ -397,6 +440,79 @@ impl SchedarClient {
 
     pub async fn delete_alert_channel(&self, id: Uuid) -> Result<()> {
         let path = format!("/api/v1/alerts/channels/{id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
+    pub async fn update_alert_channel(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<AlertChannel> {
+        let path = format!("/api/v1/alerts/channels/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn list_webhook_triggers(&self, namespace: &str) -> Result<Vec<WebhookTrigger>> {
+        let path = format!(
+            "/api/v1/triggers/webhooks?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<WebhookTrigger> =
+            self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_webhook_trigger(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<CreateWebhookTriggerDto> {
+        self.request_json(Method::POST, "/api/v1/triggers/webhooks", Some(&payload))
+            .await
+    }
+
+    pub async fn update_webhook_trigger(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WebhookTrigger> {
+        let path = format!("/api/v1/triggers/webhooks/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_webhook_trigger(&self, id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/triggers/webhooks/{id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
+    pub async fn list_workflow_triggers(&self, namespace: &str) -> Result<Vec<WorkflowTrigger>> {
+        let path = format!(
+            "/api/v1/triggers/workflows?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<WorkflowTrigger> =
+            self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_workflow_trigger(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowTrigger> {
+        self.request_json(Method::POST, "/api/v1/triggers/workflows", Some(&payload))
+            .await
+    }
+
+    pub async fn update_workflow_trigger(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowTrigger> {
+        let path = format!("/api/v1/triggers/workflows/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_workflow_trigger(&self, id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/triggers/workflows/{id}");
         self.request_empty(Method::DELETE, &path).await
     }
 

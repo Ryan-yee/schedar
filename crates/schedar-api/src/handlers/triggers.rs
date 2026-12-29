@@ -8,15 +8,19 @@ use schedar_core::{
     generate_traceparent, generate_webhook_token, hash_token, verify_hmac_sha256_hex, Role,
     TargetKind, TriggerKind, WebhookTrigger, WorkflowTrigger,
 };
-use schedar_storage::{CreateWebhookTrigger, CreateWorkflowTrigger};
+use schedar_storage::{
+    CreateWebhookTrigger, CreateWorkflowTrigger, UpdateWebhookTrigger, UpdateWorkflowTrigger,
+};
 use uuid::Uuid;
 
-use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireViewer};
 use crate::dto::{
     CreateWebhookTriggerRequest, CreateWebhookTriggerResponse, CreateWorkflowTriggerRequest,
-    ListResponse, NamespaceQuery, WebhookInvokeResponse, WebhookTriggerListResponse,
-    WorkflowTriggerListResponse,
+    ListResponse, NamespaceQuery, UpdateWebhookTriggerRequest, UpdateWorkflowTriggerRequest,
+    WebhookInvokeResponse, WebhookTriggerListResponse, WorkflowTriggerListResponse,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -74,11 +78,10 @@ pub async fn create_webhook_trigger(
     // Verify target exists and belongs to an authorized namespace.
     match req.target_kind {
         TargetKind::Job => {
-            let job = state
-                .storage
-                .get_job(req.target_id)
-                .await?
-                .ok_or_else(|| ApiError::not_found(format!("job `{}` not found", req.target_id)))?;
+            let job =
+                state.storage.get_job(req.target_id).await?.ok_or_else(|| {
+                    ApiError::not_found(format!("job `{}` not found", req.target_id))
+                })?;
             principal
                 .require_namespace_id_role(&*state.storage, job.namespace_id, Role::Admin)
                 .await?;
@@ -130,6 +133,110 @@ pub async fn create_webhook_trigger(
 }
 
 #[utoipa::path(
+    put,
+    path = "/api/v1/triggers/webhooks/{id}",
+    tag = "triggers",
+    params(("id" = Uuid, Path, description = "Webhook trigger ID")),
+    request_body = UpdateWebhookTriggerRequest,
+    responses(
+        (status = 200, description = "Webhook trigger updated", body = WebhookTrigger),
+        (status = 404, description = "Webhook trigger not found")
+    )
+)]
+pub async fn update_webhook_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateWebhookTriggerRequest>,
+) -> ApiResult<Json<WebhookTrigger>> {
+    let existing = state
+        .storage
+        .get_webhook_trigger(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("webhook trigger `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
+
+    if req.target_kind.is_some() || req.target_id.is_some() {
+        let eff_kind = req.target_kind.unwrap_or(existing.target_kind);
+        let eff_id = req.target_id.unwrap_or(existing.target_id);
+        match eff_kind {
+            TargetKind::Job => {
+                let job = state
+                    .storage
+                    .get_job(eff_id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("job `{eff_id}` not found")))?;
+                principal
+                    .require_namespace_id_role(&*state.storage, job.namespace_id, Role::Admin)
+                    .await?;
+            }
+            TargetKind::Workflow => {
+                let wf =
+                    state.storage.get_workflow(eff_id).await?.ok_or_else(|| {
+                        ApiError::not_found(format!("workflow `{eff_id}` not found"))
+                    })?;
+                principal
+                    .require_namespace_id_role(
+                        &*state.storage,
+                        wf.workflow.namespace_id,
+                        Role::Admin,
+                    )
+                    .await?;
+            }
+        }
+    }
+
+    // Preserve stored signing secret when omitted or when client echoes redacted "***".
+    let signing_secret = match req.signing_secret {
+        None => None,
+        Some(Some(ref s)) if s.trim() == "***" => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(s))
+            }
+        }
+    };
+
+    let updated = state
+        .storage
+        .update_webhook_trigger(
+            id,
+            UpdateWebhookTrigger {
+                name: req.name,
+                target_kind: req.target_kind,
+                target_id: req.target_id,
+                signing_secret,
+                enabled: req.enabled,
+            },
+        )
+        .await?;
+
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "webhook_trigger.update",
+        "webhook_trigger",
+        Some(updated.id.to_string()),
+        serde_json::json!({
+            "name": updated.name,
+            "target_kind": updated.target_kind,
+            "target_id": updated.target_id,
+            "enabled": updated.enabled,
+        }),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+#[utoipa::path(
     delete,
     path = "/api/v1/triggers/webhooks/{id}",
     tag = "triggers",
@@ -146,10 +253,8 @@ pub async fn delete_webhook_trigger(
 ) -> ApiResult<StatusCode> {
     let existing = state
         .storage
-        .list_webhook_triggers(None)
+        .get_webhook_trigger(id)
         .await?
-        .into_iter()
-        .find(|t| t.id == id)
         .ok_or_else(|| ApiError::not_found(format!("webhook trigger `{id}` not found")))?;
     principal
         .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
@@ -343,7 +448,11 @@ pub async fn create_workflow_trigger(
             ))
         })?;
     principal
-        .require_namespace_id_role(&*state.storage, target_wf.workflow.namespace_id, Role::Admin)
+        .require_namespace_id_role(
+            &*state.storage,
+            target_wf.workflow.namespace_id,
+            Role::Admin,
+        )
         .await?;
 
     let trigger = state
@@ -379,6 +488,110 @@ pub async fn create_workflow_trigger(
 }
 
 #[utoipa::path(
+    put,
+    path = "/api/v1/triggers/workflows/{id}",
+    tag = "triggers",
+    params(("id" = Uuid, Path, description = "Workflow trigger ID")),
+    request_body = UpdateWorkflowTriggerRequest,
+    responses(
+        (status = 200, description = "Workflow trigger updated", body = WorkflowTrigger),
+        (status = 404, description = "Workflow trigger not found")
+    )
+)]
+pub async fn update_workflow_trigger(
+    State(state): State<AppState>,
+    RequireAdmin(principal): RequireAdmin,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateWorkflowTriggerRequest>,
+) -> ApiResult<Json<WorkflowTrigger>> {
+    let existing = state
+        .storage
+        .get_workflow_trigger(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("workflow trigger `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
+
+    let eff_source_kind = req.source_kind.unwrap_or(existing.source_kind);
+    let eff_source_id = req.source_id.unwrap_or(existing.source_id);
+    if req.source_kind.is_some() || req.source_id.is_some() {
+        match eff_source_kind {
+            TargetKind::Job => {
+                if let Some(job) = state.storage.get_job(eff_source_id).await? {
+                    principal
+                        .require_namespace_id_role(&*state.storage, job.namespace_id, Role::Admin)
+                        .await?;
+                }
+            }
+            TargetKind::Workflow => {
+                if let Some(wf) = state.storage.get_workflow(eff_source_id).await? {
+                    principal
+                        .require_namespace_id_role(
+                            &*state.storage,
+                            wf.workflow.namespace_id,
+                            Role::Admin,
+                        )
+                        .await?;
+                }
+            }
+        }
+    }
+
+    if let Some(target_wf_id) = req.target_workflow_id {
+        let target_wf = state
+            .storage
+            .get_workflow(target_wf_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("target workflow `{target_wf_id}` not found"))
+            })?;
+        principal
+            .require_namespace_id_role(
+                &*state.storage,
+                target_wf.workflow.namespace_id,
+                Role::Admin,
+            )
+            .await?;
+    }
+
+    let updated = state
+        .storage
+        .update_workflow_trigger(
+            id,
+            UpdateWorkflowTrigger {
+                name: req.name,
+                source_kind: req.source_kind,
+                source_id: req.source_id,
+                on_status: req.on_status,
+                target_workflow_id: req.target_workflow_id,
+                enabled: req.enabled,
+            },
+        )
+        .await?;
+
+    record_audit(
+        &state,
+        &principal,
+        Some(updated.namespace_id),
+        "workflow_trigger.update",
+        "workflow_trigger",
+        Some(updated.id.to_string()),
+        serde_json::json!({
+            "name": updated.name,
+            "source_kind": updated.source_kind,
+            "source_id": updated.source_id,
+            "on_status": updated.on_status,
+            "target_workflow_id": updated.target_workflow_id,
+            "enabled": updated.enabled,
+        }),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+#[utoipa::path(
     delete,
     path = "/api/v1/triggers/workflows/{id}",
     tag = "triggers",
@@ -395,10 +608,8 @@ pub async fn delete_workflow_trigger(
 ) -> ApiResult<StatusCode> {
     let existing = state
         .storage
-        .list_workflow_triggers(None)
+        .get_workflow_trigger(id)
         .await?
-        .into_iter()
-        .find(|t| t.id == id)
         .ok_or_else(|| ApiError::not_found(format!("workflow trigger `{id}` not found")))?;
     principal
         .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)

@@ -408,6 +408,20 @@ pub struct CreateWebhookTriggerRequest {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateWebhookTriggerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<TargetKind>,
+    #[serde(default)]
+    pub target_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub signing_secret: Option<Option<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateWebhookTriggerResponse {
     pub trigger: WebhookTrigger,
@@ -432,6 +446,22 @@ pub struct CreateWorkflowTriggerRequest {
     pub target_workflow_id: Uuid,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateWorkflowTriggerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<TargetKind>,
+    #[serde(default)]
+    pub source_id: Option<Uuid>,
+    #[serde(default)]
+    pub on_status: Option<WorkflowTriggerStatus>,
+    #[serde(default)]
+    pub target_workflow_id: Option<Uuid>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 fn default_trigger_on_status() -> WorkflowTriggerStatus {

@@ -66,7 +66,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/triggers/webhooks/:id",
-            delete(handlers::delete_webhook_trigger),
+            axum::routing::put(handlers::update_webhook_trigger)
+                .delete(handlers::delete_webhook_trigger),
         )
         .route(
             "/triggers/webhook/:token",
@@ -78,7 +79,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/triggers/workflows/:id",
-            delete(handlers::delete_workflow_trigger),
+            axum::routing::put(handlers::update_workflow_trigger)
+                .delete(handlers::delete_workflow_trigger),
         )
         .route("/attempts/:id/logs", get(handlers::list_attempt_logs))
         .route(

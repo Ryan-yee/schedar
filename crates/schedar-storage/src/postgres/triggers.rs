@@ -13,7 +13,10 @@ use super::workflows::{insert_workflow_execution_and_tasks, load_active_dag_tx};
 use super::{map_pg_conflict, PostgresStore};
 use crate::common::parse_enum;
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{CreateWebhookTrigger, CreateWorkflowTrigger, WebhookTriggerRecord};
+use crate::traits::{
+    CreateWebhookTrigger, CreateWorkflowTrigger, UpdateWebhookTrigger, UpdateWorkflowTrigger,
+    WebhookTriggerRecord,
+};
 
 fn row_to_webhook_trigger(row: &PgRow) -> StorageResult<WebhookTriggerRecord> {
     let target_kind: String = row.try_get("target_kind")?;
@@ -95,6 +98,87 @@ pub(super) async fn create_webhook_trigger(
     Ok(row_to_webhook_trigger(&row)?.trigger)
 }
 
+pub(super) async fn get_webhook_trigger(
+    store: &PostgresStore,
+    trigger_id: Uuid,
+) -> StorageResult<Option<WebhookTrigger>> {
+    let row = sqlx::query("SELECT * FROM webhook_triggers WHERE id = $1")
+        .bind(trigger_id)
+        .fetch_optional(store.pool())
+        .await?;
+    row.as_ref()
+        .map(|r| Ok(row_to_webhook_trigger(r)?.trigger))
+        .transpose()
+}
+
+pub(super) async fn update_webhook_trigger(
+    store: &PostgresStore,
+    trigger_id: Uuid,
+    req: UpdateWebhookTrigger,
+) -> StorageResult<WebhookTrigger> {
+    let mut tx = store.pool().begin().await?;
+    let row = sqlx::query("SELECT * FROM webhook_triggers WHERE id = $1 FOR UPDATE")
+        .bind(trigger_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "webhook_trigger",
+            id: trigger_id.to_string(),
+        })?;
+    let mut existing = row_to_webhook_trigger(&row)?;
+
+    if let Some(name) = req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "webhook trigger name cannot be empty".into(),
+            ));
+        }
+        existing.trigger.name = trimmed.to_string();
+    }
+    if let Some(target_kind) = req.target_kind {
+        existing.trigger.target_kind = target_kind;
+    }
+    if let Some(target_id) = req.target_id {
+        existing.trigger.target_id = target_id;
+    }
+    if let Some(secret_opt) = req.signing_secret {
+        existing.signing_secret = secret_opt.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+    }
+    if let Some(enabled) = req.enabled {
+        existing.trigger.enabled = enabled;
+    }
+
+    // Never touch token_prefix or token_hash so existing webhook invoke URLs stay valid.
+    let updated_row = sqlx::query(
+        r#"
+        UPDATE webhook_triggers
+        SET name = $1, target_kind = $2, target_id = $3, signing_secret = $4, enabled = $5, updated_at = NOW()
+        WHERE id = $6
+        RETURNING *
+        "#,
+    )
+    .bind(&existing.trigger.name)
+    .bind(existing.trigger.target_kind.as_str())
+    .bind(existing.trigger.target_id)
+    .bind(&existing.signing_secret)
+    .bind(existing.trigger.enabled)
+    .bind(trigger_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| map_pg_conflict(e, "webhook trigger name conflict"))?;
+
+    tx.commit().await?;
+    Ok(row_to_webhook_trigger(&updated_row)?.trigger)
+}
+
 pub(super) async fn list_webhook_triggers(
     store: &PostgresStore,
     namespace_id: Option<Uuid>,
@@ -167,6 +251,81 @@ pub(super) async fn create_workflow_trigger(
     .map_err(|e| map_pg_conflict(e, "workflow trigger already exists"))?;
 
     row_to_workflow_trigger(&row)
+}
+
+pub(super) async fn get_workflow_trigger(
+    store: &PostgresStore,
+    trigger_id: Uuid,
+) -> StorageResult<Option<WorkflowTrigger>> {
+    let row = sqlx::query("SELECT * FROM workflow_triggers WHERE id = $1")
+        .bind(trigger_id)
+        .fetch_optional(store.pool())
+        .await?;
+    row.as_ref().map(row_to_workflow_trigger).transpose()
+}
+
+pub(super) async fn update_workflow_trigger(
+    store: &PostgresStore,
+    trigger_id: Uuid,
+    req: UpdateWorkflowTrigger,
+) -> StorageResult<WorkflowTrigger> {
+    let mut tx = store.pool().begin().await?;
+    let row = sqlx::query("SELECT * FROM workflow_triggers WHERE id = $1 FOR UPDATE")
+        .bind(trigger_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "workflow_trigger",
+            id: trigger_id.to_string(),
+        })?;
+    let mut existing = row_to_workflow_trigger(&row)?;
+
+    if let Some(name) = req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "workflow trigger name cannot be empty".into(),
+            ));
+        }
+        existing.name = trimmed.to_string();
+    }
+    if let Some(source_kind) = req.source_kind {
+        existing.source_kind = source_kind;
+    }
+    if let Some(source_id) = req.source_id {
+        existing.source_id = source_id;
+    }
+    if let Some(on_status) = req.on_status {
+        existing.on_status = on_status;
+    }
+    if let Some(target_workflow_id) = req.target_workflow_id {
+        existing.target_workflow_id = target_workflow_id;
+    }
+    if let Some(enabled) = req.enabled {
+        existing.enabled = enabled;
+    }
+
+    let updated_row = sqlx::query(
+        r#"
+        UPDATE workflow_triggers
+        SET name = $1, source_kind = $2, source_id = $3, on_status = $4, target_workflow_id = $5, enabled = $6, updated_at = NOW()
+        WHERE id = $7
+        RETURNING *
+        "#,
+    )
+    .bind(&existing.name)
+    .bind(existing.source_kind.as_str())
+    .bind(existing.source_id)
+    .bind(existing.on_status.as_str())
+    .bind(existing.target_workflow_id)
+    .bind(existing.enabled)
+    .bind(trigger_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| map_pg_conflict(e, "workflow trigger name conflict"))?;
+
+    tx.commit().await?;
+    row_to_workflow_trigger(&updated_row)
 }
 
 pub(super) async fn list_workflow_triggers(

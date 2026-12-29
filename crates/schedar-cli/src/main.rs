@@ -1,9 +1,14 @@
-use anyhow::Result;
 use clap::Parser;
-use schedar_cli::{run_cli, Cli};
+use schedar_cli::{run_cli, Cli, DriftDetectedError};
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let cli = Cli::parse();
-    run_cli(cli).await
+    if let Err(err) = run_cli(cli).await {
+        if err.downcast_ref::<DriftDetectedError>().is_some() {
+            std::process::exit(2);
+        }
+        eprintln!("Error: {err:#}");
+        std::process::exit(1);
+    }
 }

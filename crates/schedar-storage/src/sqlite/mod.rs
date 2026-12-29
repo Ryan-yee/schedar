@@ -45,8 +45,8 @@ use crate::traits::{
     NewLogChunk, PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RerunExecutionRequest,
     RevokeAttempt, RotateSecretCiphertext, SpawnSubtasksRequest, SpawnSubtasksResult, Storage,
     TriggerWorkflowRequest,
-    UpdateAlertChannel, UpdateJob, UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret,
-    WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
+    UpdateAlertChannel, UpdateJob, UpdateWebhookTrigger, UpdateWorkflow, UpdateWorkflowTrigger,
+    UpsertSchedulerNodeRequest, UpsertSecret, WebhookTriggerRecord, WorkflowDetail, WorkflowFilter,
 };
 
 #[derive(Clone)]
@@ -600,6 +600,18 @@ impl Storage for SqliteStore {
         triggers::create_webhook_trigger(self, req).await
     }
 
+    async fn get_webhook_trigger(&self, trigger_id: Uuid) -> StorageResult<Option<WebhookTrigger>> {
+        triggers::get_webhook_trigger(self, trigger_id).await
+    }
+
+    async fn update_webhook_trigger(
+        &self,
+        trigger_id: Uuid,
+        req: UpdateWebhookTrigger,
+    ) -> StorageResult<WebhookTrigger> {
+        triggers::update_webhook_trigger(self, trigger_id, req).await
+    }
+
     async fn list_webhook_triggers(
         &self,
         namespace_id: Option<Uuid>,
@@ -650,6 +662,21 @@ impl Storage for SqliteStore {
         req: CreateWorkflowTrigger,
     ) -> StorageResult<WorkflowTrigger> {
         triggers::create_workflow_trigger(self, req).await
+    }
+
+    async fn get_workflow_trigger(
+        &self,
+        trigger_id: Uuid,
+    ) -> StorageResult<Option<WorkflowTrigger>> {
+        triggers::get_workflow_trigger(self, trigger_id).await
+    }
+
+    async fn update_workflow_trigger(
+        &self,
+        trigger_id: Uuid,
+        req: UpdateWorkflowTrigger,
+    ) -> StorageResult<WorkflowTrigger> {
+        triggers::update_workflow_trigger(self, trigger_id, req).await
     }
 
     async fn list_workflow_triggers(

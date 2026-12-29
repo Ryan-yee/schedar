@@ -1,15 +1,19 @@
 //! `clap` command definitions and execution handlers for `schedarctl`.
 
 use std::io;
+use std::path::PathBuf;
+use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use schedar_core::ManifestFormat;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::client::SchedarClient;
 use crate::credentials;
+use crate::gitops;
 use crate::output;
 
 #[derive(Debug, Parser)]
@@ -85,6 +89,81 @@ pub enum Commands {
     Logout,
     /// Show the currently authenticated identity, role, and namespace scope.
     Whoami,
+    /// Apply declarative YAML/TOML/JSON resource manifests to the control plane.
+    Apply(ApplyArgs),
+    /// Show configuration drift between declarative manifests and live cluster state.
+    Diff(DiffArgs),
+    /// Export live resources from a namespace into declarative manifests.
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Manifest file, directory, or `-` for stdin (can be passed multiple times).
+    #[arg(short = 'f', long = "file", required = true)]
+    pub files: Vec<PathBuf>,
+    /// Recursively scan directories passed to `-f/--file`.
+    #[arg(short = 'R', long)]
+    pub recursive: bool,
+    /// Override or default target namespace for all non-Namespace resources.
+    #[arg(short, long)]
+    pub namespace: Option<String>,
+    /// Explicitly specify manifest format (`yaml`, `toml`, or `json`).
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Preview planned changes without applying any writes.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Delete remote resources in target namespace(s) absent from the manifests.
+    #[arg(long)]
+    pub prune: bool,
+    /// Disable `${ENV_VAR}` interpolation inside manifest files.
+    #[arg(long)]
+    pub no_env_subst: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Manifest file, directory, or `-` for stdin (can be passed multiple times).
+    #[arg(short = 'f', long = "file", required = true)]
+    pub files: Vec<PathBuf>,
+    /// Recursively scan directories passed to `-f/--file`.
+    #[arg(short = 'R', long)]
+    pub recursive: bool,
+    /// Override or default target namespace for all non-Namespace resources.
+    #[arg(short, long)]
+    pub namespace: Option<String>,
+    /// Explicitly specify manifest format (`yaml`, `toml`, or `json`).
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Include resources that would be deleted by `apply --prune`.
+    #[arg(long)]
+    pub prune: bool,
+    /// Exit with status code `2` when drift is detected (`0` if clean).
+    #[arg(long)]
+    pub exit_code: bool,
+    /// Disable `${ENV_VAR}` interpolation inside manifest files.
+    #[arg(long)]
+    pub no_env_subst: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Namespace to export resources from.
+    #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+    pub namespace: String,
+    /// Comma-separated resource kinds (`jobs,workflows,alerts,triggers,namespaces,all`).
+    #[arg(long, default_value = "jobs,workflows,alerts,triggers")]
+    pub kinds: String,
+    /// Output format (`yaml`, `toml`, or `json`).
+    #[arg(long, default_value = "yaml")]
+    pub format: String,
+    /// Output file path (or directory when `--split` is set). Defaults to stdout.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Export each resource into its own file under `-o <DIR>/<kind>/`.
+    #[arg(long)]
+    pub split: bool,
 }
 
 #[derive(Debug, Args)]
@@ -716,6 +795,77 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 println!("Namespaces: {scope}");
                 println!("Auth:       {}", if me.auth_enabled { "enabled" } else { "disabled" });
             }
+        }
+        Commands::Apply(args) => {
+            let format_override = args
+                .format
+                .as_deref()
+                .map(ManifestFormat::from_str)
+                .transpose()?;
+            let resources = gitops::load_manifests(&gitops::LoadOptions {
+                paths: args.files,
+                recursive: args.recursive,
+                namespace_override: args.namespace.clone(),
+                env_subst: !args.no_env_subst,
+                format_override,
+            })?;
+            let target_namespaces = args.namespace.into_iter().collect();
+            let report = gitops::apply_manifests(
+                &client,
+                &resources,
+                &gitops::PlanOptions {
+                    prune: args.prune,
+                    target_namespaces,
+                },
+                args.dry_run,
+            )
+            .await?;
+            output::print_apply_report(&report, json)?;
+        }
+        Commands::Diff(args) => {
+            let format_override = args
+                .format
+                .as_deref()
+                .map(ManifestFormat::from_str)
+                .transpose()?;
+            let resources = gitops::load_manifests(&gitops::LoadOptions {
+                paths: args.files,
+                recursive: args.recursive,
+                namespace_override: args.namespace.clone(),
+                env_subst: !args.no_env_subst,
+                format_override,
+            })?;
+            let target_namespaces = args.namespace.into_iter().collect();
+            let plan = gitops::plan_manifests(
+                &client,
+                &resources,
+                &gitops::PlanOptions {
+                    prune: args.prune,
+                    target_namespaces,
+                },
+            )
+            .await?;
+            output::print_reconcile_plan(&plan, json)?;
+            if args.exit_code && plan.has_changes() {
+                return Err(anyhow::Error::new(gitops::DriftDetectedError));
+            }
+        }
+        Commands::Export(args) => {
+            let format = ManifestFormat::from_str(&args.format)?;
+            let kinds = gitops::parse_kinds_filter(&args.kinds)?;
+            let res = gitops::export_manifests(
+                &client,
+                &gitops::ExportOptions {
+                    namespace: args.namespace,
+                    kinds,
+                    format,
+                },
+            )
+            .await?;
+            for w in &res.warnings {
+                eprintln!("warning: {w}");
+            }
+            gitops::write_exported_manifests(&res, format, args.output.as_deref(), args.split)?;
         }
     }
 

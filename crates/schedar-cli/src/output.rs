@@ -458,3 +458,66 @@ pub fn print_worker_status(worker: &Worker, json: bool) -> Result<()> {
     );
     Ok(())
 }
+
+pub fn print_reconcile_plan(plan: &schedar_core::ReconcilePlan, json: bool) -> Result<()> {
+    if json {
+        return print_json(plan);
+    }
+    for entry in &plan.entries {
+        match &entry.action {
+            schedar_core::PlanAction::Create => {
+                println!("+ {} {}/{} (create)", entry.kind, entry.namespace, entry.name);
+            }
+            schedar_core::PlanAction::Update { changes } => {
+                println!("~ {} {}/{} (update)", entry.kind, entry.namespace, entry.name);
+                for ch in changes {
+                    let before = ch
+                        .before
+                        .as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap_or_default())
+                        .unwrap_or_else(|| "<none>".into());
+                    let after = ch
+                        .after
+                        .as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap_or_default())
+                        .unwrap_or_else(|| "<none>".into());
+                    println!("    {}: {} -> {}", ch.path, before, after);
+                }
+            }
+            schedar_core::PlanAction::Delete => {
+                println!("- {} {}/{} (delete)", entry.kind, entry.namespace, entry.name);
+            }
+            schedar_core::PlanAction::Unchanged => {
+                println!("= {} {}/{} (unchanged)", entry.kind, entry.namespace, entry.name);
+            }
+        }
+        for note in &entry.notes {
+            println!("    note: {note}");
+        }
+    }
+    println!(
+        "Summary: {} to create, {} to update, {} to delete, {} unchanged.",
+        plan.summary.create, plan.summary.update, plan.summary.delete, plan.summary.unchanged
+    );
+    Ok(())
+}
+
+pub fn print_apply_report(report: &crate::gitops::ApplyReport, json: bool) -> Result<()> {
+    if json {
+        return print_json(report);
+    }
+    if report.dry_run {
+        println!("[dry-run] No changes were applied.");
+    }
+    print_reconcile_plan(&report.plan, false)?;
+    if !report.created_webhook_tokens.is_empty() {
+        println!("\nCreated webhook trigger tokens (shown once):");
+        for tok in &report.created_webhook_tokens {
+            println!(
+                "  {}/{} (id={}): {}",
+                tok.namespace, tok.name, tok.id, tok.token
+            );
+        }
+    }
+    Ok(())
+}
