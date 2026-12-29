@@ -13,11 +13,13 @@ use schedar_core::{
     Worker, WorkerStatus,
 };
 use schedar_storage::{
-    AuditLogFilter, CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
-    CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
-    ExecutionFilter, FireScheduleRequest, FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageError,
-    StorageResult, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret,
+    AlertStore, AuditLogFilter, BackfillStore, CancelAffectedTask, ClaimedJob,
+    CompleteTaskRequest, CompleteTaskResult, CreateApiKey, CreateJob, CreateNamespace,
+    DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, ExecutionStore, FireScheduleRequest,
+    FireScheduleResult, JobFilter, JobStore, NamespaceStore, NewAuditLog, NewLogChunk,
+    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SecretStore,
+    StorageError, StorageResult, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore,
+    WorkflowStore,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -42,7 +44,7 @@ pub struct MockStorage {
 }
 
 #[async_trait]
-impl Storage for MockStorage {
+impl NamespaceStore for MockStorage {
     async fn migrate(&self) -> StorageResult<()> {
         Ok(())
     }
@@ -98,6 +100,34 @@ impl Storage for MockStorage {
             .find(|n| n.name == name)
             .cloned())
     }
+
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        let d = self.data.lock().unwrap();
+        let total_jobs = d.jobs.len() as i64;
+        let enabled_jobs = d.jobs.values().filter(|j| j.enabled).count() as i64;
+        let running_executions = d
+            .executions
+            .values()
+            .filter(|e| e.status == ExecutionStatus::Running)
+            .count() as i64;
+        let pending_executions = d
+            .executions
+            .values()
+            .filter(|e| e.status == ExecutionStatus::Pending)
+            .count() as i64;
+        Ok(ClusterStats {
+            total_jobs,
+            enabled_jobs,
+            pending_executions,
+            running_executions,
+            online_workers: d.workers.len() as i64,
+            ..Default::default()
+        })
+    }
+}
+
+#[async_trait]
+impl JobStore for MockStorage {
 
     async fn create_job(&self, req: CreateJob) -> StorageResult<Job> {
         let now = Utc::now();
@@ -325,7 +355,10 @@ impl Storage for MockStorage {
         d.tasks.insert(task.id, task.clone());
         Ok((exec, vec![task]))
     }
+}
 
+#[async_trait]
+impl ExecutionStore for MockStorage {
     async fn get_execution(&self, execution_id: Uuid) -> StorageResult<Option<Execution>> {
         Ok(self
             .data
@@ -429,38 +462,6 @@ impl Storage for MockStorage {
         Ok(None)
     }
 
-    async fn upsert_worker_register(
-        &self,
-        _: RegisterWorkerRequest,
-    ) -> StorageResult<(Worker, Vec<Uuid>)> {
-        unimplemented!()
-    }
-
-    async fn heartbeat_worker(
-        &self,
-        _: Uuid,
-        _: &str,
-        _: i32,
-        _: i32,
-        _: serde_json::Value,
-        _: &[Uuid],
-        _: i64,
-    ) -> StorageResult<Vec<RevokeAttempt>> {
-        Ok(vec![])
-    }
-
-    async fn set_worker_status(&self, _: Uuid, _: WorkerStatus) -> StorageResult<Option<Worker>> {
-        Ok(None)
-    }
-
-    async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
-        Ok(self.data.lock().unwrap().workers.clone())
-    }
-
-    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
-        Ok(vec![])
-    }
-
     async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
         Ok(vec![])
     }
@@ -510,6 +511,41 @@ impl Storage for MockStorage {
         list.truncate(limit.max(0) as usize);
         Ok(list)
     }
+}
+
+#[async_trait]
+impl WorkerStore for MockStorage {
+    async fn upsert_worker_register(
+        &self,
+        _: RegisterWorkerRequest,
+    ) -> StorageResult<(Worker, Vec<Uuid>)> {
+        unimplemented!()
+    }
+
+    async fn heartbeat_worker(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: i32,
+        _: i32,
+        _: serde_json::Value,
+        _: &[Uuid],
+        _: i64,
+    ) -> StorageResult<Vec<RevokeAttempt>> {
+        Ok(vec![])
+    }
+
+    async fn set_worker_status(&self, _: Uuid, _: WorkerStatus) -> StorageResult<Option<Worker>> {
+        Ok(None)
+    }
+
+    async fn list_workers(&self) -> StorageResult<Vec<Worker>> {
+        Ok(self.data.lock().unwrap().workers.clone())
+    }
+
+    async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
+        Ok(vec![])
+    }
 
     async fn upsert_scheduler_node(
         &self,
@@ -517,31 +553,14 @@ impl Storage for MockStorage {
     ) -> StorageResult<SchedulerNode> {
         unimplemented!()
     }
+}
 
-    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
-        let d = self.data.lock().unwrap();
-        let total_jobs = d.jobs.len() as i64;
-        let enabled_jobs = d.jobs.values().filter(|j| j.enabled).count() as i64;
-        let running_executions = d
-            .executions
-            .values()
-            .filter(|e| e.status == ExecutionStatus::Running)
-            .count() as i64;
-        let pending_executions = d
-            .executions
-            .values()
-            .filter(|e| e.status == ExecutionStatus::Pending)
-            .count() as i64;
-        Ok(ClusterStats {
-            total_jobs,
-            enabled_jobs,
-            pending_executions,
-            running_executions,
-            online_workers: d.workers.len() as i64,
-            ..Default::default()
-        })
-    }
+impl WorkflowStore for MockStorage {}
+impl AlertStore for MockStorage {}
+impl BackfillStore for MockStorage {}
 
+#[async_trait]
+impl SecretStore for MockStorage {
     async fn upsert_secret(&self, req: UpsertSecret) -> StorageResult<SecretMetadata> {
         let mut d = self.data.lock().unwrap();
         let now = Utc::now();

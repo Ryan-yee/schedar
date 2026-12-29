@@ -8,7 +8,7 @@ use chrono::Utc;
 use http_body_util::BodyExt;
 use schedar_api::{build_router, AppState, AuthConfig};
 use schedar_core::{new_id, LogStream, MasterKey, MasterKeyRing, TaskAttemptStatus, TaskLogChunk};
-use schedar_storage::{NewLogChunk, Storage};
+use schedar_storage::{ExecutionStore, JobStore, NamespaceStore, NewLogChunk, WorkerStore};
 use tower::ServiceExt;
 
 use common::{MockStorage, TestBridge};

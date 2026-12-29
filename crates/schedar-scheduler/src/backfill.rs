@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use schedar_storage::Storage;
+use schedar_storage::BackfillStore;
 use tokio_util::sync::CancellationToken;
 
 use crate::hub::ControlHub;
@@ -26,7 +26,7 @@ impl Default for BackfillLoopConfig {
 
 /// Periodically advances active backfills and wakes the dispatcher when new tasks become ready.
 pub async fn run_backfill_loop(
-    storage: Arc<dyn Storage>,
+    storage: Arc<dyn BackfillStore>,
     hub: ControlHub,
     config: BackfillLoopConfig,
     shutdown: CancellationToken,

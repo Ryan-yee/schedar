@@ -18,7 +18,9 @@ use schedar_core::{
     generate_api_key, parse_manifests, serialize_manifests, AlertChannel, Job, ManifestFormat,
     Namespace, Role, WebhookTrigger, Workflow, WorkflowTrigger,
 };
-use schedar_storage::{CreateApiKey, CreateNamespace, SqliteStore, Storage};
+use schedar_storage::{
+    AlertStore, CreateApiKey, CreateNamespace, NamespaceStore, SecretStore, SqliteStore,
+};
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
 use uuid::Uuid;

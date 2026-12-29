@@ -179,11 +179,12 @@ mod tests {
     };
     use schedar_proto::v1;
     use schedar_storage::{
-        CancelAffectedTask, ClaimedJob, CompleteTaskRequest, CompleteTaskResult, CreateJob,
-        CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter,
-        FireScheduleRequest, FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry,
-        ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageError,
-        StorageResult, UpdateJob, UpsertSchedulerNodeRequest,
+        AlertStore, BackfillStore, CancelAffectedTask, ClaimedJob, CompleteTaskRequest,
+        CompleteTaskResult, CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail,
+        ExecutionFilter, ExecutionStore, FireScheduleRequest, FireScheduleResult, JobFilter,
+        JobStore, NamespaceStore, NewLogChunk, PromotedRetry, ReapExpiredResult,
+        RegisterWorkerRequest, RevokeAttempt, SecretStore, StorageError, StorageResult, UpdateJob,
+        UpsertSchedulerNodeRequest, WorkerStore, WorkflowStore,
     };
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -200,7 +201,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Storage for SpyStorage {
+    impl NamespaceStore for SpyStorage {
         async fn migrate(&self) -> StorageResult<()> {
             Ok(())
         }
@@ -216,6 +217,13 @@ mod tests {
         async fn get_namespace_by_name(&self, _: &str) -> StorageResult<Option<Namespace>> {
             Ok(None)
         }
+        async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+            Ok(ClusterStats::default())
+        }
+    }
+
+    #[async_trait]
+    impl JobStore for SpyStorage {
         async fn create_job(&self, _: CreateJob) -> StorageResult<Job> {
             Err(StorageError::Internal("unused".into()))
         }
@@ -262,6 +270,10 @@ mod tests {
         ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
             Err(StorageError::Internal("unused".into()))
         }
+    }
+
+    #[async_trait]
+    impl ExecutionStore for SpyStorage {
         async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
             Ok(None)
         }
@@ -307,6 +319,28 @@ mod tests {
         ) -> StorageResult<Option<CompleteTaskResult>> {
             Ok(None)
         }
+        async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+            Ok(vec![])
+        }
+        async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
+            Ok(vec![])
+        }
+        async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
+            self.append_logs_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
+        }
+        async fn list_log_chunks(
+            &self,
+            _: Uuid,
+            _: Option<i64>,
+            _: i64,
+        ) -> StorageResult<Vec<TaskLogChunk>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl WorkerStore for SpyStorage {
         async fn upsert_worker_register(
             &self,
             _: RegisterWorkerRequest,
@@ -338,34 +372,18 @@ mod tests {
         async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
             Ok(vec![])
         }
-        async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
-            Ok(vec![])
-        }
-        async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
-            Ok(vec![])
-        }
-        async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
-            self.append_logs_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
-        }
-        async fn list_log_chunks(
-            &self,
-            _: Uuid,
-            _: Option<i64>,
-            _: i64,
-        ) -> StorageResult<Vec<TaskLogChunk>> {
-            Ok(vec![])
-        }
         async fn upsert_scheduler_node(
             &self,
             _: UpsertSchedulerNodeRequest,
         ) -> StorageResult<SchedulerNode> {
             Err(StorageError::Internal("unused".into()))
         }
-        async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
-            Ok(ClusterStats::default())
-        }
     }
+
+    impl WorkflowStore for SpyStorage {}
+    impl SecretStore for SpyStorage {}
+    impl AlertStore for SpyStorage {}
+    impl BackfillStore for SpyStorage {}
 
     fn test_config() -> GrpcConfig {
         GrpcConfig {

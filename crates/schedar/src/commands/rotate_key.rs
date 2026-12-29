@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context as _, Result};
 use schedar_core::{secret_aad, EnvelopeCiphertext, MasterKeyRing, Role};
-use schedar_storage::{NewAuditLog, RotateSecretCiphertext, Storage};
+use schedar_storage::{NewAuditLog, RotateSecretCiphertext, SecretStore};
 
 use super::connect_and_migrate;
 use crate::cli::RotateKeyArgs;
@@ -21,7 +21,7 @@ pub struct RotateKeyReport {
 /// (`WHERE id = ... AND key_version = ...`). Even when `dry_run` is `true`, every candidate
 /// secret is decrypted and re-encrypted in memory to verify integrity before live rotation.
 pub async fn rotate_secrets_in_storage(
-    storage: &dyn Storage,
+    storage: &dyn SecretStore,
     ring: &MasterKeyRing,
     target_version: i32,
     batch_size: i64,
@@ -159,7 +159,7 @@ pub async fn run(args: RotateKeyArgs) -> Result<()> {
 mod tests {
     use super::*;
     use schedar_core::MasterKey;
-    use schedar_storage::{SqliteStore, UpsertSecret};
+    use schedar_storage::{NamespaceStore, SqliteStore, UpsertSecret};
 
     #[tokio::test]
     async fn rotate_secrets_in_storage_dry_run_and_live() {

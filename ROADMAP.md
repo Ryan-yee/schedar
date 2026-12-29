@@ -57,8 +57,8 @@ The focus of `v0.4` shifts from expanding core primitives to making Schedar oper
 - [x] **Declarative CLI workflow**: Add `schedarctl apply -f`, `schedarctl diff`, and `schedarctl export` to enable Git-reviewed CI/CD management.
 
 ### Architecture & Codebase Modularity
-- [ ] **Decompose the `Storage` trait**: Split `Storage` into domain-focused sub-traits (`NamespaceStore`, `JobStore`, `WorkflowStore`, `ExecutionStore`, `WorkerStore`, `SecretStore`, `AlertStore`, `BackfillStore`) following the Interface Segregation Principle.
-- [ ] **Modularize oversized source files**: Break up large files (`crates/schedar-storage/src/sqlite/workflows.rs`, `crates/schedar-storage/src/postgres/workflows.rs`, `crates/schedar-core/src/dag.rs`, `ui/src/components/DagEditor.tsx`, and `ui/src/components/JobModal.tsx`) into cohesive submodules to lower contributor friction.
+- [x] **Decompose the `Storage` trait**: Split `Storage` into domain-focused sub-traits (`NamespaceStore`, `JobStore`, `WorkflowStore`, `ExecutionStore`, `WorkerStore`, `SecretStore`, `AlertStore`, `BackfillStore`) following the Interface Segregation Principle.
+- [x] **Modularize oversized source files**: Break up large files (`crates/schedar-storage/src/sqlite/workflows.rs`, `crates/schedar-storage/src/postgres/workflows.rs`, `crates/schedar-core/src/dag.rs`, `ui/src/components/DagEditor.tsx`, and `ui/src/components/JobModal.tsx`) into cohesive submodules to lower contributor friction.
 
 ---
 

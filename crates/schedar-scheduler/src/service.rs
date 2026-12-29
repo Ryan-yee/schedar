@@ -235,7 +235,7 @@ impl SchedulerService {
         ));
 
         let alerts_handle = tokio::spawn(run_alert_dispatcher_loop(
-            Arc::clone(&self.storage),
+            Arc::clone(&self.storage) as Arc<dyn schedar_storage::AlertStore>,
             AlertDispatcherConfig {
                 poll_interval: self.config.alert_poll_interval,
                 ..AlertDispatcherConfig::default()
@@ -244,7 +244,7 @@ impl SchedulerService {
         ));
 
         let backfill_handle = tokio::spawn(run_backfill_loop(
-            Arc::clone(&self.storage),
+            Arc::clone(&self.storage) as Arc<dyn schedar_storage::BackfillStore>,
             self.hub.clone(),
             BackfillLoopConfig {
                 poll_interval: self.config.backfill_poll_interval,
@@ -255,7 +255,7 @@ impl SchedulerService {
 
         let gc_handle = (self.config.retention_days > 0).then(|| {
             tokio::spawn(run_gc_loop(
-                Arc::clone(&self.storage),
+                Arc::clone(&self.storage) as Arc<dyn schedar_storage::ExecutionStore>,
                 GcConfig {
                     retention_days: self.config.retention_days,
                     interval: self.config.gc_interval,
@@ -267,7 +267,7 @@ impl SchedulerService {
 
         let archiver_handle = self.config.log_archive.clone().map(|archive| {
             tokio::spawn(run_log_archiver_loop(
-                Arc::clone(&self.storage),
+                Arc::clone(&self.storage) as Arc<dyn schedar_storage::ExecutionStore>,
                 archive,
                 LogArchiverConfig {
                     poll_interval: self.config.log_archive_interval,

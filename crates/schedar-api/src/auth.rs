@@ -8,7 +8,7 @@ use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use schedar_core::{constant_time_eq, hash_token, normalize_namespace_scopes, Role};
-use schedar_storage::{NewAuditLog, Storage};
+use schedar_storage::{NamespaceStore, NewAuditLog};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -131,7 +131,7 @@ impl AuthPrincipal {
 
     pub async fn require_namespace_id_role(
         &self,
-        storage: &dyn Storage,
+        storage: &dyn NamespaceStore,
         namespace_id: Uuid,
         required: Role,
     ) -> ApiResult<()> {
@@ -163,7 +163,7 @@ impl AuthPrincipal {
     /// Returns `None` for global principals, or `Some(allowed_ids)` for scoped principals.
     pub async fn allowed_namespace_ids(
         &self,
-        storage: &dyn Storage,
+        storage: &dyn NamespaceStore,
     ) -> ApiResult<Option<HashSet<Uuid>>> {
         if self.is_global() {
             return Ok(None);

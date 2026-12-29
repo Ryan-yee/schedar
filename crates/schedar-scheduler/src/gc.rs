@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use schedar_storage::Storage;
+use schedar_storage::ExecutionStore;
 use tokio_util::sync::CancellationToken;
 
 /// Configuration for the history retention GC loop.
@@ -17,7 +17,11 @@ pub struct GcConfig {
 
 /// Periodically deletes terminal executions, alert deliveries, and audit logs older than
 /// `retention_days`. Disabled when `retention_days == 0`.
-pub async fn run_gc_loop(storage: Arc<dyn Storage>, config: GcConfig, shutdown: CancellationToken) {
+pub async fn run_gc_loop(
+    storage: Arc<dyn ExecutionStore>,
+    config: GcConfig,
+    shutdown: CancellationToken,
+) {
     if config.retention_days == 0 {
         return;
     }

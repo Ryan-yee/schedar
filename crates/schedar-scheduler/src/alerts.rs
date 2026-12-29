@@ -7,7 +7,7 @@ use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use schedar_core::{prepare_alert_request, AlertEventPayload};
-use schedar_storage::{ClaimedAlertDelivery, CompleteAlertDeliveryRequest, Storage};
+use schedar_storage::{AlertStore, ClaimedAlertDelivery, CompleteAlertDeliveryRequest};
 use tokio_util::sync::CancellationToken;
 
 /// Configuration for the background alert outbox dispatcher.
@@ -32,7 +32,7 @@ impl Default for AlertDispatcherConfig {
 
 /// Runs the alert outbox delivery loop until `shutdown` is cancelled.
 pub async fn run_alert_dispatcher_loop(
-    storage: Arc<dyn Storage>,
+    storage: Arc<dyn AlertStore>,
     config: AlertDispatcherConfig,
     shutdown: CancellationToken,
 ) {
@@ -68,7 +68,7 @@ pub async fn run_alert_dispatcher_loop(
 
 /// Claims and delivers a single batch of due alert notifications (public for deterministic testing).
 pub async fn dispatch_due_alerts(
-    storage: &dyn Storage,
+    storage: &dyn AlertStore,
     client: &Client,
     config: &AlertDispatcherConfig,
 ) -> usize {
@@ -90,7 +90,7 @@ pub async fn dispatch_due_alerts(
     count
 }
 
-async fn deliver_one(storage: &dyn Storage, client: &Client, item: ClaimedAlertDelivery) {
+async fn deliver_one(storage: &dyn AlertStore, client: &Client, item: ClaimedAlertDelivery) {
     let delivery_id = item.delivery.id;
     let kind_label = item.channel.kind.as_str();
 
@@ -188,7 +188,7 @@ async fn deliver_one(storage: &dyn Storage, client: &Client, item: ClaimedAlertD
 }
 
 async fn complete_failed(
-    storage: &dyn Storage,
+    storage: &dyn AlertStore,
     delivery_id: uuid::Uuid,
     kind_label: &'static str,
     http_status: Option<i32>,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use schedar_storage::{encode_log_chunks_ndjson, LogArchiveStore, Storage};
+use schedar_storage::{encode_log_chunks_ndjson, ExecutionStore, LogArchiveStore};
 use tokio_util::sync::CancellationToken;
 
 /// Configuration for the background log archival loop.
@@ -27,7 +27,7 @@ impl Default for LogArchiverConfig {
 
 /// Periodically archives finished `task_attempts` whose logs are still stored in `task_log_chunks`.
 pub async fn run_log_archiver_loop(
-    storage: Arc<dyn Storage>,
+    storage: Arc<dyn ExecutionStore>,
     archive: Arc<dyn LogArchiveStore>,
     config: LogArchiverConfig,
     shutdown: CancellationToken,
@@ -56,7 +56,7 @@ pub async fn run_log_archiver_loop(
 
 /// Runs one archival pass (public for deterministic testing).
 pub async fn archive_due_attempts(
-    storage: &dyn Storage,
+    storage: &dyn ExecutionStore,
     archive: &dyn LogArchiveStore,
     config: &LogArchiverConfig,
 ) -> usize {
