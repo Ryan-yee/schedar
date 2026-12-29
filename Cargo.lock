@@ -2245,6 +2245,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "schedar-bench"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "schedar-core",
+ "schedar-scheduler",
+ "schedar-sdk",
+ "schedar-storage",
+ "schedar-worker",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "schedar-cli"
 version = "0.3.1"
 dependencies = [

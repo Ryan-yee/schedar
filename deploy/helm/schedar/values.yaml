@@ -1,0 +1,158 @@
+# Default values for Schedar.
+# This is a YAML-formatted file.
+
+image:
+  repository: ghcr.io/ryan-yee/schedar
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+
+database:
+  # PostgreSQL connection URL (required for multi-replica HA).
+  # Example: postgres://schedar:password@postgres:5432/schedar
+  url: ""
+  # Use an existing Secret instead of creating one from `database.url`.
+  existingSecret: ""
+  existingSecretKey: database-url
+
+auth:
+  # Enforce authentication and RBAC on control-plane REST API routes.
+  enabled: false
+  # Use an existing Secret containing any of: admin-token, worker-token, secret-master-key.
+  existingSecret: ""
+  # Bootstrap admin bearer token (optional; automatically enables auth when set).
+  adminToken: ""
+  # Shared bearer token authenticating worker gRPC streams.
+  workerToken: ""
+  # 32-byte master key (64-char hex or base64) for AES-256-GCM secret encryption.
+  secretMasterKey: ""
+
+tls:
+  # Secret containing `tls.crt` and `tls.key` to enable TLS on the gRPC worker endpoint.
+  grpcCertSecret: ""
+  # Secret containing `ca.crt` to require worker client certificates (mTLS) and verify server cert on workers.
+  grpcClientCaSecret: ""
+  # Secret containing `tls.crt` and `tls.key` presented by workers for mTLS.
+  workerClientCertSecret: ""
+  # Optional TLS server name (SNI) override for workers.
+  workerTlsDomain: ""
+
+migrate:
+  enabled: true
+  # `hook`: Helm pre-install/pre-upgrade Job.
+  # `initContainer`: init container inside each server Pod.
+  mode: hook
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 300
+  resources: {}
+
+server:
+  replicaCount: 2
+  logLevel: info
+  # Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
+  retentionDays: 0
+  # Optional OTLP/HTTP trace collector endpoint (e.g. http://otel-collector:4318).
+  otlpEndpoint: ""
+  otlpServiceName: schedar
+
+  logArchive:
+    # Cold log archive destination (`file:///path` or `s3://bucket/prefix`).
+    uri: ""
+    s3Endpoint: ""
+    s3Region: us-east-1
+    afterSecs: 3600
+    # Optional Secret containing `access-key` and `secret-key` keys.
+    existingSecret: ""
+
+  service:
+    type: ClusterIP
+    httpPort: 8080
+    grpcPort: 50051
+    annotations: {}
+
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: schedar.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+worker:
+  enabled: true
+  replicaCount: 2
+  group: default
+  # Comma-separated routing tags (e.g. "linux,general").
+  tags: ""
+  maxSlots: 8
+  executors: shell,http,grpc
+  shutdownGraceMs: 30000
+  logLevel: info
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}

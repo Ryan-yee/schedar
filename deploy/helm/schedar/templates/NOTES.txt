@@ -1,0 +1,19 @@
+Schedar ({{ .Chart.AppVersion }}) has been deployed to namespace `{{ .Release.Namespace }}`.
+
+1. Access the Web UI and REST API:
+{{- if .Values.server.ingress.enabled }}
+{{- range $host := .Values.server.ingress.hosts }}
+  http{{ if $.Values.server.ingress.tls }}s{{ end }}://{{ $host.host }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "schedar.fullname" . }}-server {{ .Values.server.service.httpPort }}:{{ .Values.server.service.httpPort }}
+  Open http://127.0.0.1:{{ .Values.server.service.httpPort }}
+{{- end }}
+
+2. Verify control-plane health:
+  curl -sf http://127.0.0.1:{{ .Values.server.service.httpPort }}/readyz
+
+3. Inspect workers and jobs with `schedarctl`:
+  export SCHEDAR_SERVER=http://127.0.0.1:{{ .Values.server.service.httpPort }}
+  schedarctl workers list
+  schedarctl jobs list

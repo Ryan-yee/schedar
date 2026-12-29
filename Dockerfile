@@ -17,6 +17,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
 COPY migrations ./migrations
 COPY crates ./crates
+COPY benches ./benches
 COPY --from=ui-builder /app/ui/dist ./ui/dist
 
 RUN cargo build --release --locked --bin schedar --bin schedarctl

@@ -1,0 +1,222 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "schedar.fullname" . }}-server
+  labels:
+    {{- include "schedar.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  {{- if not .Values.server.autoscaling.enabled }}
+  replicas: {{ .Values.server.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "schedar.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "schedar.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+    spec:
+      serviceAccountName: {{ include "schedar.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      {{- if and .Values.migrate.enabled (eq .Values.migrate.mode "initContainer") }}
+      initContainers:
+        - name: migrate
+          image: {{ include "schedar.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - migrate
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.server.logLevel | quote }}
+            - name: SCHEDAR_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.dbSecretName" . }}
+                  key: {{ .Values.database.existingSecretKey }}
+          {{- with .Values.migrate.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+      containers:
+        - name: server
+          image: {{ include "schedar.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - server
+            - --http-addr
+            - 0.0.0.0:{{ .Values.server.service.httpPort }}
+            - --grpc-addr
+            - 0.0.0.0:{{ .Values.server.service.grpcPort }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.service.httpPort }}
+              protocol: TCP
+            - name: grpc
+              containerPort: {{ .Values.server.service.grpcPort }}
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.server.logLevel | quote }}
+            - name: SCHEDAR_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.dbSecretName" . }}
+                  key: {{ .Values.database.existingSecretKey }}
+            - name: SCHEDAR_SCHEDULER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SCHEDAR_AUTH_ENABLED
+              value: {{ .Values.auth.enabled | quote }}
+            - name: SCHEDAR_RETENTION_DAYS
+              value: {{ .Values.server.retentionDays | quote }}
+            {{- if or .Values.auth.existingSecret .Values.auth.adminToken }}
+            - name: SCHEDAR_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.authSecretName" . }}
+                  key: admin-token
+                  optional: {{ if .Values.auth.existingSecret }}true{{ else }}false{{ end }}
+            {{- end }}
+            {{- if or .Values.auth.existingSecret .Values.auth.workerToken }}
+            - name: SCHEDAR_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.authSecretName" . }}
+                  key: worker-token
+                  optional: {{ if .Values.auth.existingSecret }}true{{ else }}false{{ end }}
+            {{- end }}
+            {{- if or .Values.auth.existingSecret .Values.auth.secretMasterKey }}
+            - name: SCHEDAR_SECRET_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.authSecretName" . }}
+                  key: secret-master-key
+                  optional: {{ if .Values.auth.existingSecret }}true{{ else }}false{{ end }}
+            {{- end }}
+            {{- if .Values.server.otlpEndpoint }}
+            - name: SCHEDAR_OTLP_ENDPOINT
+              value: {{ .Values.server.otlpEndpoint | quote }}
+            - name: SCHEDAR_OTLP_SERVICE_NAME
+              value: {{ .Values.server.otlpServiceName | quote }}
+            {{- end }}
+            {{- if .Values.server.logArchive.uri }}
+            - name: SCHEDAR_LOG_ARCHIVE_URI
+              value: {{ .Values.server.logArchive.uri | quote }}
+            - name: SCHEDAR_LOG_ARCHIVE_AFTER_SECS
+              value: {{ .Values.server.logArchive.afterSecs | quote }}
+            - name: SCHEDAR_LOG_ARCHIVE_S3_REGION
+              value: {{ .Values.server.logArchive.s3Region | quote }}
+            {{- if .Values.server.logArchive.s3Endpoint }}
+            - name: SCHEDAR_LOG_ARCHIVE_S3_ENDPOINT
+              value: {{ .Values.server.logArchive.s3Endpoint | quote }}
+            {{- end }}
+            {{- if .Values.server.logArchive.existingSecret }}
+            - name: SCHEDAR_LOG_ARCHIVE_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.logArchive.existingSecret }}
+                  key: access-key
+                  optional: true
+            - name: SCHEDAR_LOG_ARCHIVE_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.logArchive.existingSecret }}
+                  key: secret-key
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- if .Values.tls.grpcCertSecret }}
+            - name: SCHEDAR_GRPC_TLS_CERT
+              value: /etc/schedar/tls/server/tls.crt
+            - name: SCHEDAR_GRPC_TLS_KEY
+              value: /etc/schedar/tls/server/tls.key
+            {{- end }}
+            {{- if .Values.tls.grpcClientCaSecret }}
+            - name: SCHEDAR_GRPC_CLIENT_CA
+              value: /etc/schedar/tls/ca/ca.crt
+            {{- end }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or .Values.tls.grpcCertSecret .Values.tls.grpcClientCaSecret }}
+          volumeMounts:
+            {{- if .Values.tls.grpcCertSecret }}
+            - name: grpc-tls-cert
+              mountPath: /etc/schedar/tls/server
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.grpcClientCaSecret }}
+            - name: grpc-client-ca
+              mountPath: /etc/schedar/tls/ca
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+      {{- if or .Values.tls.grpcCertSecret .Values.tls.grpcClientCaSecret }}
+      volumes:
+        {{- if .Values.tls.grpcCertSecret }}
+        - name: grpc-tls-cert
+          secret:
+            secretName: {{ .Values.tls.grpcCertSecret }}
+        {{- end }}
+        {{- if .Values.tls.grpcClientCaSecret }}
+        - name: grpc-client-ca
+          secret:
+            secretName: {{ .Values.tls.grpcClientCaSecret }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
