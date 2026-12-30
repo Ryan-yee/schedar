@@ -113,7 +113,11 @@ impl AuthPrincipal {
         self.require_global("perform global admin actions")
     }
 
-    pub fn require_namespace_role(&self, namespace_name: &str, required: Role) -> Result<(), ApiError> {
+    pub fn require_namespace_role(
+        &self,
+        namespace_name: &str,
+        required: Role,
+    ) -> Result<(), ApiError> {
         if !self.role.allows(required) {
             return Err(ApiError::forbidden(format!(
                 "role `{}` does not have `{}` permission",

@@ -619,7 +619,9 @@ async fn auth_rbac_secrets_api_keys_and_audit_logs() {
     let storage = Arc::new(MockStorage::default());
     storage.ensure_default_namespace().await.unwrap();
     let bridge = Arc::new(TestBridge::default());
-    let master_key = Arc::new(MasterKeyRing::from_master_key(MasterKey::generate().unwrap()));
+    let master_key = Arc::new(MasterKeyRing::from_master_key(
+        MasterKey::generate().unwrap(),
+    ));
 
     let app = build_router(
         AppState::new(storage, bridge)
@@ -1630,11 +1632,8 @@ async fn sse_log_stream_db_tail_fallback_without_local_hub() {
 
     // NoopBridge drops its broadcast senders immediately, simulating a remote node with no local hub.
     let app = build_router(
-        AppState::new(
-            store.clone(),
-            Arc::new(schedar_api::NoopBridge::new()),
-        )
-        .with_sse_tail_poll_interval(std::time::Duration::from_millis(30)),
+        AppState::new(store.clone(), Arc::new(schedar_api::NoopBridge::new()))
+            .with_sse_tail_poll_interval(std::time::Duration::from_millis(30)),
     );
 
     let writer_store = store.clone();
@@ -1795,9 +1794,8 @@ async fn sse_log_stream_fills_sequence_gap_from_storage() {
 #[tokio::test]
 async fn log_keyword_search_supports_db_and_archive_and_ansi_stripping() {
     let tmp = tempfile::tempdir().unwrap();
-    let archive: Arc<dyn schedar_storage::LogArchiveStore> = Arc::new(
-        schedar_storage::LocalFileArchiveStore::new(tmp.path().to_path_buf()).unwrap(),
-    );
+    let archive: Arc<dyn schedar_storage::LogArchiveStore> =
+        Arc::new(schedar_storage::LocalFileArchiveStore::new(tmp.path().to_path_buf()).unwrap());
     let store = schedar_storage::SqliteStore::connect("sqlite::memory:")
         .await
         .unwrap();
@@ -2081,7 +2079,9 @@ async fn namespace_scoped_rbac_isolates_tenants_across_resources() {
     );
     store.migrate().await.unwrap();
     store.ensure_default_namespace().await.unwrap();
-    let master_key = Arc::new(MasterKeyRing::from_master_key(MasterKey::generate().unwrap()));
+    let master_key = Arc::new(MasterKeyRing::from_master_key(
+        MasterKey::generate().unwrap(),
+    ));
     let app = build_router(
         AppState::new(store, Arc::new(TestBridge::default()))
             .with_auth(AuthConfig::new(true, Some("global-admin".into())))
@@ -2363,7 +2363,9 @@ async fn oidc_exchange_and_bearer_jwt_enforce_namespace_scopes() {
     use base64::Engine as _;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use schedar_api::{parse_namespace_map, parse_role_map, Jwk, JwksDocument, OidcClient, OidcConfig};
+    use schedar_api::{
+        parse_namespace_map, parse_role_map, Jwk, JwksDocument, OidcClient, OidcConfig,
+    };
 
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();

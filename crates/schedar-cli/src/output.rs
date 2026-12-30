@@ -466,10 +466,16 @@ pub fn print_reconcile_plan(plan: &schedar_core::ReconcilePlan, json: bool) -> R
     for entry in &plan.entries {
         match &entry.action {
             schedar_core::PlanAction::Create => {
-                println!("+ {} {}/{} (create)", entry.kind, entry.namespace, entry.name);
+                println!(
+                    "+ {} {}/{} (create)",
+                    entry.kind, entry.namespace, entry.name
+                );
             }
             schedar_core::PlanAction::Update { changes } => {
-                println!("~ {} {}/{} (update)", entry.kind, entry.namespace, entry.name);
+                println!(
+                    "~ {} {}/{} (update)",
+                    entry.kind, entry.namespace, entry.name
+                );
                 for ch in changes {
                     let before = ch
                         .before
@@ -485,10 +491,16 @@ pub fn print_reconcile_plan(plan: &schedar_core::ReconcilePlan, json: bool) -> R
                 }
             }
             schedar_core::PlanAction::Delete => {
-                println!("- {} {}/{} (delete)", entry.kind, entry.namespace, entry.name);
+                println!(
+                    "- {} {}/{} (delete)",
+                    entry.kind, entry.namespace, entry.name
+                );
             }
             schedar_core::PlanAction::Unchanged => {
-                println!("= {} {}/{} (unchanged)", entry.kind, entry.namespace, entry.name);
+                println!(
+                    "= {} {}/{} (unchanged)",
+                    entry.kind, entry.namespace, entry.name
+                );
             }
         }
         for note in &entry.notes {

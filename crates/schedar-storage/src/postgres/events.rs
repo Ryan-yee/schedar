@@ -192,8 +192,8 @@ fn parse_notification(channel: &str, payload: &str) -> Option<StorageEvent> {
                         .into_iter()
                         .filter_map(|item| {
                             let bytes = BASE64_STANDARD.decode(item.data_b64).ok()?;
-                            let ts =
-                                DateTime::from_timestamp_millis(item.ts_ms).unwrap_or_else(Utc::now);
+                            let ts = DateTime::from_timestamp_millis(item.ts_ms)
+                                .unwrap_or_else(Utc::now);
                             Some(TaskLogChunk {
                                 attempt_id: data.attempt_id,
                                 seq: item.seq,

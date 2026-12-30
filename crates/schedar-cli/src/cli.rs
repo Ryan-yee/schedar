@@ -793,7 +793,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 println!("Actor:      {}", me.actor);
                 println!("Role:       {}", me.role);
                 println!("Namespaces: {scope}");
-                println!("Auth:       {}", if me.auth_enabled { "enabled" } else { "disabled" });
+                println!(
+                    "Auth:       {}",
+                    if me.auth_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
             }
         }
         Commands::Apply(args) => {
@@ -1014,8 +1021,14 @@ mod tests {
 
     #[test]
     fn parse_login_logout_whoami() {
-        let cli = Cli::try_parse_from(["schedarctl", "login", "--no-browser", "--timeout-secs", "30"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "login",
+            "--no-browser",
+            "--timeout-secs",
+            "30",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Login(args) => {
                 assert!(args.no_browser);
@@ -1025,11 +1038,15 @@ mod tests {
             _ => panic!("expected Login command"),
         }
         assert!(matches!(
-            Cli::try_parse_from(["schedarctl", "logout"]).unwrap().command,
+            Cli::try_parse_from(["schedarctl", "logout"])
+                .unwrap()
+                .command,
             Commands::Logout
         ));
         assert!(matches!(
-            Cli::try_parse_from(["schedarctl", "whoami"]).unwrap().command,
+            Cli::try_parse_from(["schedarctl", "whoami"])
+                .unwrap()
+                .command,
             Commands::Whoami
         ));
     }

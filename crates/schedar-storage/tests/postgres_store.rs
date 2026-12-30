@@ -15,12 +15,12 @@ use schedar_core::{
     WorkflowTriggerStatus,
 };
 use schedar_storage::{
-    AuditLogFilter, BackfillStore, CancelNotifyReason, CompleteTaskRequest,
-    CreateApiKey, CreateBackfill, CreateJob, CreateNamespace, CreateWorkflow,
-    CreateWorkflowTrigger, ExecutionStore, FireScheduleRequest, FireScheduleResult, JobFilter,
-    JobStore, NamespaceStore, NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest,
-    RerunExecutionRequest, RevokeReason, SecretStore, StorageEvent, TriggerWorkflowRequest,
-    UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore, WorkflowStore,
+    AuditLogFilter, BackfillStore, CancelNotifyReason, CompleteTaskRequest, CreateApiKey,
+    CreateBackfill, CreateJob, CreateNamespace, CreateWorkflow, CreateWorkflowTrigger,
+    ExecutionStore, FireScheduleRequest, FireScheduleResult, JobFilter, JobStore, NamespaceStore,
+    NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest, RerunExecutionRequest,
+    RevokeReason, SecretStore, StorageEvent, TriggerWorkflowRequest, UpdateJob,
+    UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore, WorkflowStore,
 };
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -1158,7 +1158,15 @@ async fn pg_log_append_and_attempt_done_emit_notify_events() {
         .await
         .unwrap();
     let claimed = store
-        .claim_ready_tasks_for_worker(w.id, "sched-pg-1", "default", &[ExecutorType::Shell], &["linux".into()], 1, 30)
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "sched-pg-1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".into()],
+            1,
+            30,
+        )
         .await
         .unwrap();
     let ti_id = claimed[0].task_instance.id;

@@ -12,7 +12,9 @@ use schedar_core::{
 use schedar_storage::{CreateJob, JobFilter, UpdateJob};
 use uuid::Uuid;
 
-use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateJobRequest, JobListResponse, ListResponse, NamespaceQuery, TriggerJobRequest,
@@ -164,7 +166,11 @@ pub async fn get_job(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("job `{id}` not found")))?;
     principal
-        .require_namespace_id_role(&*state.storage, job.namespace_id, schedar_core::Role::Viewer)
+        .require_namespace_id_role(
+            &*state.storage,
+            job.namespace_id,
+            schedar_core::Role::Viewer,
+        )
         .await?;
     Ok(Json(job))
 }

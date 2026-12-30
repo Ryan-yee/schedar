@@ -277,4 +277,3 @@ pub(in crate::postgres) async fn set_workflow_enabled(
     })?;
     row_to_workflow(&row)
 }
-

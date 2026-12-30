@@ -248,7 +248,10 @@ pub trait WorkflowStore: Send + Sync + 'static {
         ))
     }
 
-    async fn get_webhook_trigger(&self, _trigger_id: Uuid) -> StorageResult<Option<WebhookTrigger>> {
+    async fn get_webhook_trigger(
+        &self,
+        _trigger_id: Uuid,
+    ) -> StorageResult<Option<WebhookTrigger>> {
         Ok(None)
     }
 

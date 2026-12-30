@@ -10,7 +10,9 @@ use schedar_core::{
 use schedar_storage::{AuditLogFilter, CreateApiKey, UpsertSecret};
 use uuid::Uuid;
 
-use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireViewer};
 use crate::dto::{
     ApiKeyListResponse, AuditLogListResponse, AuditLogQuery, AuthMeResponse, CreateApiKeyRequest,

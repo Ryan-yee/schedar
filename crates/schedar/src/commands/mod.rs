@@ -132,11 +132,7 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     sched_cfg.log_archive_after = Duration::from_secs(cfg.log_archive_after_secs);
     sched_cfg.retention_days = cfg.retention_days;
 
-    let oidc_client = parse_oidc_client(
-        &cfg.oidc,
-        cfg.admin_token.as_deref(),
-        &cfg.database_url,
-    )?;
+    let oidc_client = parse_oidc_client(&cfg.oidc, cfg.admin_token.as_deref(), &cfg.database_url)?;
     let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token).with_oidc(oidc_client);
     let tls_acceptor = match cfg.grpc_tls {
         Some(ref tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
@@ -357,7 +353,9 @@ pub(crate) fn parse_oidc_client(
     let client_id = normalize_optional_token(args.oidc_client_id.clone())
         .context("--oidc-client-id is required when --oidc-issuer is set")?;
     let role_map = match normalize_optional_token(args.oidc_role_map.clone()) {
-        Some(raw) => parse_role_map(&raw).map_err(|e| anyhow::anyhow!("invalid --oidc-role-map: {e}"))?,
+        Some(raw) => {
+            parse_role_map(&raw).map_err(|e| anyhow::anyhow!("invalid --oidc-role-map: {e}"))?
+        }
         None => Default::default(),
     };
     let default_role = match normalize_optional_token(args.oidc_default_role.clone()) {

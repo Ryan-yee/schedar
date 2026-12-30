@@ -197,9 +197,9 @@ impl MasterKeyRing {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<EnvelopeCiphertext, CoreError> {
-        let key = self.get(version).ok_or_else(|| {
-            CoreError::Crypto(format!("unknown master key version v{version}"))
-        })?;
+        let key = self
+            .get(version)
+            .ok_or_else(|| CoreError::Crypto(format!("unknown master key version v{version}")))?;
         encrypt_secret(key, version, aad, plaintext)
     }
 
@@ -224,7 +224,9 @@ impl MasterKeyRing {
         enc: &EnvelopeCiphertext,
     ) -> Result<EnvelopeCiphertext, CoreError> {
         let target_key = self.get(target_version).ok_or_else(|| {
-            CoreError::Crypto(format!("unknown target master key version v{target_version}"))
+            CoreError::Crypto(format!(
+                "unknown target master key version v{target_version}"
+            ))
         })?;
         let mut plaintext = self.decrypt(aad, enc)?;
         let res = encrypt_secret(target_key, target_version, aad, &plaintext);

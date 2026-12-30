@@ -292,7 +292,11 @@ pub(super) fn ensure_context_object(
     serde_json::Value::Object(obj)
 }
 
-pub(super) fn set_node_context(ctx: &mut serde_json::Value, node_key: &str, entry: serde_json::Value) -> bool {
+pub(super) fn set_node_context(
+    ctx: &mut serde_json::Value,
+    node_key: &str,
+    entry: serde_json::Value,
+) -> bool {
     let Some(nodes) = ctx
         .as_object_mut()
         .and_then(|o| o.get_mut("nodes"))

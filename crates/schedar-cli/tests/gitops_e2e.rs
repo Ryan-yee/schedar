@@ -424,10 +424,12 @@ async fn gitops_apply_diff_export_update_and_prune_roundtrip() {
                 spec.cron_expr = Some("0 4 * * *".into());
             }
             schedar_core::ManifestResource::Workflow { spec, .. } => {
-                spec.dag.nodes[1].executor_config = serde_json::json!({ "cmd": "echo transform-v2" });
+                spec.dag.nodes[1].executor_config =
+                    serde_json::json!({ "cmd": "echo transform-v2" });
             }
             schedar_core::ManifestResource::AlertChannel { spec, .. } => {
-                spec.events.push(schedar_core::AlertEventKind::ExecutionTimedOut);
+                spec.events
+                    .push(schedar_core::AlertEventKind::ExecutionTimedOut);
                 // secret intentionally omitted to verify server-side preservation
             }
             schedar_core::ManifestResource::WebhookTrigger { spec, .. } => {
@@ -444,7 +446,10 @@ async fn gitops_apply_diff_export_update_and_prune_roundtrip() {
     let drift = plan_manifests(&api, &updated, &PlanOptions::default())
         .await
         .unwrap();
-    assert_eq!(drift.summary.update, 5, "expected all 5 resources updated: {drift:?}");
+    assert_eq!(
+        drift.summary.update, 5,
+        "expected all 5 resources updated: {drift:?}"
+    );
 
     apply_manifests(&api, &updated, &PlanOptions::default(), false)
         .await
@@ -455,10 +460,17 @@ async fn gitops_apply_diff_export_update_and_prune_roundtrip() {
     assert_eq!(wfs[0].active_version, 2);
 
     // Verify AlertChannel secret was preserved in DB.
-    let ns = store.get_namespace_by_name("analytics").await.unwrap().unwrap();
+    let ns = store
+        .get_namespace_by_name("analytics")
+        .await
+        .unwrap()
+        .unwrap();
     let channels = store.list_alert_channels(Some(ns.id)).await.unwrap();
     assert_eq!(
-        channels[0].config_json.get("secret").and_then(|v| v.as_str()),
+        channels[0]
+            .config_json
+            .get("secret")
+            .and_then(|v| v.as_str()),
         Some("initial-alert-secret")
     );
 
@@ -477,7 +489,10 @@ async fn gitops_apply_diff_export_update_and_prune_roundtrip() {
     let clean = plan_manifests(&api, &updated, &PlanOptions::default())
         .await
         .unwrap();
-    assert!(!clean.has_changes(), "expected 0 drift after update: {clean:?}");
+    assert!(
+        !clean.has_changes(),
+        "expected 0 drift after update: {clean:?}"
+    );
 
     // 5. Remove triggers & alert channel and apply with --prune; namespace stays intact.
     let pruned_desired: Vec<_> = updated
@@ -502,10 +517,26 @@ async fn gitops_apply_diff_export_update_and_prune_roundtrip() {
     .await
     .unwrap();
     assert_eq!(prune_report.plan.summary.delete, 3);
-    assert!(api.list_webhook_triggers("analytics").await.unwrap().is_empty());
-    assert!(api.list_workflow_triggers("analytics").await.unwrap().is_empty());
-    assert!(api.list_alert_channels("analytics").await.unwrap().is_empty());
-    assert!(store.get_namespace_by_name("analytics").await.unwrap().is_some());
+    assert!(api
+        .list_webhook_triggers("analytics")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(api
+        .list_workflow_triggers("analytics")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(api
+        .list_alert_channels("analytics")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .get_namespace_by_name("analytics")
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -623,7 +654,10 @@ spec:
     let err = apply_manifests(&viewer_api, &team_a_res, &PlanOptions::default(), false)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("403"), "expected 403 for viewer: {err}");
+    assert!(
+        err.to_string().contains("403"),
+        "expected 403 for viewer: {err}"
+    );
 
     // Team-A admin can apply in team-a, but is forbidden in team-b.
     let admin_api = InProcessApi::new(router, Some(admin_tok));

@@ -12,7 +12,9 @@ use schedar_core::{
 use schedar_storage::{CreateWorkflow, TriggerWorkflowRequest, UpdateWorkflow, WorkflowFilter};
 use uuid::Uuid;
 
-use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     CreateWorkflowRequest, ListResponse, NamespaceQuery, TriggerWorkflowApiRequest,
@@ -46,7 +48,12 @@ pub async fn list_workflows(
                 })
                 .await?
         }
-        NamespaceListScope::All => state.storage.list_workflows(WorkflowFilter::default()).await?,
+        NamespaceListScope::All => {
+            state
+                .storage
+                .list_workflows(WorkflowFilter::default())
+                .await?
+        }
         NamespaceListScope::Allowed(ids) => state
             .storage
             .list_workflows(WorkflowFilter::default())

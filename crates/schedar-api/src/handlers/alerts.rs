@@ -12,7 +12,9 @@ use schedar_core::{
 use schedar_storage::{AlertDeliveryFilter, CreateAlertChannel, UpdateAlertChannel};
 use uuid::Uuid;
 
-use super::namespaces::{resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope};
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     AlertChannelListResponse, AlertDeliveryListResponse, AlertDeliveryQuery,

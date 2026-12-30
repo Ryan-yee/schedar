@@ -113,8 +113,10 @@ async fn load_attempt_log_chunks(
         if !chunks.is_empty() {
             return Ok(chunks);
         }
-        return load_archived_log_chunks(storage, archive, attempt_id, after_seq, limit, None, None)
-            .await;
+        return load_archived_log_chunks(
+            storage, archive, attempt_id, after_seq, limit, None, None,
+        )
+        .await;
     }
 
     const SCAN_PAGE_SIZE: i64 = 500;

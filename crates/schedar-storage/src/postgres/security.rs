@@ -8,7 +8,9 @@ use uuid::Uuid;
 use super::{map_pg_conflict, PostgresStore};
 use crate::common::parse_enum;
 use crate::error::StorageResult;
-use crate::traits::{AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret};
+use crate::traits::{
+    AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret,
+};
 
 fn row_to_secret_meta(row: &PgRow) -> StorageResult<SecretMetadata> {
     Ok(SecretMetadata {

@@ -269,7 +269,10 @@ pub(in crate::sqlite) async fn update_workflow(
     })
 }
 
-pub(in crate::sqlite) async fn delete_workflow(store: &SqliteStore, workflow_id: Uuid) -> StorageResult<bool> {
+pub(in crate::sqlite) async fn delete_workflow(
+    store: &SqliteStore,
+    workflow_id: Uuid,
+) -> StorageResult<bool> {
     let res = sqlx::query("DELETE FROM workflows WHERE id = ?")
         .bind(workflow_id.to_string())
         .execute(store.write_pool())
@@ -309,4 +312,3 @@ pub(in crate::sqlite) async fn set_workflow_enabled(
         .await?;
     row_to_workflow(&row)
 }
-

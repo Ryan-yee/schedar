@@ -12,8 +12,8 @@ use crate::constants::{DEFAULT_NAMESPACE, DEFAULT_WORKER_GROUP};
 use crate::dag::{DagDefinition, DagEdgeCondition};
 use crate::error::CoreError;
 use crate::models::{
-    AlertChannelKind, AlertEventKind, ConcurrencyPolicy, DispatchMode, ExecutorType,
-    MisfirePolicy, ScheduleKind, TargetKind, WorkflowTriggerStatus,
+    AlertChannelKind, AlertEventKind, ConcurrencyPolicy, DispatchMode, ExecutorType, MisfirePolicy,
+    ScheduleKind, TargetKind, WorkflowTriggerStatus,
 };
 
 /// Canonical declarative manifest API version.
@@ -601,7 +601,10 @@ fn decode_envelope_value(value: serde_json::Value) -> Result<Vec<ManifestResourc
     let resource = match kind {
         ResourceKind::Namespace => {
             let spec: NamespaceSpec = serde_json::from_value(spec_val).map_err(|e| {
-                CoreError::InvalidArgument(format!("invalid Namespace `{}` spec: {e}", metadata.name))
+                CoreError::InvalidArgument(format!(
+                    "invalid Namespace `{}` spec: {e}",
+                    metadata.name
+                ))
             })?;
             ManifestResource::Namespace { metadata, spec }
         }
@@ -616,7 +619,10 @@ fn decode_envelope_value(value: serde_json::Value) -> Result<Vec<ManifestResourc
         }
         ResourceKind::Workflow => {
             let spec: WorkflowSpec = serde_json::from_value(spec_val).map_err(|e| {
-                CoreError::InvalidArgument(format!("invalid Workflow `{}` spec: {e}", metadata.name))
+                CoreError::InvalidArgument(format!(
+                    "invalid Workflow `{}` spec: {e}",
+                    metadata.name
+                ))
             })?;
             ManifestResource::Workflow {
                 metadata,
@@ -763,7 +769,11 @@ pub fn parse_manifests(
             })?;
             validate_api_version(&bundle.api_version)?;
 
-            let default_ns = bundle.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let default_ns = bundle
+                .namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let mut out = Vec::new();
             for entry in bundle.namespaces {
                 out.push(ManifestResource::Namespace {
@@ -778,7 +788,9 @@ pub fn parse_manifests(
                 out.push(ManifestResource::Job {
                     metadata: ResourceMetadata {
                         name: entry.name,
-                        namespace: entry.namespace.or_else(|| default_ns.map(ToOwned::to_owned)),
+                        namespace: entry
+                            .namespace
+                            .or_else(|| default_ns.map(ToOwned::to_owned)),
                     },
                     spec: Box::new(entry.spec),
                 });
@@ -787,7 +799,9 @@ pub fn parse_manifests(
                 out.push(ManifestResource::Workflow {
                     metadata: ResourceMetadata {
                         name: entry.name,
-                        namespace: entry.namespace.or_else(|| default_ns.map(ToOwned::to_owned)),
+                        namespace: entry
+                            .namespace
+                            .or_else(|| default_ns.map(ToOwned::to_owned)),
                     },
                     spec: Box::new(entry.spec),
                 });
@@ -796,7 +810,9 @@ pub fn parse_manifests(
                 out.push(ManifestResource::AlertChannel {
                     metadata: ResourceMetadata {
                         name: entry.name,
-                        namespace: entry.namespace.or_else(|| default_ns.map(ToOwned::to_owned)),
+                        namespace: entry
+                            .namespace
+                            .or_else(|| default_ns.map(ToOwned::to_owned)),
                     },
                     spec: entry.spec,
                 });
@@ -805,7 +821,9 @@ pub fn parse_manifests(
                 out.push(ManifestResource::WebhookTrigger {
                     metadata: ResourceMetadata {
                         name: entry.name,
-                        namespace: entry.namespace.or_else(|| default_ns.map(ToOwned::to_owned)),
+                        namespace: entry
+                            .namespace
+                            .or_else(|| default_ns.map(ToOwned::to_owned)),
                     },
                     spec: entry.spec,
                 });
@@ -814,7 +832,9 @@ pub fn parse_manifests(
                 out.push(ManifestResource::WorkflowTrigger {
                     metadata: ResourceMetadata {
                         name: entry.name,
-                        namespace: entry.namespace.or_else(|| default_ns.map(ToOwned::to_owned)),
+                        namespace: entry
+                            .namespace
+                            .or_else(|| default_ns.map(ToOwned::to_owned)),
                     },
                     spec: entry.spec,
                 });
@@ -1232,10 +1252,7 @@ pub fn diff_resource(
                 });
             }
         }
-        (
-            ManifestResource::Job { spec: live_s, .. },
-            ManifestResource::Job { spec: des_s, .. },
-        ) => {
+        (ManifestResource::Job { spec: live_s, .. }, ManifestResource::Job { spec: des_s, .. }) => {
             let mut l = (**live_s).clone();
             let mut d = (**des_s).clone();
             l.cron_expr = normalize_opt_string(l.cron_expr);
@@ -1627,7 +1644,10 @@ executor_config = { cmd = "date" }
             });
         }
         let (wf_changes, _) = diff_resource(&live_items[1], &desired_items[1], false);
-        assert!(wf_changes.is_empty(), "expected ui layout ignored: {wf_changes:?}");
+        assert!(
+            wf_changes.is_empty(),
+            "expected ui layout ignored: {wf_changes:?}"
+        );
 
         // Live alert channel has redacted secret "***"; desired omits secret -> 0 drift.
         if let ManifestResource::AlertChannel { spec, .. } = &mut live_items[2] {
@@ -1637,7 +1657,10 @@ executor_config = { cmd = "date" }
             });
         }
         let (alert_changes, _) = diff_resource(&live_items[2], &desired_items[2], false);
-        assert!(alert_changes.is_empty(), "expected redacted secret ignored: {alert_changes:?}");
+        assert!(
+            alert_changes.is_empty(),
+            "expected redacted secret ignored: {alert_changes:?}"
+        );
 
         // Providing a new alert secret shows redacted diff, never plaintext.
         let mut updated_alert = desired_items[2].clone();

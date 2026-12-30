@@ -464,7 +464,10 @@ impl RemoteState {
     }
 }
 
-async fn fetch_remote_state(api: &dyn GitOpsApi, target_namespaces: &[String]) -> Result<RemoteState> {
+async fn fetch_remote_state(
+    api: &dyn GitOpsApi,
+    target_namespaces: &[String],
+) -> Result<RemoteState> {
     let namespaces = api.list_namespaces().await?;
     let mut namespaces_by_name = BTreeMap::new();
     for ns in namespaces {
@@ -784,7 +787,8 @@ fn workflow_trigger_to_manifest(
     remote: &RemoteState,
 ) -> Option<ManifestResource> {
     let source_name = remote.resolve_target_name(ns, wt.source_kind, wt.source_id)?;
-    let target_wf_name = remote.resolve_target_name(ns, TargetKind::Workflow, wt.target_workflow_id)?;
+    let target_wf_name =
+        remote.resolve_target_name(ns, TargetKind::Workflow, wt.target_workflow_id)?;
     Some(ManifestResource::WorkflowTrigger {
         metadata: ResourceMetadata {
             name: wt.name.clone(),
@@ -827,17 +831,19 @@ fn build_plan_from_state(
 
         let (live_opt, live_has_secret) = match desired {
             ManifestResource::Namespace { .. } => {
-                let live = remote.namespaces_by_name.get(name).map(|n| {
-                    ManifestResource::Namespace {
-                        metadata: ResourceMetadata {
-                            name: n.name.clone(),
-                            namespace: None,
-                        },
-                        spec: NamespaceSpec {
-                            description: n.description.clone(),
-                        },
-                    }
-                });
+                let live =
+                    remote
+                        .namespaces_by_name
+                        .get(name)
+                        .map(|n| ManifestResource::Namespace {
+                            metadata: ResourceMetadata {
+                                name: n.name.clone(),
+                                namespace: None,
+                            },
+                            spec: NamespaceSpec {
+                                description: n.description.clone(),
+                            },
+                        });
                 (live, false)
             }
             ManifestResource::Job { .. } => {
@@ -849,7 +855,11 @@ fn build_plan_from_state(
                 (live, false)
             }
             ManifestResource::Workflow { .. } => {
-                let live = match remote.per_ns.get(ns).and_then(|s| s.workflows_by_name.get(name)) {
+                let live = match remote
+                    .per_ns
+                    .get(ns)
+                    .and_then(|s| s.workflows_by_name.get(name))
+                {
                     Some(detail) => Some(workflow_to_manifest(ns, detail)?),
                     None => None,
                 };
@@ -1120,7 +1130,9 @@ pub async fn apply_manifests(
             ManifestResource::Namespace { spec, .. } => {
                 if matches!(action, PlanAction::Create) {
                     let created = api.create_namespace(name, &spec.description).await?;
-                    remote.namespaces_by_name.insert(created.name.clone(), created);
+                    remote
+                        .namespaces_by_name
+                        .insert(created.name.clone(), created);
                     remote.per_ns.entry(name.to_string()).or_default();
                 }
             }
@@ -1244,7 +1256,8 @@ pub async fn apply_manifests(
                 snap.alerts_by_name.insert(updated.name.clone(), updated);
             }
             ManifestResource::WebhookTrigger { spec, .. } => {
-                let target_id = resolve_target_uuid(&remote, ns, spec.target.kind, &spec.target.name)?;
+                let target_id =
+                    resolve_target_uuid(&remote, ns, spec.target.kind, &spec.target.name)?;
                 match action {
                     PlanAction::Create => {
                         let mut payload = serde_json::json!({
@@ -1299,7 +1312,8 @@ pub async fn apply_manifests(
                 }
             }
             ManifestResource::WorkflowTrigger { spec, .. } => {
-                let source_id = resolve_target_uuid(&remote, ns, spec.source.kind, &spec.source.name)?;
+                let source_id =
+                    resolve_target_uuid(&remote, ns, spec.source.kind, &spec.source.name)?;
                 let target_wf_id =
                     resolve_target_uuid(&remote, ns, TargetKind::Workflow, &spec.target_workflow)?;
                 let payload = serde_json::json!({

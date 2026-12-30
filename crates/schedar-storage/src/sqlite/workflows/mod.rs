@@ -38,7 +38,6 @@ pub(super) async fn load_active_dag_tx(
         id: format!("{}:v{}", workflow.id, workflow.active_version),
     })?;
     let val = parse_json("workflow_versions.dag_json", &raw)?;
-    serde_json::from_value(val).map_err(|e| {
-        StorageError::Internal(format!("invalid DAG JSON in workflow_versions: {e}"))
-    })
+    serde_json::from_value(val)
+        .map_err(|e| StorageError::Internal(format!("invalid DAG JSON in workflow_versions: {e}")))
 }

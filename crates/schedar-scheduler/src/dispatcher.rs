@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use schedar_core::{
-    new_id, secret_aad, EnvelopeCiphertext, MasterKeyRing, TaskAttemptStatus,
-};
+use schedar_core::{new_id, secret_aad, EnvelopeCiphertext, MasterKeyRing, TaskAttemptStatus};
 use schedar_proto::v1;
 use schedar_storage::{CompleteTaskRequest, DispatchedTaskRecord, Storage};
 use tokio_util::sync::CancellationToken;

@@ -82,11 +82,12 @@ pub fn parse_role_map(raw: &str) -> Result<HashMap<String, Role>, String> {
         if key.is_empty() {
             return Err(format!("empty claim key in role map entry `{entry}`"));
         }
-        let role: Role = role_raw
-            .trim()
-            .to_ascii_lowercase()
-            .parse()
-            .map_err(|_| format!("invalid role `{}` in role map entry `{entry}`", role_raw.trim()))?;
+        let role: Role = role_raw.trim().to_ascii_lowercase().parse().map_err(|_| {
+            format!(
+                "invalid role `{}` in role map entry `{entry}`",
+                role_raw.trim()
+            )
+        })?;
         map.insert(key.to_string(), role);
     }
     Ok(map)
@@ -345,11 +346,7 @@ impl OidcClient {
                 .clone()
                 .unwrap_or(doc.authorization_endpoint),
             token_endpoint: self.config.token_url.clone().unwrap_or(doc.token_endpoint),
-            userinfo_endpoint: self
-                .config
-                .userinfo_url
-                .clone()
-                .or(doc.userinfo_endpoint),
+            userinfo_endpoint: self.config.userinfo_url.clone().or(doc.userinfo_endpoint),
             jwks_uri: self.config.jwks_url.clone().unwrap_or(doc.jwks_uri),
         };
         *self.discovery_cache.write().await = Some(endpoints.clone());
@@ -571,14 +568,13 @@ impl OidcClient {
             .await
             .map_err(|e| ApiError::unauthorized(format!("invalid OIDC token JSON: {e}")))?;
 
-        let mut merged_claims = if let Some(id_token) =
-            token_json.get("id_token").and_then(|v| v.as_str())
-        {
-            self.verify_external_jwt(id_token, Some(expected_nonce))
-                .await?
-        } else {
-            serde_json::json!({})
-        };
+        let mut merged_claims =
+            if let Some(id_token) = token_json.get("id_token").and_then(|v| v.as_str()) {
+                self.verify_external_jwt(id_token, Some(expected_nonce))
+                    .await?
+            } else {
+                serde_json::json!({})
+            };
 
         if let (Some(access_token), Some(userinfo_url)) = (
             token_json.get("access_token").and_then(|v| v.as_str()),
@@ -633,14 +629,14 @@ impl OidcClient {
             iat: now,
             exp,
         };
-        let h = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&header)
-                .map_err(|e| ApiError::internal(format!("failed to encode session header: {e}")))?,
-        );
-        let p = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&claims)
-                .map_err(|e| ApiError::internal(format!("failed to encode session claims: {e}")))?,
-        );
+        let h = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&header).map_err(|e| {
+                ApiError::internal(format!("failed to encode session header: {e}"))
+            })?);
+        let p = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).map_err(|e| {
+                ApiError::internal(format!("failed to encode session claims: {e}"))
+            })?);
         let signing_input = format!("{h}.{p}");
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.session_key);
         let sig = hmac::sign(&key, signing_input.as_bytes());
@@ -840,7 +836,9 @@ enum JwtVerifyError {
 impl JwtVerifyError {
     fn into_api_error(self) -> ApiError {
         match self {
-            Self::UnknownKid => ApiError::unauthorized("JWT signing key id (kid) not found in JWKS"),
+            Self::UnknownKid => {
+                ApiError::unauthorized("JWT signing key id (kid) not found in JWKS")
+            }
             Self::Unauthorized(msg) => ApiError::unauthorized(msg),
         }
     }
@@ -948,9 +946,7 @@ fn verify_jwt_with_jwks_inner(
             return Err(JwtVerifyError::Unauthorized("JWT expired".into()));
         }
     } else {
-        return Err(JwtVerifyError::Unauthorized(
-            "JWT missing exp claim".into(),
-        ));
+        return Err(JwtVerifyError::Unauthorized("JWT missing exp claim".into()));
     }
 
     if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_i64()) {
@@ -968,9 +964,7 @@ fn verify_jwt_with_jwks_inner(
             _ => false,
         };
         if !aud_match {
-            return Err(JwtVerifyError::Unauthorized(
-                "JWT audience mismatch".into(),
-            ));
+            return Err(JwtVerifyError::Unauthorized("JWT audience mismatch".into()));
         }
     }
 
@@ -1064,7 +1058,10 @@ fn encode_rsa_public_key_der(n: &[u8], e: &[u8]) -> Vec<u8> {
             out.push(len as u8);
         } else {
             let mut bytes = len.to_be_bytes();
-            let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+            let first = bytes
+                .iter()
+                .position(|&b| b != 0)
+                .unwrap_or(bytes.len() - 1);
             let tail = &mut bytes[first..];
             out.push(0x80 | tail.len() as u8);
             out.extend_from_slice(tail);
@@ -1126,11 +1123,7 @@ mod tests {
         }
     }
 
-    fn sign_ed25519_jwt(
-        kp: &Ed25519KeyPair,
-        kid: &str,
-        claims: &serde_json::Value,
-    ) -> String {
+    fn sign_ed25519_jwt(kp: &Ed25519KeyPair, kid: &str, claims: &serde_json::Value) -> String {
         let header = serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid });
         let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
         let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());

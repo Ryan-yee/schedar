@@ -13,13 +13,12 @@ use schedar_core::{
     Worker, WorkerStatus,
 };
 use schedar_storage::{
-    AlertStore, AuditLogFilter, BackfillStore, CancelAffectedTask, ClaimedJob,
-    CompleteTaskRequest, CompleteTaskResult, CreateApiKey, CreateJob, CreateNamespace,
-    DispatchedTaskRecord, ExecutionDetail, ExecutionFilter, ExecutionStore, FireScheduleRequest,
-    FireScheduleResult, JobFilter, JobStore, NamespaceStore, NewAuditLog, NewLogChunk,
-    PromotedRetry, ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SecretStore,
-    StorageError, StorageResult, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore,
-    WorkflowStore,
+    AlertStore, AuditLogFilter, BackfillStore, CancelAffectedTask, ClaimedJob, CompleteTaskRequest,
+    CompleteTaskResult, CreateApiKey, CreateJob, CreateNamespace, DispatchedTaskRecord,
+    ExecutionDetail, ExecutionFilter, ExecutionStore, FireScheduleRequest, FireScheduleResult,
+    JobFilter, JobStore, NamespaceStore, NewAuditLog, NewLogChunk, PromotedRetry,
+    ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, SecretStore, StorageError,
+    StorageResult, UpdateJob, UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore, WorkflowStore,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -128,7 +127,6 @@ impl NamespaceStore for MockStorage {
 
 #[async_trait]
 impl JobStore for MockStorage {
-
     async fn create_job(&self, req: CreateJob) -> StorageResult<Job> {
         let now = Utc::now();
         let job = Job {

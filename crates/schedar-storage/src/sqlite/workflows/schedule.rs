@@ -8,7 +8,9 @@ use schedar_core::{
 use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
-use super::evaluator::{evaluate_workflow_dag_tx, finalize_workflow_execution_if_terminal_tx, insert_extra_task_row};
+use super::evaluator::{
+    evaluate_workflow_dag_tx, finalize_workflow_execution_if_terminal_tx, insert_extra_task_row,
+};
 use super::load_active_dag_tx;
 use crate::common::{ms_to_dt, parse_enum, parse_uuid};
 use crate::error::{StorageError, StorageResult};
@@ -253,7 +255,6 @@ async fn update_workflow_after_fire(
     }
     Ok(())
 }
-
 
 pub(in crate::sqlite) async fn claim_due_workflows(
     store: &SqliteStore,
@@ -599,4 +600,3 @@ pub(in crate::sqlite) async fn trigger_workflow_with_kind(
     tx.commit().await?;
     Ok(created)
 }
-

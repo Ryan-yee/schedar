@@ -11,7 +11,9 @@ use crate::common::{
     ms_to_dt, opt_ms_to_dt, parse_enum, parse_json, parse_opt_uuid, parse_string_vec, parse_uuid,
 };
 use crate::error::StorageResult;
-use crate::traits::{AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret};
+use crate::traits::{
+    AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret,
+};
 
 fn row_to_secret_meta(row: &SqliteRow) -> StorageResult<SecretMetadata> {
     Ok(SecretMetadata {

@@ -457,8 +457,7 @@ impl SchedarClient {
             "/api/v1/triggers/webhooks?namespace={}",
             url_encode_minimal(namespace)
         );
-        let env: ListEnvelope<WebhookTrigger> =
-            self.request_json(Method::GET, &path, None).await?;
+        let env: ListEnvelope<WebhookTrigger> = self.request_json(Method::GET, &path, None).await?;
         Ok(env.items)
     }
 
@@ -725,7 +724,9 @@ mod tests {
         );
         assert_eq!(
             build_attempt_logs_path(id, 0, 50, Some("err timeout"), Some("stderr")),
-            format!("/api/v1/attempts/{id}/logs?after_seq=0&limit=50&q=err%20timeout&stream=stderr")
+            format!(
+                "/api/v1/attempts/{id}/logs?after_seq=0&limit=50&q=err%20timeout&stream=stderr"
+            )
         );
     }
 }
