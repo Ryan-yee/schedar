@@ -1,0 +1,139 @@
+{{- if .Values.worker.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "schedar.fullname" . }}-worker
+  labels:
+    {{- include "schedar.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- if not .Values.worker.autoscaling.enabled }}
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "schedar.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "schedar.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ include "schedar.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 45
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: worker
+          image: {{ include "schedar.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - worker
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.worker.logLevel | quote }}
+            - name: SCHEDAR_SERVER
+              {{- if .Values.tls.grpcCertSecret }}
+              value: "https://{{ include "schedar.fullname" . }}-server:{{ .Values.server.service.grpcPort }}"
+              {{- else }}
+              value: "http://{{ include "schedar.fullname" . }}-server:{{ .Values.server.service.grpcPort }}"
+              {{- end }}
+            - name: SCHEDAR_WORKER_KEY
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SCHEDAR_WORKER_GROUP
+              value: {{ .Values.worker.group | quote }}
+            {{- if .Values.worker.tags }}
+            - name: SCHEDAR_WORKER_TAGS
+              value: {{ .Values.worker.tags | quote }}
+            {{- end }}
+            - name: SCHEDAR_MAX_SLOTS
+              value: {{ .Values.worker.maxSlots | quote }}
+            - name: SCHEDAR_WORKER_EXECUTORS
+              value: {{ .Values.worker.executors | quote }}
+            - name: SCHEDAR_SHUTDOWN_GRACE_MS
+              value: {{ .Values.worker.shutdownGraceMs | quote }}
+            {{- if or .Values.auth.existingSecret .Values.auth.workerToken }}
+            - name: SCHEDAR_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "schedar.authSecretName" . }}
+                  key: worker-token
+                  optional: {{ if .Values.auth.existingSecret }}true{{ else }}false{{ end }}
+            {{- end }}
+            {{- if .Values.tls.grpcClientCaSecret }}
+            - name: SCHEDAR_TLS_CA
+              value: /etc/schedar/tls/ca/ca.crt
+            {{- end }}
+            {{- if .Values.tls.workerClientCertSecret }}
+            - name: SCHEDAR_TLS_CERT
+              value: /etc/schedar/tls/client/tls.crt
+            - name: SCHEDAR_TLS_KEY
+              value: /etc/schedar/tls/client/tls.key
+            {{- end }}
+            {{- if .Values.tls.workerTlsDomain }}
+            - name: SCHEDAR_TLS_DOMAIN
+              value: {{ .Values.tls.workerTlsDomain | quote }}
+            {{- end }}
+            {{- with .Values.worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or .Values.tls.grpcClientCaSecret .Values.tls.workerClientCertSecret }}
+          volumeMounts:
+            {{- if .Values.tls.grpcClientCaSecret }}
+            - name: grpc-tls-ca
+              mountPath: /etc/schedar/tls/ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.workerClientCertSecret }}
+            - name: worker-tls-cert
+              mountPath: /etc/schedar/tls/client
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+      {{- if or .Values.tls.grpcClientCaSecret .Values.tls.workerClientCertSecret }}
+      volumes:
+        {{- if .Values.tls.grpcClientCaSecret }}
+        - name: grpc-tls-ca
+          secret:
+            secretName: {{ .Values.tls.grpcClientCaSecret }}
+        {{- end }}
+        {{- if .Values.tls.workerClientCertSecret }}
+        - name: worker-tls-cert
+          secret:
+            secretName: {{ .Values.tls.workerClientCertSecret }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -5,6 +5,7 @@
 *.db-shm
 .env
 /.docs-internal
+/website
 /sdks/java/.gradle
 /sdks/java/build
 /sdks/cpp/build

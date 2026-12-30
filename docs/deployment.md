@@ -121,6 +121,17 @@ docker run --rm schedar:local migrate \
 
 ---
 
+## Production Deployment Manifests
+
+Official manifests and observability assets live under [`../deploy`](../deploy/README.md):
+
+- **Kubernetes Helm Chart**: [`../deploy/helm/schedar`](../deploy/helm/schedar) — `migrate` Job or InitContainer, multi-replica `server` Deployment, `worker` Deployment, Ingress, HPA, PDB, TLS/mTLS mounts, and Prometheus `ServiceMonitor`.
+- **Docker Compose (HA)**: [`../deploy/compose`](../deploy/compose) — PostgreSQL 16, two stateless servers behind Nginx (HTTP/SSE + gRPC HTTP/2), two workers, and an optional `--profile monitoring` stack (Prometheus).
+- **Linux `systemd`**: [`../deploy/systemd`](../deploy/systemd) — hardened unit files and environment templates for `standalone`, `server`, and `worker`.
+- **Benchmark Suite**: [`../benches`](../benches/README.md) — `schedar-bench` for measuring Cron/DST math, storage throughput, DAG expansion/fan-in/`dynamic_map` cascades, and end-to-end gRPC dispatch latency.
+
+---
+
 ## Observability & Health Endpoints
 
 | Endpoint | Purpose |

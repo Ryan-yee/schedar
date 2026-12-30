@@ -1,0 +1,33 @@
+[package]
+name = "schedar-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+schedar-core = { workspace = true }
+schedar-scheduler = { workspace = true }
+schedar-sdk = { workspace = true }
+schedar-storage = { workspace = true }
+schedar-worker = { workspace = true }
+
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+uuid = { workspace = true }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "schedar_bench"
+path = "benches/schedar_bench.rs"
+harness = false

@@ -1,0 +1,30 @@
+[Unit]
+Description=Schedar Standalone Distributed Job Scheduler
+Documentation=https://github.com/Ryan-yee/schedar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=schedar
+Group=schedar
+WorkingDirectory=/var/lib/schedar
+EnvironmentFile=-/etc/schedar/schedar-server.env
+ExecStart=/usr/local/bin/schedar standalone \
+  --database-url sqlite:///var/lib/schedar/schedar.db?mode=rwc \
+  --http-addr 0.0.0.0:8080 \
+  --grpc-addr 0.0.0.0:50051
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/schedar
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
