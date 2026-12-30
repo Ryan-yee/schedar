@@ -3,6 +3,7 @@ import {
   ACTIVE_EXEC_STATUSES,
   formatDateTime,
   formatDuration,
+  formatIntervalSeconds,
   formatRelative,
   normStatus,
   shortId,
@@ -122,6 +123,48 @@ export function OverviewView({
           </div>
         </article>
       </div>
+
+      {stats?.retention ? (
+        <div className="panel panel-bento policy-panel">
+          <div className="policy-grid">
+            <div className="policy-item">
+              <div className="policy-head">
+                <span className="policy-label">History Retention GC</span>
+                <span
+                  className={`policy-badge${stats.retention.gc_enabled ? ' active' : ''}`}
+                >
+                  {stats.retention.gc_enabled
+                    ? `Active · ${stats.retention.retention_days}d`
+                    : 'Disabled · Unlimited'}
+                </span>
+              </div>
+              <div className="policy-sub">
+                {stats.retention.gc_enabled
+                  ? `Sweeps expired executions, alerts, and audit logs every ${formatIntervalSeconds(stats.retention.gc_interval_secs)}`
+                  : 'Set --retention-days to enable automatic history pruning'}
+              </div>
+            </div>
+
+            <div className="policy-item">
+              <div className="policy-head">
+                <span className="policy-label">Cold Log Archiving</span>
+                <span
+                  className={`policy-badge${stats.retention.log_archive_enabled ? ' active' : ''}`}
+                >
+                  {stats.retention.log_archive_enabled
+                    ? `Active · ${(stats.retention.log_archive_backend || 'archive').toUpperCase()}`
+                    : 'Disabled'}
+                </span>
+              </div>
+              <div className="policy-sub">
+                {stats.retention.log_archive_enabled
+                  ? `Archives completed attempt logs after ${formatIntervalSeconds(stats.retention.log_archive_after_secs)}`
+                  : 'Task logs remain in the primary database'}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <div className="panel panel-bento">
         <div className="panel-header">

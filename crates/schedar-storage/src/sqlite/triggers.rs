@@ -14,7 +14,10 @@ use super::workflows::{insert_workflow_execution_and_tasks, load_active_dag_tx};
 use super::{map_sqlite_conflict, SqliteStore};
 use crate::common::{ms_to_dt, parse_enum, parse_uuid};
 use crate::error::{StorageError, StorageResult};
-use crate::traits::{CreateWebhookTrigger, CreateWorkflowTrigger, WebhookTriggerRecord};
+use crate::traits::{
+    CreateWebhookTrigger, CreateWorkflowTrigger, UpdateWebhookTrigger, UpdateWorkflowTrigger,
+    WebhookTriggerRecord,
+};
 
 fn row_to_webhook_trigger(row: &SqliteRow) -> StorageResult<WebhookTriggerRecord> {
     let target_kind: String = row.try_get("target_kind")?;
@@ -111,6 +114,92 @@ pub(super) async fn create_webhook_trigger(
     Ok(row_to_webhook_trigger(&row)?.trigger)
 }
 
+pub(super) async fn get_webhook_trigger(
+    store: &SqliteStore,
+    trigger_id: Uuid,
+) -> StorageResult<Option<WebhookTrigger>> {
+    let row = sqlx::query("SELECT * FROM webhook_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_optional(store.read_pool())
+        .await?;
+    row.as_ref()
+        .map(|r| Ok(row_to_webhook_trigger(r)?.trigger))
+        .transpose()
+}
+
+pub(super) async fn update_webhook_trigger(
+    store: &SqliteStore,
+    trigger_id: Uuid,
+    req: UpdateWebhookTrigger,
+) -> StorageResult<WebhookTrigger> {
+    let mut tx = store.begin_immediate().await?;
+    let row = sqlx::query("SELECT * FROM webhook_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "webhook_trigger",
+            id: trigger_id.to_string(),
+        })?;
+    let mut existing = row_to_webhook_trigger(&row)?;
+
+    if let Some(name) = req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "webhook trigger name cannot be empty".into(),
+            ));
+        }
+        existing.trigger.name = trimmed.to_string();
+    }
+    if let Some(target_kind) = req.target_kind {
+        existing.trigger.target_kind = target_kind;
+    }
+    if let Some(target_id) = req.target_id {
+        existing.trigger.target_id = target_id;
+    }
+    if let Some(secret_opt) = req.signing_secret {
+        existing.signing_secret = secret_opt.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+    }
+    if let Some(enabled) = req.enabled {
+        existing.trigger.enabled = enabled;
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    // Never touch token_prefix or token_hash so existing webhook invoke URLs stay valid.
+    sqlx::query(
+        r#"
+        UPDATE webhook_triggers
+        SET name = ?, target_kind = ?, target_id = ?, signing_secret = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(&existing.trigger.name)
+    .bind(existing.trigger.target_kind.as_str())
+    .bind(existing.trigger.target_id.to_string())
+    .bind(&existing.signing_secret)
+    .bind(if existing.trigger.enabled { 1_i64 } else { 0_i64 })
+    .bind(now_ms)
+    .bind(trigger_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| map_sqlite_conflict(e, "webhook trigger name conflict"))?;
+
+    let updated_row = sqlx::query("SELECT * FROM webhook_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row_to_webhook_trigger(&updated_row)?.trigger)
+}
+
 pub(super) async fn list_webhook_triggers(
     store: &SqliteStore,
     namespace_id: Option<Uuid>,
@@ -190,6 +279,86 @@ pub(super) async fn create_workflow_trigger(
         .fetch_one(store.write_pool())
         .await?;
     row_to_workflow_trigger(&row)
+}
+
+pub(super) async fn get_workflow_trigger(
+    store: &SqliteStore,
+    trigger_id: Uuid,
+) -> StorageResult<Option<WorkflowTrigger>> {
+    let row = sqlx::query("SELECT * FROM workflow_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_optional(store.read_pool())
+        .await?;
+    row.as_ref().map(row_to_workflow_trigger).transpose()
+}
+
+pub(super) async fn update_workflow_trigger(
+    store: &SqliteStore,
+    trigger_id: Uuid,
+    req: UpdateWorkflowTrigger,
+) -> StorageResult<WorkflowTrigger> {
+    let mut tx = store.begin_immediate().await?;
+    let row = sqlx::query("SELECT * FROM workflow_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "workflow_trigger",
+            id: trigger_id.to_string(),
+        })?;
+    let mut existing = row_to_workflow_trigger(&row)?;
+
+    if let Some(name) = req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidArgument(
+                "workflow trigger name cannot be empty".into(),
+            ));
+        }
+        existing.name = trimmed.to_string();
+    }
+    if let Some(source_kind) = req.source_kind {
+        existing.source_kind = source_kind;
+    }
+    if let Some(source_id) = req.source_id {
+        existing.source_id = source_id;
+    }
+    if let Some(on_status) = req.on_status {
+        existing.on_status = on_status;
+    }
+    if let Some(target_workflow_id) = req.target_workflow_id {
+        existing.target_workflow_id = target_workflow_id;
+    }
+    if let Some(enabled) = req.enabled {
+        existing.enabled = enabled;
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    sqlx::query(
+        r#"
+        UPDATE workflow_triggers
+        SET name = ?, source_kind = ?, source_id = ?, on_status = ?, target_workflow_id = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(&existing.name)
+    .bind(existing.source_kind.as_str())
+    .bind(existing.source_id.to_string())
+    .bind(existing.on_status.as_str())
+    .bind(existing.target_workflow_id.to_string())
+    .bind(if existing.enabled { 1_i64 } else { 0_i64 })
+    .bind(now_ms)
+    .bind(trigger_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| map_sqlite_conflict(e, "workflow trigger name conflict"))?;
+
+    let updated_row = sqlx::query("SELECT * FROM workflow_triggers WHERE id = ?")
+        .bind(trigger_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    row_to_workflow_trigger(&updated_row)
 }
 
 pub(super) async fn list_workflow_triggers(

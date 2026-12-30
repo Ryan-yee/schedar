@@ -526,6 +526,26 @@ pub struct SecretRecord {
     pub data_nonce: Vec<u8>,
 }
 
+/// Normalizes a list of namespace scopes into a sorted, deduplicated list.
+/// Empty input or presence of `"*"` yields an empty `Vec` representing global (all namespaces).
+pub fn normalize_namespace_scopes(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" {
+            return Vec::new();
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Control-plane API key metadata (raw token and SHA-256 hash are never returned).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApiKey {
@@ -533,6 +553,9 @@ pub struct ApiKey {
     pub name: String,
     pub key_prefix: String,
     pub role: Role,
+    /// Empty means global access to all namespaces; non-empty restricts access to listed names.
+    #[serde(default)]
+    pub namespaces: Vec<String>,
     pub enabled: bool,
     pub created_by: String,
     pub last_used_at: Option<DateTime<Utc>>,

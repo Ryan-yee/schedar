@@ -7,12 +7,14 @@ use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use schedar_core::{
     new_id, prepare_alert_request, redact_alert_channel_config, AlertChannel, AlertDelivery,
-    AlertEventKind, AlertEventPayload, DEFAULT_NAMESPACE,
+    AlertEventKind, AlertEventPayload, Role,
 };
 use schedar_storage::{AlertDeliveryFilter, CreateAlertChannel, UpdateAlertChannel};
 use uuid::Uuid;
 
-use super::namespaces::resolve_namespace_for_write;
+use super::namespaces::{
+    resolve_namespace_for_list, resolve_namespace_for_write, NamespaceListScope,
+};
 use crate::auth::{record_audit, RequireAdmin, RequireOperator, RequireViewer};
 use crate::dto::{
     AlertChannelListResponse, AlertDeliveryListResponse, AlertDeliveryQuery,
@@ -53,28 +55,25 @@ fn validate_channel_config(config: &serde_json::Value) -> ApiResult<()> {
 )]
 pub async fn list_alert_channels(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<NamespaceQuery>,
 ) -> ApiResult<Json<ListResponse<AlertChannel>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => state.storage.list_alert_channels(Some(ns_id)).await?,
+        NamespaceListScope::All => state.storage.list_alert_channels(None).await?,
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_alert_channels(None)
+            .await?
+            .into_iter()
+            .filter(|ch| ids.contains(&ch.namespace_id))
+            .collect(),
     };
-
-    let items = state
-        .storage
-        .list_alert_channels(namespace_id)
-        .await?
-        .into_iter()
-        .map(redact_channel)
-        .collect();
-    Ok(Json(ListResponse::new(items)))
+    Ok(Json(ListResponse::new(
+        items.into_iter().map(redact_channel).collect(),
+    )))
 }
 
 #[utoipa::path(
@@ -103,7 +102,7 @@ pub async fn create_alert_channel(
     }
     validate_channel_config(&req.config_json)?;
 
-    let ns = resolve_namespace_for_write(&state, &req.namespace).await?;
+    let ns = resolve_namespace_for_write(&state, &principal, &req.namespace).await?;
     let channel = state
         .storage
         .create_alert_channel(CreateAlertChannel {
@@ -150,6 +149,9 @@ pub async fn update_alert_channel(
         .get_alert_channel(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("alert channel `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
 
     if let Some(ref events) = req.events {
         if events.is_empty() {
@@ -225,6 +227,14 @@ pub async fn delete_alert_channel(
     RequireAdmin(principal): RequireAdmin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    let existing = state
+        .storage
+        .get_alert_channel(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("alert channel `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Admin)
+        .await?;
     let deleted = state.storage.delete_alert_channel(id).await?;
     if !deleted {
         return Err(ApiError::not_found(format!(
@@ -234,7 +244,7 @@ pub async fn delete_alert_channel(
     record_audit(
         &state,
         &principal,
-        None,
+        Some(existing.namespace_id),
         "alert_channel.delete",
         "alert_channel",
         Some(id.to_string()),
@@ -261,6 +271,9 @@ pub async fn test_alert_channel(
         .get_alert_channel(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("alert channel `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, channel.namespace_id, Role::Operator)
+        .await?;
 
     let sample = AlertEventPayload {
         event: channel
@@ -348,29 +361,49 @@ pub async fn test_alert_channel(
 )]
 pub async fn list_alert_deliveries(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<AlertDeliveryQuery>,
 ) -> ApiResult<Json<ListResponse<AlertDelivery>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_alert_deliveries(AlertDeliveryFilter {
+                    namespace_id: Some(ns_id),
+                    channel_id: query.channel_id,
+                    status: query.status,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::All => {
+            state
+                .storage
+                .list_alert_deliveries(AlertDeliveryFilter {
+                    namespace_id: None,
+                    channel_id: query.channel_id,
+                    status: query.status,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_alert_deliveries(AlertDeliveryFilter {
+                namespace_id: None,
+                channel_id: query.channel_id,
+                status: query.status,
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?
+            .into_iter()
+            .filter(|d| ids.contains(&d.namespace_id))
+            .collect(),
     };
-
-    let items = state
-        .storage
-        .list_alert_deliveries(AlertDeliveryFilter {
-            namespace_id,
-            channel_id: query.channel_id,
-            status: query.status,
-            limit: query.limit,
-            offset: query.offset,
-        })
-        .await?;
     Ok(Json(ListResponse::new(items)))
 }

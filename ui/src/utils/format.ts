@@ -63,6 +63,20 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function formatIntervalSeconds(secs: number | null | undefined): string {
+  const s = Math.max(0, Math.floor(Number(secs || 0)));
+  if (s === 0) return '0s';
+  if (s % 86400 === 0) return `${s / 86400}d`;
+  if (s % 3600 === 0) return `${s / 3600}h`;
+  if (s < 60) return `${s}s`;
+  const min = Math.floor(s / 60);
+  const rem = s % 60;
+  if (min < 60) return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
 export function shortId(id: string | null | undefined): string {
   if (!id) return '—';
   return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;

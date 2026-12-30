@@ -9,13 +9,14 @@ use schedar_core::{
     WorkflowTriggerStatus,
 };
 use schedar_storage::{
-    AlertDeliveryFilter, AuditLogFilter, BackfillFilter, CompleteAlertDeliveryRequest,
-    CompleteTaskRequest, CreateAlertChannel, CreateApiKey, CreateBackfill, CreateJob,
-    CreateNamespace, CreateWorkflow, CreateWorkflowTrigger, FireScheduleRequest,
-    FireScheduleResult, FireWorkflowScheduleRequest, JobFilter, NewAuditLog, NewLogChunk,
-    RegisterWorkerRequest, RerunExecutionRequest, RevokeReason, SpawnSubtasksRequest, SqliteStore,
-    Storage, StorageBackend, StorageError, SubtaskSpecInput, TriggerWorkflowRequest, UpdateJob,
-    UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret,
+    AlertDeliveryFilter, AlertStore, AuditLogFilter, BackfillFilter, BackfillStore,
+    CompleteAlertDeliveryRequest, CompleteTaskRequest, CreateAlertChannel, CreateApiKey,
+    CreateBackfill, CreateJob, CreateNamespace, CreateWorkflow, CreateWorkflowTrigger,
+    ExecutionStore, FireScheduleRequest, FireScheduleResult, FireWorkflowScheduleRequest,
+    JobFilter, JobStore, NamespaceStore, NewAuditLog, NewLogChunk, RegisterWorkerRequest,
+    RerunExecutionRequest, RevokeReason, SecretStore, SpawnSubtasksRequest, SqliteStore,
+    StorageBackend, StorageError, SubtaskSpecInput, TriggerWorkflowRequest, UpdateJob,
+    UpdateWorkflow, UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore, WorkflowStore,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1255,6 +1256,7 @@ async fn secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix,
             key_hash: hash.clone(),
             role: Role::Operator,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: None,
         })
@@ -1272,6 +1274,7 @@ async fn secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix2,
             key_hash: hash2.clone(),
             role: Role::Viewer,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: Some(Utc::now() - Duration::seconds(10)),
         })
@@ -2804,4 +2807,309 @@ async fn sdk_handler_capability_routing() {
         claimed_b[0].task_instance.executor_config["handler"],
         "reports.daily"
     );
+}
+
+#[tokio::test]
+async fn api_key_namespace_scopes_and_secret_key_rotation_storage() {
+    let store = SqliteStore::connect("sqlite::memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let ns = store.ensure_default_namespace().await.unwrap();
+
+    // Scoped API key persists normalized sorted namespace list.
+    let (_tok, prefix, hash) = generate_api_key().unwrap();
+    let key = store
+        .create_api_key(CreateApiKey {
+            name: "team-a-op".to_string(),
+            key_prefix: prefix,
+            key_hash: hash.clone(),
+            role: Role::Operator,
+            namespaces: vec!["team-b".into(), "team-a".into(), "team-a".into()],
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(key.namespaces, vec!["team-a", "team-b"]);
+    let authed = store.authenticate_api_key(&hash).await.unwrap().unwrap();
+    assert_eq!(authed.namespaces, vec!["team-a", "team-b"]);
+
+    // Wildcard normalizes to empty (global).
+    let (_tok2, prefix2, hash2) = generate_api_key().unwrap();
+    let global_key = store
+        .create_api_key(CreateApiKey {
+            name: "global-key".to_string(),
+            key_prefix: prefix2,
+            key_hash: hash2,
+            role: Role::Admin,
+            namespaces: vec!["team-a".into(), "*".into()],
+            created_by: "bootstrap-admin".to_string(),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(global_key.namespaces.is_empty());
+
+    // Secret key rotation cursor listing & optimistic-concurrency guard.
+    let k1 = MasterKey::generate().unwrap();
+    let k2 = MasterKey::generate().unwrap();
+    let aad1 = secret_aad(ns.id, "S1");
+    let enc1 = encrypt_secret(&k1, 1, &aad1, b"val-1").unwrap();
+    let s1 = store
+        .upsert_secret(UpsertSecret {
+            namespace_id: ns.id,
+            name: "S1".into(),
+            description: String::new(),
+            key_version: enc1.key_version,
+            encrypted_dek: enc1.encrypted_dek,
+            dek_nonce: enc1.dek_nonce,
+            ciphertext: enc1.ciphertext,
+            data_nonce: enc1.data_nonce,
+        })
+        .await
+        .unwrap();
+
+    let pending = store.list_secrets_for_rotation(2, None, 10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].metadata.id, s1.id);
+    assert!(store
+        .list_secrets_for_rotation(2, Some(s1.id), 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let new_enc = encrypt_secret(&k2, 2, &aad1, b"val-1").unwrap();
+    // Stale expected_key_version must not update.
+    assert!(!store
+        .rotate_secret_ciphertext(schedar_storage::RotateSecretCiphertext {
+            secret_id: s1.id,
+            expected_key_version: 99,
+            new_key_version: 2,
+            encrypted_dek: new_enc.encrypted_dek.clone(),
+            dek_nonce: new_enc.dek_nonce.clone(),
+            ciphertext: new_enc.ciphertext.clone(),
+            data_nonce: new_enc.data_nonce.clone(),
+        })
+        .await
+        .unwrap());
+    // Matching expected_key_version succeeds.
+    assert!(store
+        .rotate_secret_ciphertext(schedar_storage::RotateSecretCiphertext {
+            secret_id: s1.id,
+            expected_key_version: 1,
+            new_key_version: 2,
+            encrypted_dek: new_enc.encrypted_dek,
+            dek_nonce: new_enc.dek_nonce,
+            ciphertext: new_enc.ciphertext,
+            data_nonce: new_enc.data_nonce,
+        })
+        .await
+        .unwrap());
+    assert!(store
+        .list_secrets_for_rotation(2, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn update_webhook_trigger_preserves_token_and_hash() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job_a = store
+        .create_job(sample_job(ns.id, "wh-job-a"))
+        .await
+        .unwrap();
+    let job_b = store
+        .create_job(sample_job(ns.id, "wh-job-b"))
+        .await
+        .unwrap();
+
+    let created = store
+        .create_webhook_trigger(schedar_storage::CreateWebhookTrigger {
+            namespace_id: ns.id,
+            name: "deploy-hook".into(),
+            target_kind: TargetKind::Job,
+            target_id: job_a.id,
+            token_prefix: "swh_abc1".into(),
+            token_hash: "hash-deploy-hook-1".into(),
+            signing_secret: Some("orig-secret".into()),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    // Updating target and preserving secret keeps token_prefix/token_hash intact.
+    let updated = store
+        .update_webhook_trigger(
+            created.id,
+            schedar_storage::UpdateWebhookTrigger {
+                target_id: Some(job_b.id),
+                signing_secret: None,
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.target_id, job_b.id);
+    assert_eq!(updated.token_prefix, "swh_abc1");
+    assert!(updated.has_signing_secret);
+
+    let looked_up = store
+        .lookup_webhook_trigger_by_hash("hash-deploy-hook-1")
+        .await
+        .unwrap()
+        .expect("token hash lookup must still succeed after update");
+    assert_eq!(looked_up.trigger.target_id, job_b.id);
+    assert_eq!(looked_up.signing_secret.as_deref(), Some("orig-secret"));
+
+    // Updating signing_secret rotates secret; clearing sets None.
+    let rotated = store
+        .update_webhook_trigger(
+            created.id,
+            schedar_storage::UpdateWebhookTrigger {
+                signing_secret: Some(Some("new-secret".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rotated.has_signing_secret);
+    let rec = store
+        .lookup_webhook_trigger_by_hash("hash-deploy-hook-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.signing_secret.as_deref(), Some("new-secret"));
+
+    let cleared = store
+        .update_webhook_trigger(
+            created.id,
+            schedar_storage::UpdateWebhookTrigger {
+                signing_secret: Some(None),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cleared.has_signing_secret);
+    assert!(!cleared.enabled);
+    assert!(store
+        .lookup_webhook_trigger_by_hash("hash-deploy-hook-1")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn update_workflow_trigger_in_place_and_conflict() {
+    let store = setup_memory_store().await;
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job_a = store
+        .create_job(sample_job(ns.id, "wt-job-a"))
+        .await
+        .unwrap();
+    let job_b = store
+        .create_job(sample_job(ns.id, "wt-job-b"))
+        .await
+        .unwrap();
+    let wf_detail = store
+        .create_workflow(schedar_storage::CreateWorkflow {
+            namespace_id: ns.id,
+            name: "wt-target-wf".into(),
+            description: "".into(),
+            enabled: true,
+            schedule_kind: ScheduleKind::None,
+            cron_expr: None,
+            timezone: "UTC".into(),
+            run_at: None,
+            next_fire_at: None,
+            misfire_policy: MisfirePolicy::FireOnce,
+            misfire_grace_ms: 60_000,
+            max_misfire_catchup: 100,
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            dag: schedar_core::DagDefinition {
+                schema_version: 1,
+                nodes: vec![schedar_core::DagNode {
+                    key: "step1".into(),
+                    label: None,
+                    executor_type: ExecutorType::Shell,
+                    executor_config: serde_json::json!({"cmd": "echo ok"}),
+                    params_json: serde_json::json!({}),
+                    secret_refs: vec![],
+                    mode: schedar_core::DagNodeMode::Normal,
+                    shard_total: 1,
+                    map_config: None,
+                    target_group: "default".into(),
+                    target_tags: vec![],
+                    priority: 0,
+                    timeout_ms: 30_000,
+                    max_attempts: 1,
+                    retry_backoff_ms: 1000,
+                    retry_backoff_factor: 2.0,
+                    retry_max_backoff_ms: 10_000,
+                }],
+                edges: vec![],
+                ui: None,
+            },
+            created_by: "test".into(),
+        })
+        .await
+        .unwrap();
+
+    let t1 = store
+        .create_workflow_trigger(schedar_storage::CreateWorkflowTrigger {
+            namespace_id: ns.id,
+            name: "chain-1".into(),
+            source_kind: TargetKind::Job,
+            source_id: job_a.id,
+            on_status: schedar_core::WorkflowTriggerStatus::Succeeded,
+            target_workflow_id: wf_detail.workflow.id,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let t2 = store
+        .create_workflow_trigger(schedar_storage::CreateWorkflowTrigger {
+            namespace_id: ns.id,
+            name: "chain-2".into(),
+            source_kind: TargetKind::Job,
+            source_id: job_a.id,
+            on_status: schedar_core::WorkflowTriggerStatus::Failed,
+            target_workflow_id: wf_detail.workflow.id,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let updated = store
+        .update_workflow_trigger(
+            t1.id,
+            schedar_storage::UpdateWorkflowTrigger {
+                source_id: Some(job_b.id),
+                on_status: Some(schedar_core::WorkflowTriggerStatus::Any),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.source_id, job_b.id);
+    assert_eq!(updated.on_status, schedar_core::WorkflowTriggerStatus::Any);
+    assert!(!updated.enabled);
+
+    // Renaming to an existing name returns Conflict.
+    let err = store
+        .update_workflow_trigger(
+            t2.id,
+            schedar_storage::UpdateWorkflowTrigger {
+                name: Some("chain-1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::Conflict(_)));
 }

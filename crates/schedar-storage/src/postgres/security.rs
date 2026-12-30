@@ -8,7 +8,9 @@ use uuid::Uuid;
 use super::{map_pg_conflict, PostgresStore};
 use crate::common::parse_enum;
 use crate::error::StorageResult;
-use crate::traits::{AuditLogFilter, CreateApiKey, NewAuditLog, UpsertSecret};
+use crate::traits::{
+    AuditLogFilter, CreateApiKey, NewAuditLog, RotateSecretCiphertext, UpsertSecret,
+};
 
 fn row_to_secret_meta(row: &PgRow) -> StorageResult<SecretMetadata> {
     Ok(SecretMetadata {
@@ -38,6 +40,7 @@ fn row_to_api_key(row: &PgRow) -> StorageResult<ApiKey> {
         name: row.try_get("name")?,
         key_prefix: row.try_get("key_prefix")?,
         role: parse_enum("api_keys.role", row.try_get("role")?)?,
+        namespaces: row.try_get("namespaces")?,
         enabled: row.try_get("enabled")?,
         created_by: row.try_get("created_by")?,
         last_used_at: row.try_get("last_used_at")?,
@@ -150,15 +153,68 @@ pub(super) async fn get_secrets_by_names(
     rows.iter().map(row_to_secret_record).collect()
 }
 
+pub(super) async fn list_secrets_for_rotation(
+    store: &PostgresStore,
+    target_version: i32,
+    after_id: Option<Uuid>,
+    limit: i64,
+) -> StorageResult<Vec<SecretRecord>> {
+    let limit = limit.clamp(1, 500);
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM secrets
+        WHERE key_version <> $1
+          AND ($2::uuid IS NULL OR id > $2)
+        ORDER BY id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(target_version)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(store.pool())
+    .await?;
+    rows.iter().map(row_to_secret_record).collect()
+}
+
+pub(super) async fn rotate_secret_ciphertext(
+    store: &PostgresStore,
+    req: RotateSecretCiphertext,
+) -> StorageResult<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE secrets
+        SET key_version = $1,
+            encrypted_dek = $2,
+            dek_nonce = $3,
+            ciphertext = $4,
+            data_nonce = $5,
+            updated_at = NOW()
+        WHERE id = $6 AND key_version = $7
+        "#,
+    )
+    .bind(req.new_key_version)
+    .bind(&req.encrypted_dek)
+    .bind(&req.dek_nonce)
+    .bind(&req.ciphertext)
+    .bind(&req.data_nonce)
+    .bind(req.secret_id)
+    .bind(req.expected_key_version)
+    .execute(store.pool())
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub(super) async fn create_api_key(
     store: &PostgresStore,
     req: CreateApiKey,
 ) -> StorageResult<ApiKey> {
     let id = Uuid::now_v7();
+    let normalized_ns = schedar_core::normalize_namespace_scopes(&req.namespaces);
     let row = sqlx::query(
         r#"
-        INSERT INTO api_keys (id, name, key_prefix, key_hash, role, enabled, created_by, expires_at)
-        VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)
+        INSERT INTO api_keys (id, name, key_prefix, key_hash, role, namespaces, enabled, created_by, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
         RETURNING *
         "#,
     )
@@ -167,6 +223,7 @@ pub(super) async fn create_api_key(
     .bind(&req.key_prefix)
     .bind(&req.key_hash)
     .bind(req.role.as_str())
+    .bind(&normalized_ns)
     .bind(&req.created_by)
     .bind(req.expires_at)
     .fetch_one(store.pool())

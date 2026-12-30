@@ -5,6 +5,7 @@ pub mod constants;
 pub mod crypto;
 pub mod dag;
 pub mod error;
+pub mod manifest;
 pub mod models;
 pub mod retry;
 pub mod schedule;
@@ -18,7 +19,7 @@ pub use constants::*;
 pub use crypto::{
     constant_time_eq, decrypt_secret, encrypt_secret, generate_api_key, generate_webhook_token,
     hash_token, secret_aad, sign_hmac_sha256_hex, verify_hmac_sha256_hex, EnvelopeCiphertext,
-    MasterKey,
+    MasterKey, MasterKeyRing,
 };
 pub use dag::{
     compute_rerun_nodes, dag_checksum, evaluate_edge_condition, render_template_value,
@@ -29,6 +30,13 @@ pub use dag::{
     DEFAULT_DYNAMIC_MAP_CONCURRENCY, MAX_DYNAMIC_MAP_ITEMS,
 };
 pub use error::CoreError;
+pub use manifest::{
+    diff_resource, parse_manifests, serialize_manifests, strip_json_nulls, substitute_env_vars,
+    AlertChannelSpec, FieldChange, JobSpec, ManifestFormat, ManifestResource, NamespaceSpec,
+    PlanAction, PlanEntry, PlanSummary, ReconcilePlan, ResourceKey, ResourceKind, ResourceMetadata,
+    TargetRef, WebhookTriggerSpec, WorkflowSpec, WorkflowTriggerSpec, MANIFEST_API_VERSION,
+    REDACTED_SECRET_PLACEHOLDER,
+};
 pub use models::*;
 pub use retry::{compute_retry_backoff_ms, compute_retry_ready_at};
 pub use schedule::{

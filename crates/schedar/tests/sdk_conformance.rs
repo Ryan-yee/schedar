@@ -17,7 +17,7 @@ use base64::Engine;
 use futures::stream::Stream;
 use reqwest::Client;
 use schedar_api::{build_router, AppState, SchedulerBridge};
-use schedar_core::{MasterKey, TaskAttemptStatus, TaskLogChunk};
+use schedar_core::{MasterKey, MasterKeyRing, TaskAttemptStatus, TaskLogChunk};
 use schedar_scheduler::{SchedulerConfig, SchedulerHandle, SchedulerService};
 use schedar_sdk::{HandlerError, SubtaskSpec, WorkerBuilder};
 use schedar_storage::CancelAffectedTask;
@@ -119,7 +119,9 @@ impl ServerHarness {
         let http_addr = http_listener.local_addr().expect("http local_addr");
         let grpc_addr = grpc_listener.local_addr().expect("grpc local_addr");
 
-        let master_key = Arc::new(MasterKey::generate().expect("generate master key"));
+        let master_key = Arc::new(MasterKeyRing::from_master_key(
+            MasterKey::generate().expect("generate master key"),
+        ));
         let sched_cfg = SchedulerConfig {
             scheduler_id: "conformance-scheduler".to_string(),
             advertise_addr: grpc_addr.to_string(),

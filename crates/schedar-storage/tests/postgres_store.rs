@@ -15,11 +15,12 @@ use schedar_core::{
     WorkflowTriggerStatus,
 };
 use schedar_storage::{
-    AuditLogFilter, CancelNotifyReason, CompleteTaskRequest, CreateApiKey, CreateBackfill,
-    CreateJob, CreateNamespace, CreateWorkflow, CreateWorkflowTrigger, FireScheduleRequest,
-    FireScheduleResult, JobFilter, NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest,
-    RerunExecutionRequest, RevokeReason, Storage, StorageEvent, TriggerWorkflowRequest, UpdateJob,
-    UpsertSchedulerNodeRequest, UpsertSecret,
+    AuditLogFilter, BackfillStore, CancelNotifyReason, CompleteTaskRequest, CreateApiKey,
+    CreateBackfill, CreateJob, CreateNamespace, CreateWorkflow, CreateWorkflowTrigger,
+    ExecutionStore, FireScheduleRequest, FireScheduleResult, JobFilter, JobStore, NamespaceStore,
+    NewAuditLog, NewLogChunk, PostgresStore, RegisterWorkerRequest, RerunExecutionRequest,
+    RevokeReason, SecretStore, StorageEvent, TriggerWorkflowRequest, UpdateJob,
+    UpsertSchedulerNodeRequest, UpsertSecret, WorkerStore, WorkflowStore,
 };
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -726,6 +727,7 @@ async fn pg_secrets_api_keys_and_audit_logs_lifecycle() {
             key_prefix: prefix,
             key_hash: hash.clone(),
             role: Role::Operator,
+            namespaces: vec![],
             created_by: "bootstrap-admin".to_string(),
             expires_at: None,
         })
@@ -1131,4 +1133,142 @@ async fn pg_v03_s2_rerun_backfill_progress_triggers_and_gc() {
             .parent_execution_id,
         None
     );
+}
+
+#[tokio::test]
+async fn pg_log_append_and_attempt_done_emit_notify_events() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+    let store = setup_postgres_store(&url).await;
+    let mut rx = store.subscribe_events().await.unwrap().unwrap();
+
+    let ns = store.ensure_default_namespace().await.unwrap();
+    let job = store
+        .create_job(sample_job(ns.id, "pg-sse-notify"))
+        .await
+        .unwrap();
+    let (w, _) = store
+        .upsert_worker_register(sample_worker("w-pg-sse", "default", vec!["linux".into()]))
+        .await
+        .unwrap();
+    store
+        .trigger_job_manual(job.id, json!({}), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_ready_tasks_for_worker(
+            w.id,
+            "sched-pg-1",
+            "default",
+            &[ExecutorType::Shell],
+            &["linux".into()],
+            1,
+            30,
+        )
+        .await
+        .unwrap();
+    let ti_id = claimed[0].task_instance.id;
+    let attempt_id = claimed[0].attempt.id;
+
+    // Small batch should arrive inline.
+    store
+        .append_log_chunks(
+            attempt_id,
+            &[NewLogChunk {
+                seq: 1,
+                stream: LogStream::Stdout,
+                data: b"hello cross-node\n".to_vec(),
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let mut saw_inline = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(StdDuration::from_secs(2), rx.recv()).await {
+        if let StorageEvent::LogAppended {
+            attempt_id: got,
+            min_seq,
+            max_seq,
+            chunks,
+        } = ev
+        {
+            assert_eq!(got, attempt_id);
+            assert_eq!(min_seq, 1);
+            assert_eq!(max_seq, 1);
+            let items = chunks.expect("small batch should be inline");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].data, b"hello cross-node\n".to_vec());
+            saw_inline = true;
+            break;
+        }
+    }
+    assert!(saw_inline, "expected inline LogAppended event");
+
+    // Large batch (>8KB) should fall back to pointer-only notification.
+    store
+        .append_log_chunks(
+            attempt_id,
+            &[NewLogChunk {
+                seq: 2,
+                stream: LogStream::Stdout,
+                data: vec![b'z'; 9_000],
+                ts: Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let mut saw_pointer = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(StdDuration::from_secs(2), rx.recv()).await {
+        if let StorageEvent::LogAppended {
+            attempt_id: got,
+            min_seq,
+            max_seq,
+            chunks,
+        } = ev
+        {
+            assert_eq!(got, attempt_id);
+            assert_eq!(min_seq, 2);
+            assert_eq!(max_seq, 2);
+            assert!(chunks.is_none(), "large batch must be pointer-only");
+            saw_pointer = true;
+            break;
+        }
+    }
+    assert!(saw_pointer, "expected pointer-only LogAppended event");
+
+    // Completion should emit AttemptDone.
+    store
+        .complete_task_attempt(CompleteTaskRequest {
+            task_instance_id: ti_id,
+            attempt_id,
+            status: TaskAttemptStatus::Succeeded,
+            exit_code: Some(0),
+            error_code: None,
+            error_message: None,
+            output_json: None,
+            metrics_json: None,
+            finished_at: Utc::now(),
+            retry_ready_at: None,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_done = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(StdDuration::from_secs(2), rx.recv()).await {
+        if let StorageEvent::AttemptDone {
+            attempt_id: got,
+            status,
+        } = ev
+        {
+            assert_eq!(got, attempt_id);
+            assert_eq!(status, TaskAttemptStatus::Succeeded);
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done, "expected AttemptDone event");
 }

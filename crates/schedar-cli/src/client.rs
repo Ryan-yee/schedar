@@ -5,8 +5,8 @@ use std::io::Write;
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method, StatusCode};
 use schedar_core::{
-    AlertChannel, AlertDelivery, Backfill, Execution, Job, SecretMetadata, TaskAttempt,
-    TaskInstance, Worker, Workflow, WorkflowVersion,
+    AlertChannel, AlertDelivery, Backfill, Execution, Job, Namespace, SecretMetadata, TaskAttempt,
+    TaskInstance, WebhookTrigger, Worker, Workflow, WorkflowTrigger, WorkflowVersion,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,46 @@ pub struct TestAlertResultDto {
 pub struct WorkflowDetailDto {
     pub workflow: Workflow,
     pub active_version: WorkflowVersion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWebhookTriggerDto {
+    pub trigger: WebhookTrigger,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthMeDto {
+    pub actor: String,
+    pub role: String,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub is_global: bool,
+    pub auth_enabled: bool,
+    pub secrets_enabled: bool,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfigDto {
+    pub enabled: bool,
+    pub provider_name: Option<String>,
+    pub issuer: Option<String>,
+    pub login_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcExchangeDto {
+    pub token: String,
+    pub actor: String,
+    pub role: String,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -146,10 +186,54 @@ impl SchedarClient {
         Ok(())
     }
 
+    pub async fn auth_me(&self) -> Result<AuthMeDto> {
+        self.request_json(Method::GET, "/api/v1/auth/me", None)
+            .await
+    }
+
+    pub async fn oidc_config(&self) -> Result<OidcConfigDto> {
+        self.request_json(Method::GET, "/api/v1/auth/oidc/config", None)
+            .await
+    }
+
+    pub async fn oidc_exchange(&self, id_token: &str) -> Result<OidcExchangeDto> {
+        let body = serde_json::json!({ "id_token": id_token });
+        self.request_json(Method::POST, "/api/v1/auth/oidc/exchange", Some(&body))
+            .await
+    }
+
+    pub async fn list_namespaces(&self) -> Result<Vec<Namespace>> {
+        let env: ListEnvelope<Namespace> = self
+            .request_json(Method::GET, "/api/v1/namespaces", None)
+            .await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_namespace(&self, name: &str, description: &str) -> Result<Namespace> {
+        let body = serde_json::json!({ "name": name, "description": description });
+        self.request_json(Method::POST, "/api/v1/namespaces", Some(&body))
+            .await
+    }
+
     pub async fn list_jobs(&self, namespace: &str) -> Result<Vec<Job>> {
         let path = format!("/api/v1/jobs?namespace={}", url_encode_minimal(namespace));
         let env: ListEnvelope<Job> = self.request_json(Method::GET, &path, None).await?;
         Ok(env.items)
+    }
+
+    pub async fn create_job(&self, payload: serde_json::Value) -> Result<Job> {
+        self.request_json(Method::POST, "/api/v1/jobs", Some(&payload))
+            .await
+    }
+
+    pub async fn update_job(&self, job_id: Uuid, payload: serde_json::Value) -> Result<Job> {
+        let path = format!("/api/v1/jobs/{job_id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_job(&self, job_id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/jobs/{job_id}");
+        self.request_empty(Method::DELETE, &path).await
     }
 
     pub async fn trigger_job(&self, job_id: Uuid, params: serde_json::Value) -> Result<Execution> {
@@ -182,6 +266,15 @@ impl SchedarClient {
     pub async fn create_workflow(&self, payload: serde_json::Value) -> Result<WorkflowDetailDto> {
         self.request_json(Method::POST, "/api/v1/workflows", Some(&payload))
             .await
+    }
+
+    pub async fn update_workflow(
+        &self,
+        workflow_id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowDetailDto> {
+        let path = format!("/api/v1/workflows/{workflow_id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
     }
 
     pub async fn trigger_workflow(
@@ -350,6 +443,78 @@ impl SchedarClient {
         self.request_empty(Method::DELETE, &path).await
     }
 
+    pub async fn update_alert_channel(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<AlertChannel> {
+        let path = format!("/api/v1/alerts/channels/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn list_webhook_triggers(&self, namespace: &str) -> Result<Vec<WebhookTrigger>> {
+        let path = format!(
+            "/api/v1/triggers/webhooks?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<WebhookTrigger> = self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_webhook_trigger(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<CreateWebhookTriggerDto> {
+        self.request_json(Method::POST, "/api/v1/triggers/webhooks", Some(&payload))
+            .await
+    }
+
+    pub async fn update_webhook_trigger(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WebhookTrigger> {
+        let path = format!("/api/v1/triggers/webhooks/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_webhook_trigger(&self, id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/triggers/webhooks/{id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
+    pub async fn list_workflow_triggers(&self, namespace: &str) -> Result<Vec<WorkflowTrigger>> {
+        let path = format!(
+            "/api/v1/triggers/workflows?namespace={}",
+            url_encode_minimal(namespace)
+        );
+        let env: ListEnvelope<WorkflowTrigger> =
+            self.request_json(Method::GET, &path, None).await?;
+        Ok(env.items)
+    }
+
+    pub async fn create_workflow_trigger(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowTrigger> {
+        self.request_json(Method::POST, "/api/v1/triggers/workflows", Some(&payload))
+            .await
+    }
+
+    pub async fn update_workflow_trigger(
+        &self,
+        id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<WorkflowTrigger> {
+        let path = format!("/api/v1/triggers/workflows/{id}");
+        self.request_json(Method::PUT, &path, Some(&payload)).await
+    }
+
+    pub async fn delete_workflow_trigger(&self, id: Uuid) -> Result<()> {
+        let path = format!("/api/v1/triggers/workflows/{id}");
+        self.request_empty(Method::DELETE, &path).await
+    }
+
     pub async fn test_alert_channel(&self, id: Uuid) -> Result<TestAlertResultDto> {
         let path = format!("/api/v1/alerts/channels/{id}/test");
         self.request_json(Method::POST, &path, None).await
@@ -375,8 +540,19 @@ impl SchedarClient {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<LogChunkItem>> {
-        let path =
-            format!("/api/v1/attempts/{attempt_id}/logs?after_seq={after_seq}&limit={limit}");
+        self.list_attempt_logs_filtered(attempt_id, after_seq, limit, None, None)
+            .await
+    }
+
+    pub async fn list_attempt_logs_filtered(
+        &self,
+        attempt_id: Uuid,
+        after_seq: i64,
+        limit: i64,
+        query: Option<&str>,
+        stream: Option<&str>,
+    ) -> Result<Vec<LogChunkItem>> {
+        let path = build_attempt_logs_path(attempt_id, after_seq, limit, query, stream);
         let env: ListEnvelope<LogChunkItem> = self.request_json(Method::GET, &path, None).await?;
         Ok(env.items)
     }
@@ -478,6 +654,26 @@ impl SchedarClient {
     }
 }
 
+pub(crate) fn build_attempt_logs_path(
+    attempt_id: Uuid,
+    after_seq: i64,
+    limit: i64,
+    query: Option<&str>,
+    stream: Option<&str>,
+) -> String {
+    let mut path =
+        format!("/api/v1/attempts/{attempt_id}/logs?after_seq={after_seq}&limit={limit}");
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&q=");
+        path.push_str(&url_encode_minimal(q));
+    }
+    if let Some(s) = stream.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&stream=");
+        path.push_str(&url_encode_minimal(s));
+    }
+    path
+}
+
 /// Minimal RFC 3986 query-value encoder to avoid adding an extra crate dependency.
 pub(crate) fn url_encode_minimal(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -517,5 +713,20 @@ mod tests {
     #[test]
     fn rejects_empty_server_url() {
         assert!(SchedarClient::new("").is_err());
+    }
+
+    #[test]
+    fn builds_filtered_logs_path() {
+        let id = Uuid::nil();
+        assert_eq!(
+            build_attempt_logs_path(id, 5, 100, None, None),
+            format!("/api/v1/attempts/{id}/logs?after_seq=5&limit=100")
+        );
+        assert_eq!(
+            build_attempt_logs_path(id, 0, 50, Some("err timeout"), Some("stderr")),
+            format!(
+                "/api/v1/attempts/{id}/logs?after_seq=0&limit=50&q=err%20timeout&stream=stderr"
+            )
+        );
     }
 }

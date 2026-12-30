@@ -1,6 +1,7 @@
 //! Subcommand dispatch and shared control-plane runtime assembly.
 
 mod migrate;
+pub mod rotate_key;
 mod server;
 mod standalone;
 mod worker;
@@ -9,8 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
-use schedar_api::{build_router, AppState, AuthConfig, SchedulerBridge};
-use schedar_core::{ExecutorType, MasterKey};
+use schedar_api::{
+    build_router, parse_namespace_map, parse_role_map, AppState, AuthConfig, OidcClient,
+    OidcConfig, RetentionPolicyInfo, SchedulerBridge,
+};
+use schedar_core::{ExecutorType, MasterKeyRing, Role};
 use schedar_scheduler::{SchedulerConfig, SchedulerService};
 use schedar_storage::{build_log_archive_store, LogArchiveConfig, Storage};
 use schedar_worker::{run_worker, WorkerConfig};
@@ -19,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Server as TonicServer;
 
 use crate::bridge::SchedulerHandleBridge;
-use crate::cli::{normalize_optional_token, Commands};
+use crate::cli::{normalize_optional_token, parse_tags, Commands, OidcArgs};
 use crate::net::{normalize_loopback_addr, shutdown_signal, TcpListenerStream};
 use crate::tls::{build_tls_acceptor, spawn_tls_incoming, GrpcTlsConfig};
 
@@ -31,6 +35,7 @@ pub async fn run(command: Commands) -> Result<()> {
         Commands::Server(args) => server::run(args).await,
         Commands::Worker(args) => worker::run(args).await,
         Commands::Migrate(args) => migrate::run(args).await,
+        Commands::RotateKey(args) => rotate_key::run(args).await,
     }
 }
 
@@ -44,6 +49,7 @@ pub(crate) struct ControlPlaneConfig {
     pub secret_master_key: Option<String>,
     pub admin_token: Option<String>,
     pub auth_enabled: bool,
+    pub oidc: OidcArgs,
     pub grpc_tls: Option<GrpcTlsConfig>,
     pub log_archive: Option<LogArchiveConfig>,
     pub log_archive_after_secs: u64,
@@ -109,7 +115,7 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
 
     let secret_master_key = match normalize_optional_token(cfg.secret_master_key) {
         Some(raw) => Some(Arc::new(
-            MasterKey::parse(&raw).context("invalid --secret-master-key")?,
+            MasterKeyRing::parse(&raw).context("invalid --secret-master-key")?,
         )),
         None => None,
     };
@@ -126,10 +132,30 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     sched_cfg.log_archive_after = Duration::from_secs(cfg.log_archive_after_secs);
     sched_cfg.retention_days = cfg.retention_days;
 
-    let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token);
+    let oidc_client = parse_oidc_client(&cfg.oidc, cfg.admin_token.as_deref(), &cfg.database_url)?;
+    let auth_cfg = AuthConfig::new(cfg.auth_enabled, cfg.admin_token).with_oidc(oidc_client);
     let tls_acceptor = match cfg.grpc_tls {
         Some(ref tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
         None => None,
+    };
+
+    let log_archive_backend = cfg.log_archive.as_ref().map(|archive_cfg| {
+        let lower = archive_cfg.uri.trim().to_ascii_lowercase();
+        if lower.starts_with("s3://") {
+            "s3".to_string()
+        } else if lower.starts_with("file://") {
+            "file".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
+    let retention_policy = RetentionPolicyInfo {
+        retention_days: cfg.retention_days,
+        gc_enabled: cfg.retention_days > 0,
+        gc_interval_secs: sched_cfg.gc_interval.as_secs(),
+        log_archive_enabled: log_archive.is_some(),
+        log_archive_backend,
+        log_archive_after_secs: cfg.log_archive_after_secs,
     };
 
     let scheduler_id = sched_cfg.scheduler_id.clone();
@@ -141,7 +167,8 @@ pub(crate) async fn run_control_plane(cfg: ControlPlaneConfig) -> Result<()> {
     let app_state = AppState::new(Arc::clone(&storage), bridge)
         .with_auth(auth_cfg.clone())
         .with_secret_master_key(secret_master_key.clone())
-        .with_log_archive(log_archive);
+        .with_log_archive(log_archive)
+        .with_retention_policy(retention_policy);
     let app = build_router(app_state);
 
     let server_shutdown = CancellationToken::new();
@@ -313,6 +340,72 @@ pub(crate) fn parse_grpc_tls_config(
         (None, None) if client_ca.is_none() => Ok(None),
         _ => bail!("--grpc-tls-cert and --grpc-tls-key must both be specified for gRPC TLS/mTLS"),
     }
+}
+
+pub(crate) fn parse_oidc_client(
+    args: &OidcArgs,
+    admin_token: Option<&str>,
+    database_url: &str,
+) -> Result<Option<Arc<OidcClient>>> {
+    let Some(issuer) = normalize_optional_token(args.oidc_issuer.clone()) else {
+        return Ok(None);
+    };
+    let client_id = normalize_optional_token(args.oidc_client_id.clone())
+        .context("--oidc-client-id is required when --oidc-issuer is set")?;
+    let role_map = match normalize_optional_token(args.oidc_role_map.clone()) {
+        Some(raw) => {
+            parse_role_map(&raw).map_err(|e| anyhow::anyhow!("invalid --oidc-role-map: {e}"))?
+        }
+        None => Default::default(),
+    };
+    let default_role = match normalize_optional_token(args.oidc_default_role.clone()) {
+        Some(raw) => Some(
+            raw.to_ascii_lowercase()
+                .parse::<Role>()
+                .with_context(|| format!("invalid --oidc-default-role `{raw}`"))?,
+        ),
+        None => None,
+    };
+    let namespace_map = match normalize_optional_token(args.oidc_namespace_map.clone()) {
+        Some(raw) => parse_namespace_map(&raw)
+            .map_err(|e| anyhow::anyhow!("invalid --oidc-namespace-map: {e}"))?,
+        None => Default::default(),
+    };
+    let default_namespaces = parse_tags(args.oidc_default_namespaces.as_deref());
+    let session_secret = normalize_optional_token(args.oidc_session_secret.clone())
+        .or_else(|| normalize_optional_token(admin_token.map(ToOwned::to_owned)))
+        .unwrap_or_else(|| format!("schedar-oidc-fallback:{database_url}:{issuer}:{client_id}"));
+
+    if args.oidc_session_secret.is_none() {
+        tracing::warn!(
+            "SCHEDAR_OIDC_SESSION_SECRET is not set; using derived fallback key (set explicitly for multi-node HA)"
+        );
+    }
+
+    let client = OidcClient::new(OidcConfig {
+        issuer,
+        client_id,
+        client_secret: normalize_optional_token(args.oidc_client_secret.clone()),
+        redirect_url: normalize_optional_token(args.oidc_redirect_url.clone()),
+        scopes: args.oidc_scopes.clone(),
+        audience: normalize_optional_token(args.oidc_audience.clone()),
+        provider_name: args.oidc_provider_name.clone(),
+        auth_url: normalize_optional_token(args.oidc_auth_url.clone()),
+        token_url: normalize_optional_token(args.oidc_token_url.clone()),
+        userinfo_url: normalize_optional_token(args.oidc_userinfo_url.clone()),
+        jwks_url: normalize_optional_token(args.oidc_jwks_url.clone()),
+        username_claim: args.oidc_username_claim.clone(),
+        role_claim: args.oidc_role_claim.clone(),
+        role_map,
+        default_role,
+        namespace_claim: args.oidc_namespace_claim.clone(),
+        namespace_map,
+        default_namespaces,
+        session_secret,
+        session_ttl_secs: args.oidc_session_ttl_secs,
+    })
+    .map_err(|e| anyhow::anyhow!("invalid OIDC configuration: {e}"))?;
+    Ok(Some(Arc::new(client)))
 }
 
 fn log_task_outcome(name: &str, result: std::result::Result<Result<()>, tokio::task::JoinError>) {

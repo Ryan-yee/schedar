@@ -25,6 +25,11 @@ const SQLITE_MIGRATIONS: &[(i64, &str, &str)] = &[
         "v03_backfills_triggers_progress",
         include_str!("../../../../migrations/sqlite/0004_v03_backfills_triggers_progress.sql"),
     ),
+    (
+        5,
+        "v04_multitenant_rbac",
+        include_str!("../../../../migrations/sqlite/0005_v04_multitenant_rbac.sql"),
+    ),
 ];
 
 pub(super) async fn migrate(store: &SqliteStore) -> StorageResult<()> {

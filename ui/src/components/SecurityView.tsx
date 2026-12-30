@@ -1,18 +1,34 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { ApiKey, AuditLog, AuthMeResponse, Role, SecretMetadata, ToastKind } from '../types/api';
+import type {
+  ApiKey,
+  AuditLog,
+  AuthMeResponse,
+  RetentionPolicyInfo,
+  Role,
+  SecretMetadata,
+  ToastKind,
+} from '../types/api';
 import { formatDateTime } from '../utils/format';
 import { IconTrash } from './Icons';
 
 interface SecurityViewProps {
   namespace: string;
   authMe: AuthMeResponse | null;
+  retention?: RetentionPolicyInfo;
+  onSignOut?: () => void;
   toast: (message: string, kind?: ToastKind, durationMs?: number) => void;
 }
 
 type SecurityTab = 'secrets' | 'api-keys' | 'audit';
 
-export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
+export function SecurityView({
+  namespace,
+  authMe,
+  retention,
+  onSignOut,
+  toast,
+}: SecurityViewProps) {
   const [tab, setTab] = useState<SecurityTab>('secrets');
   const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
@@ -25,9 +41,14 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
 
   const [keyName, setKeyName] = useState('');
   const [keyRole, setKeyRole] = useState<Role>('operator');
+  const [keyNamespaces, setKeyNamespaces] = useState('');
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
 
   const isAdmin = !authMe || authMe.role === 'admin';
+  const scopeLabel =
+    !authMe || authMe.is_global !== false || !authMe.namespaces?.length
+      ? 'all namespaces'
+      : `ns: ${authMe.namespaces.join(', ')}`;
 
   const load = useCallback(async () => {
     setError(null);
@@ -83,9 +104,18 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
   const handleCreateKey = async (ev: FormEvent) => {
     ev.preventDefault();
     try {
-      const res = await api.createApiKey({ name: keyName.trim(), role: keyRole });
+      const parsedNamespaces = keyNamespaces
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api.createApiKey({
+        name: keyName.trim(),
+        role: keyRole,
+        namespaces: parsedNamespaces,
+      });
       setRevealedToken(res.token);
       setKeyName('');
+      setKeyNamespaces('');
       toast(`Created API key "${res.api_key.name}"`, 'success');
       await load();
     } catch (err) {
@@ -145,11 +175,30 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
             Audit Logs
           </button>
         </div>
-        {authMe ? (
-          <span className="tag">
-            {authMe.actor} · {authMe.role}
-          </span>
-        ) : null}
+        <div className="toolbar-meta" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {tab === 'secrets' && authMe?.active_secret_key_version ? (
+            <span className="policy-inline-pill">
+              Master Key: v{authMe.active_secret_key_version}
+            </span>
+          ) : null}
+          {tab === 'audit' && retention ? (
+            <span className="policy-inline-pill">
+              {retention.gc_enabled
+                ? `Retention: ${retention.retention_days}d`
+                : 'Retention: Unlimited'}
+            </span>
+          ) : null}
+          {authMe ? (
+            <span className="tag">
+              {authMe.actor} · {authMe.role} · {scopeLabel}
+            </span>
+          ) : null}
+          {authMe?.auth_enabled && onSignOut ? (
+            <button type="button" className="btn btn-ghost btn-xs" onClick={onSignOut}>
+              Sign out
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {error ? <div className="form-error">{error}</div> : null}
@@ -283,7 +332,7 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
               ) : null}
 
               <form onSubmit={handleCreateKey} style={{ padding: 16, borderBottom: '1px solid var(--border)' }}>
-                <div className="form-grid">
+                <div className="form-grid form-grid-3">
                   <label className="field">
                     <span>Key Name</span>
                     <input
@@ -292,6 +341,20 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
                       placeholder="ci-deployer"
                       value={keyName}
                       onChange={(ev) => setKeyName(ev.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Namespaces (comma-separated, empty = all)</span>
+                    <input
+                      type="text"
+                      className="mono"
+                      placeholder={
+                        authMe && authMe.is_global === false && authMe.namespaces?.length
+                          ? authMe.namespaces.join(',')
+                          : 'all namespaces'
+                      }
+                      value={keyNamespaces}
+                      onChange={(ev) => setKeyNamespaces(ev.target.value)}
                     />
                   </label>
                   <label className="field">
@@ -321,6 +384,7 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
                       <th>Name</th>
                       <th>Prefix</th>
                       <th>Role</th>
+                      <th>Scope</th>
                       <th>Status</th>
                       <th>Last Used</th>
                       <th className="col-actions">Actions</th>
@@ -329,7 +393,7 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
                   <tbody>
                     {apiKeys.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="empty-cell">
+                        <td colSpan={7} className="empty-cell">
                           No API keys created yet.
                         </td>
                       </tr>
@@ -342,6 +406,13 @@ export function SecurityView({ namespace, authMe, toast }: SecurityViewProps) {
                           </td>
                           <td>
                             <span className="tag">{k.role}</span>
+                          </td>
+                          <td>
+                            <span className="tag">
+                              {!k.namespaces || k.namespaces.length === 0
+                                ? '*'
+                                : k.namespaces.join(', ')}
+                            </span>
                           </td>
                           <td>
                             <span className="tag">{k.enabled ? 'active' : 'revoked'}</span>

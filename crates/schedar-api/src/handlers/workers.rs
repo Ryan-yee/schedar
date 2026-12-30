@@ -39,6 +39,7 @@ pub async fn drain_worker(
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Worker>> {
+    principal.require_global("drain cluster workers")?;
     let worker = state
         .storage
         .set_worker_status(id, WorkerStatus::Draining)
@@ -74,6 +75,7 @@ pub async fn resume_worker(
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Worker>> {
+    principal.require_global("resume cluster workers")?;
     let existing = state
         .storage
         .list_workers()

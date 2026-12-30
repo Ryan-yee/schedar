@@ -23,6 +23,7 @@ import type {
   Job,
   JobPayload,
   Namespace,
+  OidcConfigResponse,
   StatsResponse,
   TargetKind,
   ViewId,
@@ -66,6 +67,7 @@ export function App() {
     targetId: string;
   } | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [oidcConfig, setOidcConfig] = useState<OidcConfigResponse | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState(() => getStoredToken());
 
@@ -109,19 +111,53 @@ export function App() {
     }
   }, []);
 
+  useEffect(() => {
+    const rawHash = window.location.hash;
+    if (rawHash.includes('oidc_token=') || rawHash.includes('oidc_error=')) {
+      const idx = rawHash.indexOf('oidc_');
+      const queryPart = rawHash.slice(idx);
+      const params = new URLSearchParams(queryPart);
+      const oidcToken = params.get('oidc_token');
+      const oidcError = params.get('oidc_error');
+      const baseView = rawHash.includes('#')
+        ? rawHash.split('&')[0].replace(/#oidc_.*$/, '')
+        : '';
+      history.replaceState(null, '', baseView || '#overview');
+      if (oidcToken) {
+        setStoredToken(oidcToken);
+        setTokenInput(oidcToken);
+        toast('Signed in with SSO', 'success');
+      } else if (oidcError) {
+        toast(`SSO login failed: ${oidcError}`, 'error', 6000);
+      }
+    }
+    void api
+      .oidcConfig()
+      .then((cfg) => setOidcConfig(cfg))
+      .catch(() => setOidcConfig(null));
+  }, [toast]);
+
   const loadAllData = useCallback(
     async (silent = false) => {
       try {
-        const [meRes, nsRes, statsRes, jobsRes, wfsRes, execsRes, workersRes] = await Promise.all([
-          api.authMe(),
+        const meRes = await api.authMe();
+        setAuthMe(meRes);
+        const scopedNs = Array.isArray(meRes.namespaces) ? meRes.namespaces : [];
+        const isGlobal = meRes.is_global !== false && scopedNs.length === 0;
+        const effectiveNs =
+          !isGlobal && !scopedNs.includes(namespace) ? scopedNs[0] : namespace;
+        if (effectiveNs !== namespace) {
+          setNamespace(effectiveNs);
+          return;
+        }
+        const [nsRes, statsRes, jobsRes, wfsRes, execsRes, workersRes] = await Promise.all([
           api.namespaces(),
           api.stats(),
-          api.listJobs(namespace),
-          api.listWorkflows(namespace),
-          api.listExecutions(namespace, 100),
+          api.listJobs(effectiveNs),
+          api.listWorkflows(effectiveNs),
+          api.listExecutions(effectiveNs, 100),
           api.listWorkers(),
         ]);
-        setAuthMe(meRes);
         setAuthModalOpen(false);
         setNamespaces(Array.isArray(nsRes?.items) ? nsRes.items : []);
         setStats(statsRes);
@@ -136,7 +172,7 @@ export function App() {
         if (err instanceof ApiError && err.status === 401) {
           setConnectionState('err');
           setAuthModalOpen(true);
-          setBannerError('Authentication required. Provide a valid Bearer token or API key.');
+          setBannerError('Authentication required. Sign in with SSO or provide a valid API key.');
           return;
         }
         setConnectionState('err');
@@ -147,6 +183,14 @@ export function App() {
     },
     [namespace]
   );
+
+  const handleSignOut = () => {
+    setStoredToken('');
+    setTokenInput('');
+    setAuthMe(null);
+    setAuthModalOpen(true);
+    toast('Signed out', 'info');
+  };
 
   useEffect(() => {
     localStorage.setItem(NS_KEY, namespace);
@@ -364,6 +408,7 @@ export function App() {
               workflows={workflows}
               jobsById={jobsById}
               workflowsById={workflowsById}
+              retention={stats?.retention}
               backfillDraftTarget={backfillDraftTarget}
               onClearBackfillDraft={() => setBackfillDraftTarget(null)}
               onInspectExecution={setDrawerExecutionId}
@@ -383,7 +428,13 @@ export function App() {
           {view === 'alerts' ? <AlertsView namespace={namespace} toast={toast} /> : null}
 
           {view === 'security' ? (
-            <SecurityView namespace={namespace} authMe={authMe} toast={toast} />
+            <SecurityView
+              namespace={namespace}
+              authMe={authMe}
+              retention={stats?.retention}
+              onSignOut={handleSignOut}
+              toast={toast}
+            />
           ) : null}
         </main>
 
@@ -441,12 +492,29 @@ export function App() {
               }}
             >
               <div className="modal-body">
+                {oidcConfig?.enabled && oidcConfig.login_url ? (
+                  <div style={{ marginBottom: 14 }}>
+                    <a
+                      className="btn btn-primary btn-block"
+                      href={`.${oidcConfig.login_url}?redirect=${encodeURIComponent(window.location.pathname + window.location.hash || '/')}`}
+                      style={{ textAlign: 'center', display: 'block', textDecoration: 'none' }}
+                    >
+                      Sign in with {oidcConfig.provider_name || 'SSO'}
+                    </a>
+                    <div
+                      className="muted-text"
+                      style={{ textAlign: 'center', marginTop: 10, fontSize: 12 }}
+                    >
+                      — or use an API key / token —
+                    </div>
+                  </div>
+                ) : null}
                 <label className="field">
                   <span>API Key or Admin Token</span>
                   <input
                     type="password"
                     className="mono"
-                    autoFocus
+                    autoFocus={!oidcConfig?.enabled}
                     placeholder="sk_schedar_..."
                     value={tokenInput}
                     onChange={(ev) => setTokenInput(ev.target.value)}

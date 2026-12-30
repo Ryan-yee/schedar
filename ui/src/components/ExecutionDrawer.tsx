@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, openAttemptLogStream } from '../api/client';
 import type {
   DagDefinition,
@@ -30,7 +30,7 @@ import {
   shortId,
   TERMINAL_ATTEMPT_STATUSES,
 } from '../utils/format';
-import { IconClose, IconRefresh } from './Icons';
+import { IconClose, IconRefresh, IconSearch } from './Icons';
 import { StatusBadge } from './StatusBadge';
 
 const TERMINAL_EXEC_STATUSES = new Set(['succeeded', 'failed', 'timed_out', 'canceled', 'skipped']);
@@ -50,6 +50,34 @@ function rollupNodeStatus(tasks: TaskInstance[]): string {
 
 function truncateLabel(text: string, maxLen: number): string {
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+}
+
+function renderHighlightedText(text: string, queryLower: string, isActiveLine: boolean) {
+  if (!queryLower) return text;
+  const lower = text.toLowerCase();
+  const parts: Array<ReactNode> = [];
+  let cursor = 0;
+  let matchIdx = 0;
+  while (cursor < text.length) {
+    const found = lower.indexOf(queryLower, cursor);
+    if (found === -1) {
+      parts.push(text.slice(cursor));
+      break;
+    }
+    if (found > cursor) parts.push(text.slice(cursor, found));
+    const end = found + queryLower.length;
+    parts.push(
+      <mark
+        key={`m-${matchIdx}`}
+        className={`log-match${isActiveLine ? ' log-match-active' : ''}`}
+      >
+        {text.slice(found, end)}
+      </mark>
+    );
+    matchIdx += 1;
+    cursor = end;
+  }
+  return parts.length > 0 ? parts : text;
 }
 
 interface ExecutionDrawerProps {
@@ -94,6 +122,9 @@ export function ExecutionDrawer({
   const [logLines, setLogLines] = useState<LogChunk[]>([]);
   const [logPlaceholder, setLogPlaceholder] = useState('Select an attempt to view logs.');
   const [streamFilter, setStreamFilter] = useState<LogStreamFilter>('all');
+  const [logSearch, setLogSearch] = useState('');
+  const [matchesOnly, setMatchesOnly] = useState(false);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [wrap, setWrap] = useState(true);
   const [follow, setFollow] = useState(true);
   const [sseMode, setSseMode] = useState<SseStateMode>('idle');
@@ -138,6 +169,9 @@ export function ExecutionDrawer({
     setDagDef(null);
     setLoadError(null);
     setLogLines([]);
+    setLogSearch('');
+    setMatchesOnly(false);
+    setActiveMatchIdx(0);
     setLogPlaceholder('Loading execution details…');
     void fetchDetail(executionId, false);
   }, [executionId, fetchDetail]);
@@ -273,16 +307,23 @@ export function ExecutionDrawer({
 
     const start = async () => {
       let lastSeq = 0;
+      let totalLoaded = 0;
       try {
-        const res = await api.getAttemptLogs(selectedAttemptId, 0, 500);
-        if (cancelled) return;
-        const items = Array.isArray(res?.items) ? res.items : [];
-        for (const item of items) {
-          const seq = Number(item.seq);
-          if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq;
+        const PAGE_SIZE = 500;
+        const MAX_PAGES = 4;
+        for (let page = 0; page < MAX_PAGES; page += 1) {
+          const res = await api.getAttemptLogs(selectedAttemptId, lastSeq, PAGE_SIZE);
+          if (cancelled) return;
+          const items = Array.isArray(res?.items) ? res.items : [];
+          for (const item of items) {
+            const seq = Number(item.seq);
+            if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq;
+          }
+          totalLoaded += items.length;
+          appendChunks(items);
+          if (items.length < PAGE_SIZE) break;
         }
-        appendChunks(items);
-        if (items.length === 0) {
+        if (totalLoaded === 0) {
           setLogPlaceholder(
             selectedAttemptIsTerminal
               ? 'No log output recorded for this attempt.'
@@ -436,8 +477,59 @@ export function ExecutionDrawer({
     }
   };
 
-  const visibleLines =
-    streamFilter === 'all' ? logLines : logLines.filter((l) => l.stream === streamFilter);
+  const streamFilteredLines = useMemo(
+    () => (streamFilter === 'all' ? logLines : logLines.filter((l) => l.stream === streamFilter)),
+    [logLines, streamFilter]
+  );
+
+  const searchLower = logSearch.trim().toLowerCase();
+
+  const matchingSeqs = useMemo(() => {
+    if (!searchLower) return [];
+    const seqs: number[] = [];
+    for (const line of streamFilteredLines) {
+      if (stripAnsi(line.text).toLowerCase().includes(searchLower)) {
+        seqs.push(line.seq);
+      }
+    }
+    return seqs;
+  }, [streamFilteredLines, searchLower]);
+
+  const matchingSeqSet = useMemo(() => new Set(matchingSeqs), [matchingSeqs]);
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+  }, [searchLower, streamFilter, selectedAttemptId]);
+
+  useEffect(() => {
+    if (matchingSeqs.length > 0 && activeMatchIdx >= matchingSeqs.length) {
+      setActiveMatchIdx(0);
+    }
+  }, [matchingSeqs.length, activeMatchIdx]);
+
+  const activeMatchSeq =
+    matchingSeqs.length > 0
+      ? matchingSeqs[Math.min(activeMatchIdx, matchingSeqs.length - 1)]
+      : null;
+
+  useEffect(() => {
+    if (activeMatchSeq === null || !logConsoleRef.current) return;
+    const el = logConsoleRef.current.querySelector(`[data-log-seq="${activeMatchSeq}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [activeMatchSeq, matchesOnly]);
+
+  const visibleLines = useMemo(() => {
+    if (!searchLower || !matchesOnly) return streamFilteredLines;
+    return streamFilteredLines.filter((l) => matchingSeqSet.has(l.seq));
+  }, [streamFilteredLines, searchLower, matchesOnly, matchingSeqSet]);
+
+  const stepMatch = (delta: number) => {
+    if (matchingSeqs.length === 0) return;
+    setFollow(false);
+    setActiveMatchIdx((prev) => (prev + delta + matchingSeqs.length) % matchingSeqs.length);
+  };
 
   const workerLabel = selectedAttempt?.worker_id
     ? (workers.find((w) => w.id === selectedAttempt.worker_id)?.worker_key ??
@@ -917,6 +1009,70 @@ export function ExecutionDrawer({
               </div>
             </div>
 
+            <div className="log-search-bar">
+              <div className="log-search-box">
+                <IconSearch size={13} />
+                <input
+                  type="search"
+                  placeholder="Search logs…"
+                  aria-label="Search logs"
+                  autoComplete="off"
+                  value={logSearch}
+                  onChange={(ev) => setLogSearch(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Enter') {
+                      ev.preventDefault();
+                      stepMatch(ev.shiftKey ? -1 : 1);
+                    }
+                  }}
+                />
+              </div>
+              {searchLower ? (
+                <div className="log-search-nav">
+                  <span className="log-match-count mono">
+                    {matchingSeqs.length === 0
+                      ? '0 matches'
+                      : `${Math.min(activeMatchIdx + 1, matchingSeqs.length)} / ${matchingSeqs.length}`}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    title="Previous match (Shift+Enter)"
+                    aria-label="Previous match"
+                    disabled={matchingSeqs.length === 0}
+                    onClick={() => stepMatch(-1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    title="Next match (Enter)"
+                    aria-label="Next match"
+                    disabled={matchingSeqs.length === 0}
+                    onClick={() => stepMatch(1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => setLogSearch('')}
+                  >
+                    Clear
+                  </button>
+                </div>
+              ) : null}
+              <label className="log-check" title="Show only lines matching the keyword">
+                <input
+                  type="checkbox"
+                  checked={matchesOnly}
+                  onChange={(ev) => setMatchesOnly(ev.target.checked)}
+                />
+                <span>Matches only</span>
+              </label>
+            </div>
+
             <div className="log-console-wrap">
               <div
                 ref={logConsoleRef}
@@ -927,30 +1083,43 @@ export function ExecutionDrawer({
               >
                 {visibleLines.length === 0 ? (
                   <div className="log-placeholder">
-                    {logLines.length === 0 ? logPlaceholder : `No ${streamFilter} lines.`}
+                    {logLines.length === 0
+                      ? logPlaceholder
+                      : searchLower
+                        ? `No log lines matching "${logSearch.trim()}".`
+                        : `No ${streamFilter} lines.`}
                   </div>
                 ) : (
-                  visibleLines.map((line) => (
-                    <div
-                      key={`${line.seq}-${line.stream}`}
-                      className="log-line"
-                      title={line.ts ? formatDateTime(line.ts) : undefined}
-                    >
-                      <span className="log-seq">{line.seq}</span>
-                      <span className={`log-stream-badge stream-${line.stream}`}>{line.stream}</span>
-                      <span className="log-text">
-                        {parseAnsiSegments(line.text).map((seg, idx) =>
-                          seg.className ? (
-                            <span key={idx} className={seg.className}>
-                              {seg.text}
-                            </span>
-                          ) : (
-                            seg.text
-                          )
-                        )}
-                      </span>
-                    </div>
-                  ))
+                  visibleLines.map((line) => {
+                    const isActiveMatch = activeMatchSeq !== null && line.seq === activeMatchSeq;
+                    const isMatched = searchLower !== '' && matchingSeqSet.has(line.seq);
+                    return (
+                      <div
+                        key={`${line.seq}-${line.stream}`}
+                        data-log-seq={line.seq}
+                        className={`log-line${isMatched ? ' log-line-match' : ''}${isActiveMatch ? ' log-line-match-active' : ''}`}
+                        title={line.ts ? formatDateTime(line.ts) : undefined}
+                      >
+                        <span className="log-seq">{line.seq}</span>
+                        <span className={`log-stream-badge stream-${line.stream}`}>
+                          {line.stream}
+                        </span>
+                        <span className="log-text">
+                          {parseAnsiSegments(line.text).map((seg, idx) =>
+                            seg.className ? (
+                              <span key={idx} className={seg.className}>
+                                {renderHighlightedText(seg.text, searchLower, isActiveMatch)}
+                              </span>
+                            ) : (
+                              <span key={idx}>
+                                {renderHighlightedText(seg.text, searchLower, isActiveMatch)}
+                              </span>
+                            )
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })
                 )}
               </div>
 

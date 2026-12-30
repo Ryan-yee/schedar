@@ -4,11 +4,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use schedar_core::{
-    expand_cron_slots, Backfill, ScheduleKind, TargetKind, DEFAULT_NAMESPACE, MAX_BACKFILL_SLOTS,
+    expand_cron_slots, Backfill, Role, ScheduleKind, TargetKind, MAX_BACKFILL_SLOTS,
 };
 use schedar_storage::{BackfillFilter, CreateBackfill};
 use uuid::Uuid;
 
+use super::namespaces::{resolve_namespace_for_list, NamespaceListScope};
 use crate::auth::{record_audit, RequireOperator, RequireViewer};
 use crate::dto::{BackfillListResponse, BackfillQuery, CreateBackfillRequest, ListResponse};
 use crate::error::{ApiError, ApiResult};
@@ -23,29 +24,50 @@ use crate::state::AppState;
 )]
 pub async fn list_backfills(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<BackfillQuery>,
 ) -> ApiResult<Json<ListResponse<Backfill>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_backfills(BackfillFilter {
+                    namespace_id: Some(ns_id),
+                    target_kind: query.target_kind,
+                    target_id: query.target_id,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::All => {
+            state
+                .storage
+                .list_backfills(BackfillFilter {
+                    namespace_id: None,
+                    target_kind: query.target_kind,
+                    target_id: query.target_id,
+                    limit: query.limit,
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_backfills(BackfillFilter {
+                namespace_id: None,
+                target_kind: query.target_kind,
+                target_id: query.target_id,
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?
+            .into_iter()
+            .filter(|b| ids.contains(&b.namespace_id))
+            .collect(),
     };
-    let items = state
-        .storage
-        .list_backfills(BackfillFilter {
-            namespace_id,
-            target_kind: query.target_kind,
-            target_id: query.target_id,
-            limit: query.limit,
-            offset: query.offset,
-        })
-        .await?;
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -93,6 +115,10 @@ pub async fn create_backfill(
             (wf.namespace_id, wf.schedule_kind, wf.cron_expr, wf.timezone)
         }
     };
+
+    principal
+        .require_namespace_id_role(&*state.storage, namespace_id, Role::Operator)
+        .await?;
 
     if schedule_kind != ScheduleKind::Cron {
         return Err(ApiError::bad_request(
@@ -159,7 +185,7 @@ pub async fn create_backfill(
 )]
 pub async fn get_backfill(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Backfill>> {
     let bf = state
@@ -167,6 +193,9 @@ pub async fn get_backfill(
         .get_backfill(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("backfill `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, bf.namespace_id, Role::Viewer)
+        .await?;
     Ok(Json(bf))
 }
 
@@ -185,6 +214,14 @@ pub async fn cancel_backfill(
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Backfill>> {
+    let existing = state
+        .storage
+        .get_backfill(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("backfill `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, existing.namespace_id, Role::Operator)
+        .await?;
     let bf = state
         .storage
         .cancel_backfill(id)

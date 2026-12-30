@@ -1,11 +1,12 @@
-//! Execution listing, detail lookup, and cancellation handlers.
+//! Execution listing, detail lookup, cancellation, and rerun handlers.
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use schedar_core::{generate_traceparent, Execution, DEFAULT_NAMESPACE};
+use schedar_core::{generate_traceparent, Execution, Role};
 use schedar_storage::{ExecutionFilter, RerunExecutionRequest};
 use uuid::Uuid;
 
+use super::namespaces::{resolve_namespace_for_list, NamespaceListScope};
 use crate::auth::{record_audit, RequireOperator, RequireViewer};
 use crate::dto::{
     CancelExecutionResponse, ExecutionDetailResponse, ExecutionListResponse, ListExecutionsQuery,
@@ -23,32 +24,55 @@ use crate::state::AppState;
 )]
 pub async fn list_executions(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Query(query): Query<ListExecutionsQuery>,
 ) -> ApiResult<Json<ListResponse<Execution>>> {
-    let namespace_id = match query.namespace.as_deref().map(str::trim) {
-        Some("") | None => None,
-        Some(name) => match state.storage.get_namespace_by_name(name).await? {
-            Some(ns) => Some(ns.id),
-            None if name == DEFAULT_NAMESPACE => {
-                Some(state.storage.ensure_default_namespace().await?.id)
-            }
-            None => return Ok(Json(ListResponse::new(Vec::new()))),
-        },
-    };
-
     let limit = query.limit.unwrap_or(50).clamp(1, 1000);
-    let items = state
-        .storage
-        .list_executions(ExecutionFilter {
-            namespace_id,
-            target_kind: None,
-            target_id: query.target_id,
-            status: query.status,
-            limit: Some(limit),
-            offset: query.offset,
-        })
-        .await?;
+    let scope = resolve_namespace_for_list(&state, &principal, query.namespace.as_deref()).await?;
+    let items = match scope {
+        NamespaceListScope::Empty => Vec::new(),
+        NamespaceListScope::Single(ns_id) => {
+            state
+                .storage
+                .list_executions(ExecutionFilter {
+                    namespace_id: Some(ns_id),
+                    target_kind: None,
+                    target_id: query.target_id,
+                    status: query.status,
+                    limit: Some(limit),
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::All => {
+            state
+                .storage
+                .list_executions(ExecutionFilter {
+                    namespace_id: None,
+                    target_kind: None,
+                    target_id: query.target_id,
+                    status: query.status,
+                    limit: Some(limit),
+                    offset: query.offset,
+                })
+                .await?
+        }
+        NamespaceListScope::Allowed(ids) => state
+            .storage
+            .list_executions(ExecutionFilter {
+                namespace_id: None,
+                target_kind: None,
+                target_id: query.target_id,
+                status: query.status,
+                limit: Some((limit * 4).clamp(100, 2000)),
+                offset: query.offset,
+            })
+            .await?
+            .into_iter()
+            .filter(|e| ids.contains(&e.namespace_id))
+            .take(limit as usize)
+            .collect(),
+    };
     Ok(Json(ListResponse::new(items)))
 }
 
@@ -64,7 +88,7 @@ pub async fn list_executions(
 )]
 pub async fn get_execution(
     State(state): State<AppState>,
-    _principal: RequireViewer,
+    RequireViewer(principal): RequireViewer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ExecutionDetailResponse>> {
     let detail = state
@@ -72,6 +96,9 @@ pub async fn get_execution(
         .get_execution_detail(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, detail.execution.namespace_id, Role::Viewer)
+        .await?;
     Ok(Json(ExecutionDetailResponse {
         execution: detail.execution,
         tasks: detail.tasks,
@@ -94,6 +121,15 @@ pub async fn cancel_execution(
     RequireOperator(principal): RequireOperator,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<CancelExecutionResponse>> {
+    let prev = state
+        .storage
+        .get_execution(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, prev.namespace_id, Role::Operator)
+        .await?;
+    let prev_status = Some(prev.status);
     let affected = state.storage.request_cancel_execution(id).await?;
     if !affected.is_empty() {
         state.bridge.dispatch_cancel(&affected).await;
@@ -104,6 +140,13 @@ pub async fn cancel_execution(
         .get_execution(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    if prev_status.is_some_and(|s| !s.is_terminal()) && execution.status.is_terminal() {
+        metrics::counter!(
+            "schedar_executions_total",
+            "status" => execution.status.as_str()
+        )
+        .increment(1);
+    }
     record_audit(
         &state,
         &principal,
@@ -135,6 +178,14 @@ pub async fn rerun_execution(
     Path(id): Path<Uuid>,
     axum::Json(req): axum::Json<RerunExecutionApiRequest>,
 ) -> ApiResult<(axum::http::StatusCode, Json<Execution>)> {
+    let orig = state
+        .storage
+        .get_execution(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("execution `{id}` not found")))?;
+    principal
+        .require_namespace_id_role(&*state.storage, orig.namespace_id, Role::Operator)
+        .await?;
     let traceparent = req
         .traceparent
         .filter(|s| !s.trim().is_empty())
@@ -149,6 +200,13 @@ pub async fn rerun_execution(
             traceparent: Some(traceparent),
         })
         .await?;
+    if execution.status.is_terminal() {
+        metrics::counter!(
+            "schedar_executions_total",
+            "status" => execution.status.as_str()
+        )
+        .increment(1);
+    }
     state.bridge.notify_task_ready();
     record_audit(
         &state,

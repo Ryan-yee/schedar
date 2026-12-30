@@ -1,0 +1,97 @@
+apiVersion: schedar.dev/v1
+kind: Namespace
+metadata:
+  name: analytics
+spec:
+  description: Analytics team scheduled pipelines
+---
+apiVersion: schedar.dev/v1
+kind: Job
+metadata:
+  name: daily-etl
+  namespace: analytics
+spec:
+  description: Extract nightly order records
+  enabled: true
+  schedule_kind: cron
+  cron_expr: "0 2 * * *"
+  timezone: UTC
+  misfire_policy: fire_once
+  concurrency_policy: forbid
+  executor_type: shell
+  executor_config:
+    cmd: "echo running daily ETL for {{params.env}}"
+  default_params:
+    env: prod
+  secret_refs:
+    - DB_PASSWORD
+  timeout_ms: 300000
+  max_attempts: 3
+---
+apiVersion: schedar.dev/v1
+kind: Workflow
+metadata:
+  name: order-pipeline
+  namespace: analytics
+spec:
+  description: Transform and publish order aggregates
+  enabled: true
+  schedule_kind: none
+  dag:
+    schema_version: 1
+    nodes:
+      - key: extract
+        label: Extract
+        executor_type: shell
+        executor_config:
+          cmd: "echo extract"
+      - key: aggregate
+        label: Aggregate
+        executor_type: shell
+        executor_config:
+          cmd: "echo aggregate"
+    edges:
+      - from: extract
+        to: aggregate
+        condition: on_success
+---
+apiVersion: schedar.dev/v1
+kind: AlertChannel
+metadata:
+  name: oncall-feishu
+  namespace: analytics
+spec:
+  kind: feishu
+  enabled: true
+  events:
+    - execution_failed
+    - execution_timed_out
+    - retry_exhausted
+  config:
+    url: "${FEISHU_WEBHOOK_URL:-https://open.feishu.cn/open-apis/bot/v2/hook/replace-me}"
+    secret: "${FEISHU_SIGNING_SECRET:-}"
+  max_retries: 3
+---
+apiVersion: schedar.dev/v1
+kind: WebhookTrigger
+metadata:
+  name: github-release
+  namespace: analytics
+spec:
+  target:
+    kind: workflow
+    name: order-pipeline
+  enabled: true
+---
+apiVersion: schedar.dev/v1
+kind: WorkflowTrigger
+metadata:
+  name: after-daily-etl
+  namespace: analytics
+spec:
+  source:
+    kind: job
+    name: daily-etl
+  on_status: succeeded
+  target_workflow: order-pipeline
+  enabled: true

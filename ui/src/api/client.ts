@@ -17,7 +17,9 @@ import type {
   JobPayload,
   ListResponse,
   LogChunk,
+  LogStream,
   Namespace,
+  OidcConfigResponse,
   RerunExecutionPayload,
   Role,
   SecretMetadata,
@@ -88,6 +90,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 
 export const api = {
   authMe: () => apiRequest<AuthMeResponse>('api/v1/auth/me'),
+  oidcConfig: () => apiRequest<OidcConfigResponse>('api/v1/auth/oidc/config'),
   stats: () => apiRequest<StatsResponse>('api/v1/stats'),
   namespaces: () => apiRequest<ListResponse<Namespace>>('api/v1/namespaces'),
   listJobs: (namespace: string) =>
@@ -123,10 +126,22 @@ export const api = {
     apiRequest<{ execution: Execution }>(`api/v1/executions/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',
     }),
-  getAttemptLogs: (id: string, afterSeq = 0, limit = 500) =>
-    apiRequest<ListResponse<LogChunk>>(
-      `api/v1/attempts/${encodeURIComponent(id)}/logs?after_seq=${encodeURIComponent(afterSeq)}&limit=${encodeURIComponent(limit)}`
-    ),
+  getAttemptLogs: (
+    id: string,
+    afterSeq = 0,
+    limit = 500,
+    opts?: { q?: string; stream?: LogStream }
+  ) => {
+    const params = new URLSearchParams({
+      after_seq: String(afterSeq),
+      limit: String(limit),
+    });
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    if (opts?.stream) params.set('stream', opts.stream);
+    return apiRequest<ListResponse<LogChunk>>(
+      `api/v1/attempts/${encodeURIComponent(id)}/logs?${params.toString()}`
+    );
+  },
   listWorkers: () => apiRequest<ListResponse<Worker>>('api/v1/workers'),
   listSecrets: (namespace: string) =>
     apiRequest<ListResponse<SecretMetadata>>(
@@ -143,7 +158,7 @@ export const api = {
       { method: 'DELETE' }
     ),
   listApiKeys: () => apiRequest<ListResponse<ApiKey>>('api/v1/api-keys'),
-  createApiKey: (payload: { name: string; role: Role }) =>
+  createApiKey: (payload: { name: string; role: Role; namespaces?: string[] }) =>
     apiRequest<CreateApiKeyResponse>('api/v1/api-keys', {
       method: 'POST',
       body: JSON.stringify(payload),

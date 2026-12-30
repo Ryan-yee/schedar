@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use schedar_core::{
-    decrypt_secret, new_id, secret_aad, EnvelopeCiphertext, MasterKey, TaskAttemptStatus,
-};
+use schedar_core::{new_id, secret_aad, EnvelopeCiphertext, MasterKeyRing, TaskAttemptStatus};
 use schedar_proto::v1;
 use schedar_storage::{CompleteTaskRequest, DispatchedTaskRecord, Storage};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +19,7 @@ pub struct DispatcherConfig {
     pub scheduler_id: String,
     pub poll_interval: Duration,
     pub dispatch_ack_timeout_secs: i64,
-    pub secret_master_key: Option<Arc<MasterKey>>,
+    pub secret_master_key: Option<Arc<MasterKeyRing>>,
 }
 
 /// Runs the push-first dispatcher loop until `shutdown` is cancelled.
@@ -141,13 +139,30 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
                         finished_at: Utc::now(),
                         retry_ready_at: None,
                     };
-                    if let Err(db_err) = storage.complete_task_attempt(req).await {
-                        tracing::error!(
-                            task_instance_id = %ti_id,
-                            attempt_id = %attempt_id,
-                            error = %db_err,
-                            "failed to persist SECRET_RESOLUTION_FAILED"
-                        );
+                    match storage.complete_task_attempt(req).await {
+                        Ok(Some(res)) => {
+                            metrics::counter!(
+                                "schedar_task_attempts_total",
+                                "status" => TaskAttemptStatus::Failed.as_str()
+                            )
+                            .increment(1);
+                            if res.execution_status.is_terminal() {
+                                metrics::counter!(
+                                    "schedar_executions_total",
+                                    "status" => res.execution_status.as_str()
+                                )
+                                .increment(1);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(db_err) => {
+                            tracing::error!(
+                                task_instance_id = %ti_id,
+                                attempt_id = %attempt_id,
+                                error = %db_err,
+                                "failed to persist SECRET_RESOLUTION_FAILED"
+                            );
+                        }
                     }
                     hub.publish_task_done(attempt_id, TaskAttemptStatus::Failed)
                         .await;
@@ -155,27 +170,46 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
                 }
             };
 
+            let ready_at = record.task_instance.ready_at;
             let msg = build_dispatch_message(record, resolved_secrets);
-            if let Err(err) = workers.push_to_worker(candidate.worker_id, msg).await {
-                tracing::warn!(
-                    worker_id = %candidate.worker_id,
-                    task_instance_id = %ti_id,
-                    attempt_id = %attempt_id,
-                    error = %err,
-                    "failed to push DispatchTask to local worker; rolling back task to ready"
-                );
-                workers
-                    .release_attempt(candidate.worker_id, attempt_id)
-                    .await;
-                if let Err(db_err) = storage.reject_dispatched_task(ti_id, attempt_id).await {
-                    tracing::error!(
+            match workers.push_to_worker(candidate.worker_id, msg).await {
+                Ok(()) => {
+                    let latency_secs =
+                        (Utc::now() - ready_at).num_milliseconds().max(0) as f64 / 1000.0;
+                    metrics::histogram!("schedar_dispatch_latency_seconds").record(latency_secs);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %candidate.worker_id,
                         task_instance_id = %ti_id,
                         attempt_id = %attempt_id,
-                        error = %db_err,
-                        "failed to roll back undelivered task"
+                        error = %err,
+                        "failed to push DispatchTask to local worker; rolling back task to ready"
                     );
-                } else {
-                    hub.notify_task_ready();
+                    workers
+                        .release_attempt(candidate.worker_id, attempt_id)
+                        .await;
+                    match storage.reject_dispatched_task(ti_id, attempt_id).await {
+                        Ok(true) => {
+                            metrics::counter!(
+                                "schedar_task_attempts_total",
+                                "status" => TaskAttemptStatus::Canceled.as_str()
+                            )
+                            .increment(1);
+                            hub.notify_task_ready();
+                        }
+                        Ok(false) => {
+                            hub.notify_task_ready();
+                        }
+                        Err(db_err) => {
+                            tracing::error!(
+                                task_instance_id = %ti_id,
+                                attempt_id = %attempt_id,
+                                error = %db_err,
+                                "failed to roll back undelivered task"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -184,7 +218,7 @@ async fn dispatch_round(storage: &dyn Storage, hub: &ControlHub, config: &Dispat
 
 async fn resolve_task_secrets(
     storage: &dyn Storage,
-    master_key: Option<&MasterKey>,
+    master_key: Option<&MasterKeyRing>,
     namespace_id: Uuid,
     secret_refs: &[String],
 ) -> Result<HashMap<String, String>, String> {
@@ -213,7 +247,8 @@ async fn resolve_task_secrets(
             ciphertext: record.ciphertext,
             data_nonce: record.data_nonce,
         };
-        let plaintext = decrypt_secret(key, &aad, &enc)
+        let plaintext = key
+            .decrypt(&aad, &enc)
             .map_err(|err| format!("failed to decrypt secret `{name}`: {err}"))?;
         let value = String::from_utf8(plaintext)
             .map_err(|_| format!("secret `{name}` is not valid UTF-8"))?;

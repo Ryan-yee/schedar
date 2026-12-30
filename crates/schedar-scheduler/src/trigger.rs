@@ -263,6 +263,15 @@ async fn fire_item(storage: &dyn Storage, hub: &ControlHub, item: ScheduledItem)
                 metrics::histogram!("schedar_schedule_lag_seconds")
                     .record((lag_ms as f64) / 1000.0);
             }
+            for exec in &executions {
+                if exec.status.is_terminal() {
+                    metrics::counter!(
+                        "schedar_executions_total",
+                        "status" => exec.status.as_str()
+                    )
+                    .increment(1);
+                }
+            }
             for attempt in canceled_attempts {
                 let Some(worker_id) = attempt.worker_id else {
                     continue;

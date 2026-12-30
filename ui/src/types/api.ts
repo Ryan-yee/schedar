@@ -50,6 +50,15 @@ export interface ListResponse<T> {
   items: T[];
 }
 
+export interface RetentionPolicyInfo {
+  retention_days: number;
+  gc_enabled: boolean;
+  gc_interval_secs: number;
+  log_archive_enabled: boolean;
+  log_archive_backend: string | null;
+  log_archive_after_secs: number;
+}
+
 export interface StatsResponse {
   namespaces: number;
   jobs_total: number;
@@ -61,6 +70,7 @@ export interface StatsResponse {
     failed: number;
     canceled: number;
   };
+  retention?: RetentionPolicyInfo;
 }
 
 export interface Namespace {
@@ -231,8 +241,20 @@ export type ConnectionState = 'connecting' | 'ok' | 'err';
 export interface AuthMeResponse {
   actor: string;
   role: Role;
+  namespaces?: string[];
+  is_global?: boolean;
   auth_enabled: boolean;
   secrets_enabled: boolean;
+  active_secret_key_version?: number | null;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string | null;
+}
+
+export interface OidcConfigResponse {
+  enabled: boolean;
+  provider_name: string | null;
+  issuer: string | null;
+  login_url: string | null;
 }
 
 export interface SecretMetadata {
@@ -250,6 +272,7 @@ export interface ApiKey {
   name: string;
   key_prefix: string;
   role: Role;
+  namespaces?: string[];
   enabled: boolean;
   created_by: string;
   last_used_at: string | null;

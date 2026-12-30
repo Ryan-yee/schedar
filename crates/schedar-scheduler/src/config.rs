@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use schedar_core::{
-    new_id, MasterKey, CLAIM_TTL_SECS, DISPATCH_ACK_TIMEOUT_SECS, HEARTBEAT_INTERVAL_SECS,
+    new_id, MasterKeyRing, CLAIM_TTL_SECS, DISPATCH_ACK_TIMEOUT_SECS, HEARTBEAT_INTERVAL_SECS,
     LEASE_TTL_SECS, PREFETCH_WINDOW_SECS,
 };
 use schedar_storage::LogArchiveStore;
@@ -16,7 +16,7 @@ pub struct SchedulerConfig {
     pub advertise_addr: String,
     pub version: String,
     pub worker_token: Option<String>,
-    pub secret_master_key: Option<Arc<MasterKey>>,
+    pub secret_master_key: Option<Arc<MasterKeyRing>>,
     pub log_archive: Option<Arc<dyn LogArchiveStore>>,
     pub log_archive_after: Duration,
     pub log_archive_interval: Duration,

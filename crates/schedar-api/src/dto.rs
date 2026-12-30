@@ -36,6 +36,17 @@ pub struct ExecutionsLast24h {
     pub canceled: i64,
 }
 
+/// Retention and cold log archiving policy visible to operators.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct RetentionPolicyInfo {
+    pub retention_days: u32,
+    pub gc_enabled: bool,
+    pub gc_interval_secs: u64,
+    pub log_archive_enabled: bool,
+    pub log_archive_backend: Option<String>,
+    pub log_archive_after_secs: u64,
+}
+
 /// Dashboard statistics returned by `GET /api/v1/stats`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StatsResponse {
@@ -45,6 +56,7 @@ pub struct StatsResponse {
     pub workers_online: i64,
     pub executions_running: i64,
     pub executions_last_24h: ExecutionsLast24h,
+    pub retention: RetentionPolicyInfo,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -73,6 +85,10 @@ pub struct LogsQuery {
     #[serde(default)]
     pub after_seq: i64,
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub stream: Option<LogStream>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -392,6 +408,20 @@ pub struct CreateWebhookTriggerRequest {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateWebhookTriggerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<TargetKind>,
+    #[serde(default)]
+    pub target_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub signing_secret: Option<Option<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateWebhookTriggerResponse {
     pub trigger: WebhookTrigger,
@@ -416,6 +446,22 @@ pub struct CreateWorkflowTriggerRequest {
     pub target_workflow_id: Uuid,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateWorkflowTriggerRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<TargetKind>,
+    #[serde(default)]
+    pub source_id: Option<Uuid>,
+    #[serde(default)]
+    pub on_status: Option<WorkflowTriggerStatus>,
+    #[serde(default)]
+    pub target_workflow_id: Option<Uuid>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 fn default_trigger_on_status() -> WorkflowTriggerStatus {
@@ -560,8 +606,41 @@ pub struct AlertDeliveryQuery {
 pub struct AuthMeResponse {
     pub actor: String,
     pub role: Role,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub is_global: bool,
     pub auth_enabled: bool,
     pub secrets_enabled: bool,
+    #[serde(default)]
+    pub active_secret_key_version: Option<i32>,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcConfigResponse {
+    pub enabled: bool,
+    pub provider_name: Option<String>,
+    pub issuer: Option<String>,
+    pub login_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct OidcExchangeRequest {
+    #[serde(default)]
+    pub id_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OidcExchangeResponse {
+    pub token: String,
+    pub actor: String,
+    pub role: Role,
+    pub namespaces: Vec<String>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -578,6 +657,8 @@ pub struct UpsertSecretRequest {
 pub struct CreateApiKeyRequest {
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
 }

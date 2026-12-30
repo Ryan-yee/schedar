@@ -14,6 +14,10 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/openapi.json", get(handlers::openapi_json))
         .route("/auth/me", get(handlers::auth_me))
+        .route("/auth/oidc/config", get(handlers::oidc_config))
+        .route("/auth/oidc/login", get(handlers::oidc_login))
+        .route("/auth/oidc/callback", get(handlers::oidc_callback))
+        .route("/auth/oidc/exchange", post(handlers::oidc_exchange))
         .route("/stats", get(handlers::get_stats))
         .route(
             "/namespaces",
@@ -62,7 +66,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/triggers/webhooks/:id",
-            delete(handlers::delete_webhook_trigger),
+            axum::routing::put(handlers::update_webhook_trigger)
+                .delete(handlers::delete_webhook_trigger),
         )
         .route(
             "/triggers/webhook/:token",
@@ -74,7 +79,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/triggers/workflows/:id",
-            delete(handlers::delete_workflow_trigger),
+            axum::routing::put(handlers::update_workflow_trigger)
+                .delete(handlers::delete_workflow_trigger),
         )
         .route("/attempts/:id/logs", get(handlers::list_attempt_logs))
         .route(

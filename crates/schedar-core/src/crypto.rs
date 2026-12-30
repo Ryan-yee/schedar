@@ -1,5 +1,6 @@
 //! AES-256-GCM envelope encryption, API key generation, and constant-time comparison helpers.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -73,6 +74,173 @@ impl fmt::Debug for MasterKey {
 impl Drop for MasterKey {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Multi-version master key ring supporting seamless decryption across rotated key versions
+/// and encryption/re-encryption under the active (or specified) version.
+pub struct MasterKeyRing {
+    active_version: i32,
+    keys: BTreeMap<i32, MasterKey>,
+}
+
+impl MasterKeyRing {
+    /// Creates a ring containing a single key at the given positive version.
+    pub fn from_single(version: i32, key: MasterKey) -> Result<Self, CoreError> {
+        if version < 1 {
+            return Err(CoreError::Crypto(format!(
+                "master key version must be >= 1, got {version}"
+            )));
+        }
+        let mut keys = BTreeMap::new();
+        keys.insert(version, key);
+        Ok(Self {
+            active_version: version,
+            keys,
+        })
+    }
+
+    /// Creates a ring containing a single version-1 key.
+    pub fn from_master_key(key: MasterKey) -> Self {
+        let mut keys = BTreeMap::new();
+        keys.insert(1, key);
+        Self {
+            active_version: 1,
+            keys,
+        }
+    }
+
+    /// Parses either a single raw key (version 1) or a comma-separated list of versioned keys
+    /// such as `v2:<hex_or_b64>,v1:<hex_or_b64>` (also accepts `2:<key>,1:<key>`).
+    /// The highest version becomes the active encryption version.
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Crypto("master key must not be empty".into()));
+        }
+
+        if !trimmed.contains(':') && !trimmed.contains(',') {
+            return Ok(Self::from_master_key(MasterKey::parse(trimmed)?));
+        }
+
+        let mut keys = BTreeMap::new();
+        for entry in trimmed.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (ver_raw, key_raw) = entry.split_once(':').ok_or_else(|| {
+                CoreError::Crypto(format!(
+                    "versioned master key entry must use `v<N>:<key>` format: `{}`",
+                    entry.chars().take(16).collect::<String>()
+                ))
+            })?;
+            let ver_str = ver_raw
+                .trim()
+                .strip_prefix('v')
+                .or_else(|| ver_raw.trim().strip_prefix('V'))
+                .unwrap_or_else(|| ver_raw.trim());
+            let version: i32 = ver_str.parse().map_err(|_| {
+                CoreError::Crypto(format!("invalid master key version `{ver_raw}`"))
+            })?;
+            if version < 1 {
+                return Err(CoreError::Crypto(format!(
+                    "master key version must be >= 1, got {version}"
+                )));
+            }
+            if keys.contains_key(&version) {
+                return Err(CoreError::Crypto(format!(
+                    "duplicate master key version v{version}"
+                )));
+            }
+            let key = MasterKey::parse(key_raw)?;
+            keys.insert(version, key);
+        }
+
+        let active_version = *keys
+            .keys()
+            .next_back()
+            .ok_or_else(|| CoreError::Crypto("at least one master key is required".into()))?;
+        Ok(Self {
+            active_version,
+            keys,
+        })
+    }
+
+    pub fn active_version(&self) -> i32 {
+        self.active_version
+    }
+
+    pub fn active_key(&self) -> &MasterKey {
+        self.keys
+            .get(&self.active_version)
+            .expect("MasterKeyRing always contains active_version")
+    }
+
+    pub fn get(&self, version: i32) -> Option<&MasterKey> {
+        self.keys.get(&version)
+    }
+
+    pub fn versions(&self) -> Vec<i32> {
+        self.keys.keys().copied().collect()
+    }
+
+    /// Encrypts plaintext using the active master key version.
+    pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<EnvelopeCiphertext, CoreError> {
+        self.encrypt_with_version(self.active_version, aad, plaintext)
+    }
+
+    /// Encrypts plaintext using the specified master key version.
+    pub fn encrypt_with_version(
+        &self,
+        version: i32,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<EnvelopeCiphertext, CoreError> {
+        let key = self
+            .get(version)
+            .ok_or_else(|| CoreError::Crypto(format!("unknown master key version v{version}")))?;
+        encrypt_secret(key, version, aad, plaintext)
+    }
+
+    /// Decrypts ciphertext by looking up `enc.key_version` in the ring.
+    pub fn decrypt(&self, aad: &[u8], enc: &EnvelopeCiphertext) -> Result<Vec<u8>, CoreError> {
+        let key = self.get(enc.key_version).ok_or_else(|| {
+            CoreError::Crypto(format!(
+                "unknown master key version v{} (available: {:?})",
+                enc.key_version,
+                self.versions()
+            ))
+        })?;
+        decrypt_secret(key, aad, enc)
+    }
+
+    /// Decrypts using `enc.key_version` and re-encrypts with a fresh DEK and nonces under
+    /// `target_version`.
+    pub fn reencrypt(
+        &self,
+        target_version: i32,
+        aad: &[u8],
+        enc: &EnvelopeCiphertext,
+    ) -> Result<EnvelopeCiphertext, CoreError> {
+        let target_key = self.get(target_version).ok_or_else(|| {
+            CoreError::Crypto(format!(
+                "unknown target master key version v{target_version}"
+            ))
+        })?;
+        let mut plaintext = self.decrypt(aad, enc)?;
+        let res = encrypt_secret(target_key, target_version, aad, &plaintext);
+        zeroize_bytes(&mut plaintext);
+        res
+    }
+}
+
+impl fmt::Debug for MasterKeyRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MasterKeyRing")
+            .field("active_version", &self.active_version)
+            .field("versions", &self.versions())
+            .finish()
     }
 }
 
@@ -366,5 +534,46 @@ mod tests {
         assert!(!verify_hmac_sha256_hex(secret, br#"{"env":"dev"}"#, &sig));
         assert!(!verify_hmac_sha256_hex(b"wrong-secret", payload, &sig));
         assert!(!verify_hmac_sha256_hex(secret, payload, "sha256=deadbeef"));
+    }
+
+    #[test]
+    fn master_key_ring_parse_decrypt_and_reencrypt() {
+        let k1_hex = hex::encode([0x11u8; 32]);
+        let k2_hex = hex::encode([0x22u8; 32]);
+        let k3_b64 = STANDARD.encode([0x33u8; 32]);
+
+        // Single raw key defaults to v1.
+        let single = MasterKeyRing::parse(&k1_hex).unwrap();
+        assert_eq!(single.active_version(), 1);
+        assert_eq!(single.versions(), vec![1]);
+
+        // Multi-version supports `vN:` and bare `N:` and picks max as active.
+        let ring = MasterKeyRing::parse(&format!("v1:{k1_hex}, 3:{k3_b64}, V2:{k2_hex}")).unwrap();
+        assert_eq!(ring.active_version(), 3);
+        assert_eq!(ring.versions(), vec![1, 2, 3]);
+        assert!(format!("{ring:?}").contains("active_version: 3"));
+        assert!(!format!("{ring:?}").contains(&k1_hex));
+
+        // Duplicate and invalid versions fail.
+        assert!(MasterKeyRing::parse(&format!("v1:{k1_hex},1:{k2_hex}")).is_err());
+        assert!(MasterKeyRing::parse(&format!("v0:{k1_hex}")).is_err());
+        assert!(MasterKeyRing::parse("v1").is_err());
+
+        let aad = secret_aad(Uuid::now_v7(), "API_KEY");
+        let old_enc = ring.encrypt_with_version(1, &aad, b"rotate-me").unwrap();
+        assert_eq!(old_enc.key_version, 1);
+
+        // Ring can decrypt v1 and re-encrypt to v3.
+        assert_eq!(ring.decrypt(&aad, &old_enc).unwrap(), b"rotate-me");
+        let new_enc = ring.reencrypt(3, &aad, &old_enc).unwrap();
+        assert_eq!(new_enc.key_version, 3);
+        assert_ne!(new_enc.encrypted_dek, old_enc.encrypted_dek);
+        assert_ne!(new_enc.ciphertext, old_enc.ciphertext);
+        assert_eq!(ring.decrypt(&aad, &new_enc).unwrap(), b"rotate-me");
+
+        // Unknown version fails cleanly.
+        let only_v3 = MasterKeyRing::from_single(3, MasterKey::parse(&k3_b64).unwrap()).unwrap();
+        assert!(only_v3.decrypt(&aad, &old_enc).is_err());
+        assert_eq!(only_v3.decrypt(&aad, &new_enc).unwrap(), b"rotate-me");
     }
 }

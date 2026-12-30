@@ -1,13 +1,15 @@
 //! PostgreSQL task claiming, start marking, rejection rollback, and fenced completion.
 
 use chrono::{DateTime, Utc};
-use schedar_core::{AlertEventKind, ExecutorType, TargetKind, TaskInstanceStatus};
+use schedar_core::{
+    AlertEventKind, ExecutorType, TargetKind, TaskAttemptStatus, TaskInstanceStatus,
+};
 use sqlx::Row;
 use uuid::Uuid;
 
 use super::alerts::enqueue_alerts_tx;
 
-use super::events::notify_task_ready_tx;
+use super::events::{notify_attempt_done_tx, notify_task_ready_tx};
 use super::executions::{recompute_execution_status_tx, recompute_execution_status_with_reduce_tx};
 use super::rows::{row_to_task_attempt, row_to_task_instance};
 use super::PostgresStore;
@@ -240,6 +242,8 @@ pub(super) async fn reject_dispatched_task(
         notify_task_ready_tx(&mut tx, &target_group).await?;
     }
 
+    notify_attempt_done_tx(&mut tx, attempt_id, TaskAttemptStatus::Canceled).await?;
+
     tx.commit().await?;
     Ok(true)
 }
@@ -422,6 +426,8 @@ pub(super) async fn complete_task_attempt(
             req.error_message.as_deref(),
         )
         .await?;
+
+    notify_attempt_done_tx(&mut tx, req.attempt_id, req.status).await?;
 
     tx.commit().await?;
     Ok(Some(CompleteTaskResult {

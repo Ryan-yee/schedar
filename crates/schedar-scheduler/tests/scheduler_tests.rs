@@ -16,11 +16,12 @@ use schedar_scheduler::{
     SchedulerService,
 };
 use schedar_storage::{
-    CancelAffectedTask, CancelNotifyReason, ClaimedJob, CompleteTaskRequest, CompleteTaskResult,
-    CreateJob, CreateNamespace, DispatchedTaskRecord, ExecutionDetail, ExecutionFilter,
-    FireScheduleRequest, FireScheduleResult, JobFilter, NewLogChunk, PromotedRetry,
-    ReapExpiredResult, RegisterWorkerRequest, RevokeAttempt, Storage, StorageError, StorageEvent,
-    StorageResult, UpdateJob, UpsertSchedulerNodeRequest,
+    AlertStore, BackfillStore, CancelAffectedTask, CancelNotifyReason, ClaimedJob,
+    CompleteTaskRequest, CompleteTaskResult, CreateJob, CreateNamespace, DispatchedTaskRecord,
+    ExecutionDetail, ExecutionFilter, ExecutionStore, FireScheduleRequest, FireScheduleResult,
+    JobFilter, JobStore, NamespaceStore, NewLogChunk, PromotedRetry, ReapExpiredResult,
+    RegisterWorkerRequest, RevokeAttempt, SecretStore, Storage, StorageError, StorageEvent,
+    StorageResult, UpdateJob, UpsertSchedulerNodeRequest, WorkerStore, WorkflowStore,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -54,7 +55,7 @@ fn make_worker(worker_key: &str, max_slots: i32, used_slots: i32, status: Worker
 struct MockStorage;
 
 #[async_trait]
-impl Storage for MockStorage {
+impl NamespaceStore for MockStorage {
     async fn migrate(&self) -> StorageResult<()> {
         Ok(())
     }
@@ -70,6 +71,13 @@ impl Storage for MockStorage {
     async fn get_namespace_by_name(&self, _: &str) -> StorageResult<Option<Namespace>> {
         Ok(None)
     }
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        Ok(ClusterStats::default())
+    }
+}
+
+#[async_trait]
+impl JobStore for MockStorage {
     async fn create_job(&self, _: CreateJob) -> StorageResult<Job> {
         Err(StorageError::Internal("unused".into()))
     }
@@ -113,6 +121,10 @@ impl Storage for MockStorage {
     ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         Err(StorageError::Internal("unused".into()))
     }
+}
+
+#[async_trait]
+impl ExecutionStore for MockStorage {
     async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
         Ok(None)
     }
@@ -154,6 +166,27 @@ impl Storage for MockStorage {
     ) -> StorageResult<Option<CompleteTaskResult>> {
         Ok(None)
     }
+    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+        Ok(vec![])
+    }
+    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
+        Ok(vec![])
+    }
+    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
+        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
+    }
+    async fn list_log_chunks(
+        &self,
+        _: Uuid,
+        _: Option<i64>,
+        _: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>> {
+        Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl WorkerStore for MockStorage {
     async fn upsert_worker_register(
         &self,
         req: RegisterWorkerRequest,
@@ -189,23 +222,6 @@ impl Storage for MockStorage {
     async fn mark_stale_workers_offline(&self, _: i64) -> StorageResult<Vec<Uuid>> {
         Ok(vec![])
     }
-    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
-        Ok(vec![])
-    }
-    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
-        Ok(vec![])
-    }
-    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
-        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
-    }
-    async fn list_log_chunks(
-        &self,
-        _: Uuid,
-        _: Option<i64>,
-        _: i64,
-    ) -> StorageResult<Vec<TaskLogChunk>> {
-        Ok(vec![])
-    }
     async fn upsert_scheduler_node(
         &self,
         req: UpsertSchedulerNodeRequest,
@@ -220,10 +236,12 @@ impl Storage for MockStorage {
             last_heartbeat_at: now,
         })
     }
-    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
-        Ok(ClusterStats::default())
-    }
 }
+
+impl WorkflowStore for MockStorage {}
+impl SecretStore for MockStorage {}
+impl AlertStore for MockStorage {}
+impl BackfillStore for MockStorage {}
 
 #[tokio::test]
 async fn registry_slot_accounting_and_reconciliation() {
@@ -527,10 +545,12 @@ async fn scheduler_service_starts_and_shuts_down_cleanly() {
 
 struct EventMockStorage {
     rx: tokio::sync::Mutex<Option<mpsc::Receiver<StorageEvent>>>,
+    logs: tokio::sync::Mutex<Vec<TaskLogChunk>>,
+    log_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
-impl Storage for EventMockStorage {
+impl NamespaceStore for EventMockStorage {
     async fn migrate(&self) -> StorageResult<()> {
         Ok(())
     }
@@ -546,6 +566,13 @@ impl Storage for EventMockStorage {
     async fn get_namespace_by_name(&self, _: &str) -> StorageResult<Option<Namespace>> {
         Ok(None)
     }
+    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
+        Ok(ClusterStats::default())
+    }
+}
+
+#[async_trait]
+impl JobStore for EventMockStorage {
     async fn create_job(&self, _: CreateJob) -> StorageResult<Job> {
         Err(StorageError::Internal("unused".into()))
     }
@@ -589,6 +616,10 @@ impl Storage for EventMockStorage {
     ) -> StorageResult<(Execution, Vec<TaskInstance>)> {
         Err(StorageError::Internal("unused".into()))
     }
+}
+
+#[async_trait]
+impl ExecutionStore for EventMockStorage {
     async fn get_execution(&self, _: Uuid) -> StorageResult<Option<Execution>> {
         Ok(None)
     }
@@ -630,6 +661,36 @@ impl Storage for EventMockStorage {
     ) -> StorageResult<Option<CompleteTaskResult>> {
         Ok(None)
     }
+    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
+        Ok(vec![])
+    }
+    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
+        Ok(vec![])
+    }
+    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
+        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
+    }
+    async fn list_log_chunks(
+        &self,
+        attempt_id: Uuid,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StorageResult<Vec<TaskLogChunk>> {
+        self.log_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let min_seq = after_seq.unwrap_or(0);
+        let guard = self.logs.lock().await;
+        Ok(guard
+            .iter()
+            .filter(|c| c.attempt_id == attempt_id && c.seq > min_seq)
+            .take(limit.max(0) as usize)
+            .cloned()
+            .collect())
+    }
+}
+
+#[async_trait]
+impl WorkerStore for EventMockStorage {
     async fn upsert_worker_register(
         &self,
         _: RegisterWorkerRequest,
@@ -660,39 +721,26 @@ impl Storage for EventMockStorage {
     async fn subscribe_events(&self) -> StorageResult<Option<mpsc::Receiver<StorageEvent>>> {
         Ok(self.rx.lock().await.take())
     }
-    async fn reap_expired_leases(&self, _: i64) -> StorageResult<Vec<ReapExpiredResult>> {
-        Ok(vec![])
-    }
-    async fn promote_due_retries(&self, _: i64) -> StorageResult<Vec<PromotedRetry>> {
-        Ok(vec![])
-    }
-    async fn append_log_chunks(&self, _: Uuid, chunks: &[NewLogChunk]) -> StorageResult<i64> {
-        Ok(chunks.last().map(|c| c.seq).unwrap_or(0))
-    }
-    async fn list_log_chunks(
-        &self,
-        _: Uuid,
-        _: Option<i64>,
-        _: i64,
-    ) -> StorageResult<Vec<TaskLogChunk>> {
-        Ok(vec![])
-    }
     async fn upsert_scheduler_node(
         &self,
         _: UpsertSchedulerNodeRequest,
     ) -> StorageResult<SchedulerNode> {
         Err(StorageError::Internal("unused".into()))
     }
-    async fn get_cluster_stats(&self) -> StorageResult<ClusterStats> {
-        Ok(ClusterStats::default())
-    }
 }
+
+impl WorkflowStore for EventMockStorage {}
+impl SecretStore for EventMockStorage {}
+impl AlertStore for EventMockStorage {}
+impl BackfillStore for EventMockStorage {}
 
 #[tokio::test]
 async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
     let (ev_tx, ev_rx) = mpsc::channel(16);
     let storage: Arc<dyn Storage> = Arc::new(EventMockStorage {
         rx: tokio::sync::Mutex::new(Some(ev_rx)),
+        logs: tokio::sync::Mutex::new(vec![]),
+        log_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     let registry = LocalWorkerRegistry::new();
     let hub = ControlHub::new(registry.clone());
@@ -753,6 +801,109 @@ async fn event_listener_wakes_dispatcher_and_forwards_local_cancels() {
         }
         other => panic!("expected CancelTask, got {other:?}"),
     }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn event_listener_routes_inline_and_pointer_logs_and_attempt_done() {
+    let (ev_tx, ev_rx) = mpsc::channel(16);
+    let attempt_id = new_id();
+    let now = Utc::now();
+    let pointer_chunk = TaskLogChunk {
+        attempt_id,
+        seq: 2,
+        stream: schedar_core::LogStream::Stderr,
+        data: b"fetched from db\n".to_vec(),
+        ts: now,
+    };
+    let mock = Arc::new(EventMockStorage {
+        rx: tokio::sync::Mutex::new(Some(ev_rx)),
+        logs: tokio::sync::Mutex::new(vec![pointer_chunk.clone()]),
+        log_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let storage: Arc<dyn Storage> = mock.clone();
+    let hub = ControlHub::new(LocalWorkerRegistry::new());
+    let shutdown = CancellationToken::new();
+    let loop_task = tokio::spawn(run_event_listener_loop(
+        storage,
+        hub.clone(),
+        shutdown.clone(),
+    ));
+
+    // 1. Without subscribers, pointer-only LogAppended must NOT trigger a DB read.
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 2,
+            max_seq: 2,
+            chunks: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(mock.log_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Subscribe and send inline LogAppended, pointer-only LogAppended, and AttemptDone.
+    let mut log_rx = hub.subscribe_logs(attempt_id).await;
+    let mut done_rx = hub.subscribe_task_done(attempt_id).await;
+
+    let inline_chunk = TaskLogChunk {
+        attempt_id,
+        seq: 1,
+        stream: schedar_core::LogStream::Stdout,
+        data: b"inline chunk\n".to_vec(),
+        ts: now,
+    };
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 1,
+            max_seq: 1,
+            chunks: Some(vec![inline_chunk.clone()]),
+        })
+        .await
+        .unwrap();
+    let got1 = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got1.seq, 1);
+    assert_eq!(got1.data, b"inline chunk\n".to_vec());
+
+    ev_tx
+        .send(StorageEvent::LogAppended {
+            attempt_id,
+            min_seq: 2,
+            max_seq: 2,
+            chunks: None,
+        })
+        .await
+        .unwrap();
+    let got2 = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got2.seq, 2);
+    assert_eq!(got2.data, b"fetched from db\n".to_vec());
+    assert_eq!(mock.log_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    ev_tx
+        .send(StorageEvent::AttemptDone {
+            attempt_id,
+            status: TaskAttemptStatus::Succeeded,
+        })
+        .await
+        .unwrap();
+    let got_done = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_done, TaskAttemptStatus::Succeeded);
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), loop_task)

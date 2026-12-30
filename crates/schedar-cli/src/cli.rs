@@ -1,12 +1,19 @@
 //! `clap` command definitions and execution handlers for `schedarctl`.
 
 use std::io;
+use std::path::PathBuf;
+use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use schedar_core::ManifestFormat;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::client::SchedarClient;
+use crate::credentials;
+use crate::gitops;
 use crate::output;
 
 #[derive(Debug, Parser)]
@@ -76,6 +83,100 @@ pub enum Commands {
         #[command(subcommand)]
         command: AlertsCommand,
     },
+    /// Authenticate with the Schedar control plane via SSO / OIDC.
+    Login(LoginArgs),
+    /// Clear saved credentials for the target Schedar server.
+    Logout,
+    /// Show the currently authenticated identity, role, and namespace scope.
+    Whoami,
+    /// Apply declarative YAML/TOML/JSON resource manifests to the control plane.
+    Apply(ApplyArgs),
+    /// Show configuration drift between declarative manifests and live cluster state.
+    Diff(DiffArgs),
+    /// Export live resources from a namespace into declarative manifests.
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Manifest file, directory, or `-` for stdin (can be passed multiple times).
+    #[arg(short = 'f', long = "file", required = true)]
+    pub files: Vec<PathBuf>,
+    /// Recursively scan directories passed to `-f/--file`.
+    #[arg(short = 'R', long)]
+    pub recursive: bool,
+    /// Override or default target namespace for all non-Namespace resources.
+    #[arg(short, long)]
+    pub namespace: Option<String>,
+    /// Explicitly specify manifest format (`yaml`, `toml`, or `json`).
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Preview planned changes without applying any writes.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Delete remote resources in target namespace(s) absent from the manifests.
+    #[arg(long)]
+    pub prune: bool,
+    /// Disable `${ENV_VAR}` interpolation inside manifest files.
+    #[arg(long)]
+    pub no_env_subst: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Manifest file, directory, or `-` for stdin (can be passed multiple times).
+    #[arg(short = 'f', long = "file", required = true)]
+    pub files: Vec<PathBuf>,
+    /// Recursively scan directories passed to `-f/--file`.
+    #[arg(short = 'R', long)]
+    pub recursive: bool,
+    /// Override or default target namespace for all non-Namespace resources.
+    #[arg(short, long)]
+    pub namespace: Option<String>,
+    /// Explicitly specify manifest format (`yaml`, `toml`, or `json`).
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Include resources that would be deleted by `apply --prune`.
+    #[arg(long)]
+    pub prune: bool,
+    /// Exit with status code `2` when drift is detected (`0` if clean).
+    #[arg(long)]
+    pub exit_code: bool,
+    /// Disable `${ENV_VAR}` interpolation inside manifest files.
+    #[arg(long)]
+    pub no_env_subst: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Namespace to export resources from.
+    #[arg(short, long, default_value = schedar_core::DEFAULT_NAMESPACE)]
+    pub namespace: String,
+    /// Comma-separated resource kinds (`jobs,workflows,alerts,triggers,namespaces,all`).
+    #[arg(long, default_value = "jobs,workflows,alerts,triggers")]
+    pub kinds: String,
+    /// Output format (`yaml`, `toml`, or `json`).
+    #[arg(long, default_value = "yaml")]
+    pub format: String,
+    /// Output file path (or directory when `--split` is set). Defaults to stdout.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Export each resource into its own file under `-o <DIR>/<kind>/`.
+    #[arg(long)]
+    pub split: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Exchange an existing OIDC ID token instead of launching a browser flow.
+    #[arg(long)]
+    pub id_token: Option<String>,
+    /// Print the SSO login URL instead of attempting to open a browser.
+    #[arg(long)]
+    pub no_browser: bool,
+    /// Timeout in seconds waiting for the browser OIDC callback.
+    #[arg(long, default_value_t = 120)]
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -320,6 +421,12 @@ pub struct LogsArgs {
     /// Maximum number of historical log chunks to fetch (when not using --follow).
     #[arg(long, default_value_t = 500)]
     pub limit: i64,
+    /// Case-insensitive keyword filter applied to log text.
+    #[arg(short = 'q', long = "query", alias = "grep")]
+    pub query: Option<String>,
+    /// Filter logs to a single stream (`stdout`, `stderr`, or `system`).
+    #[arg(long)]
+    pub stream: Option<String>,
     /// Follow live logs via SSE until the attempt completes.
     #[arg(short, long)]
     pub follow: bool,
@@ -327,7 +434,13 @@ pub struct LogsArgs {
 
 /// Runs a parsed `Cli` invocation against the remote Schedar HTTP API.
 pub async fn run_cli(cli: Cli) -> Result<()> {
-    let client = SchedarClient::new(&cli.server)?.with_token(cli.token);
+    let saved_token = if cli.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        credentials::load_token(&cli.server)
+    } else {
+        None
+    };
+    let effective_token = cli.token.or(saved_token);
+    let client = SchedarClient::new(&cli.server)?.with_token(effective_token);
     let json = cli.json;
 
     match cli.command {
@@ -471,8 +584,30 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Logs(args) => {
             let mut stdout = io::stdout().lock();
             if args.follow {
+                let query_lower = args
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase);
+                let stream_lower = args
+                    .stream
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase);
                 let done_status = client
                     .stream_attempt_logs(args.attempt_id, args.after_seq, |item| {
+                        if let Some(ref s) = stream_lower {
+                            if item.stream.to_lowercase() != *s {
+                                return;
+                            }
+                        }
+                        if let Some(ref q) = query_lower {
+                            if !item.text.to_lowercase().contains(q) {
+                                return;
+                            }
+                        }
                         output::print_log_item(&mut stdout, &item, json);
                     })
                     .await?;
@@ -481,7 +616,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
             } else {
                 let items = client
-                    .list_attempt_logs(args.attempt_id, args.after_seq, args.limit)
+                    .list_attempt_logs_filtered(
+                        args.attempt_id,
+                        args.after_seq,
+                        args.limit,
+                        args.query.as_deref(),
+                        args.stream.as_deref(),
+                    )
                     .await?;
                 output::print_log_list(&mut stdout, &items, json)?;
             }
@@ -560,7 +701,353 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 output::print_alert_deliveries(&deliveries, &namespace, json)?;
             }
         },
+        Commands::Login(args) => {
+            if let Some(id_token) = args.id_token {
+                let res = client.oidc_exchange(&id_token).await?;
+                credentials::save_token(&cli.server, &res.token)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let scope = if res.namespaces.is_empty() {
+                        "all namespaces".to_string()
+                    } else {
+                        res.namespaces.join(", ")
+                    };
+                    println!(
+                        "Logged in as {} (role: {}, namespaces: {}).",
+                        res.actor, res.role, scope
+                    );
+                }
+            } else {
+                let cfg = client.oidc_config().await?;
+                if !cfg.enabled {
+                    bail!("OIDC SSO is not enabled on {}", cli.server);
+                }
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .context("failed to bind local OIDC callback listener")?;
+                let port = listener.local_addr()?.port();
+                let redirect = format!("http://127.0.0.1:{port}/callback");
+                let login_url = format!(
+                    "{}/api/v1/auth/oidc/login?redirect={}",
+                    cli.server.trim_end_matches('/'),
+                    crate::client::url_encode_minimal(&redirect)
+                );
+                let provider = cfg.provider_name.unwrap_or_else(|| "SSO".to_string());
+                eprintln!("Open this URL to sign in with {provider}:\n  {login_url}");
+                if !args.no_browser {
+                    try_open_browser(&login_url);
+                }
+
+                let token = tokio::time::timeout(
+                    std::time::Duration::from_secs(args.timeout_secs.max(10)),
+                    wait_for_loopback_token(listener),
+                )
+                .await
+                .context("timed out waiting for SSO browser callback")??;
+                credentials::save_token(&cli.server, &token)?;
+                let authed = SchedarClient::new(&cli.server)?
+                    .with_token(Some(token))
+                    .auth_me()
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&authed)?);
+                } else {
+                    let scope = if authed.is_global || authed.namespaces.is_empty() {
+                        "all namespaces".to_string()
+                    } else {
+                        authed.namespaces.join(", ")
+                    };
+                    println!(
+                        "Logged in as {} (role: {}, namespaces: {}).",
+                        authed.actor, authed.role, scope
+                    );
+                }
+            }
+        }
+        Commands::Logout => {
+            let removed = credentials::remove_token(&cli.server)?;
+            if !json {
+                if removed {
+                    println!("Logged out from {}.", cli.server);
+                } else {
+                    println!("No saved credentials for {}.", cli.server);
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({ "server": cli.server, "removed": removed })
+                );
+            }
+        }
+        Commands::Whoami => {
+            let me = client.auth_me().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&me)?);
+            } else {
+                let scope = if me.is_global || me.namespaces.is_empty() {
+                    "all namespaces".to_string()
+                } else {
+                    me.namespaces.join(", ")
+                };
+                println!("Actor:      {}", me.actor);
+                println!("Role:       {}", me.role);
+                println!("Namespaces: {scope}");
+                println!(
+                    "Auth:       {}",
+                    if me.auth_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+            }
+        }
+        Commands::Apply(args) => {
+            let format_override = args
+                .format
+                .as_deref()
+                .map(ManifestFormat::from_str)
+                .transpose()?;
+            let resources = gitops::load_manifests(&gitops::LoadOptions {
+                paths: args.files,
+                recursive: args.recursive,
+                namespace_override: args.namespace.clone(),
+                env_subst: !args.no_env_subst,
+                format_override,
+            })?;
+            let target_namespaces = args.namespace.into_iter().collect();
+            let report = gitops::apply_manifests(
+                &client,
+                &resources,
+                &gitops::PlanOptions {
+                    prune: args.prune,
+                    target_namespaces,
+                },
+                args.dry_run,
+            )
+            .await?;
+            output::print_apply_report(&report, json)?;
+        }
+        Commands::Diff(args) => {
+            let format_override = args
+                .format
+                .as_deref()
+                .map(ManifestFormat::from_str)
+                .transpose()?;
+            let resources = gitops::load_manifests(&gitops::LoadOptions {
+                paths: args.files,
+                recursive: args.recursive,
+                namespace_override: args.namespace.clone(),
+                env_subst: !args.no_env_subst,
+                format_override,
+            })?;
+            let target_namespaces = args.namespace.into_iter().collect();
+            let plan = gitops::plan_manifests(
+                &client,
+                &resources,
+                &gitops::PlanOptions {
+                    prune: args.prune,
+                    target_namespaces,
+                },
+            )
+            .await?;
+            output::print_reconcile_plan(&plan, json)?;
+            if args.exit_code && plan.has_changes() {
+                return Err(anyhow::Error::new(gitops::DriftDetectedError));
+            }
+        }
+        Commands::Export(args) => {
+            let format = ManifestFormat::from_str(&args.format)?;
+            let kinds = gitops::parse_kinds_filter(&args.kinds)?;
+            let res = gitops::export_manifests(
+                &client,
+                &gitops::ExportOptions {
+                    namespace: args.namespace,
+                    kinds,
+                    format,
+                },
+            )
+            .await?;
+            for w in &res.warnings {
+                eprintln!("warning: {w}");
+            }
+            gitops::write_exported_manifests(&res, format, args.output.as_deref(), args.split)?;
+        }
     }
 
     Ok(())
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+async fn wait_for_loopback_token(listener: TcpListener) -> Result<String> {
+    let (mut socket, _) = listener.accept().await?;
+    let mut buf = vec![0u8; 4096];
+    let n = socket.read(&mut buf).await?;
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let target = req
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut token = None;
+    let mut err_msg = None;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("token=") {
+            token = Some(url_decode_simple(v));
+        } else if let Some(v) = pair.strip_prefix("error=") {
+            err_msg = Some(url_decode_simple(v));
+        }
+    }
+    let (status_line, body) = if token.is_some() {
+        (
+            "HTTP/1.1 200 OK",
+            "<html><body><h2>Schedar SSO login succeeded.</h2><p>You may close this tab and return to your terminal.</p></body></html>",
+        )
+    } else {
+        (
+            "HTTP/1.1 400 Bad Request",
+            "<html><body><h2>Schedar SSO login failed.</h2><p>Return to your terminal for details.</p></body></html>",
+        )
+    };
+    let resp = format!(
+        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    if let Some(err) = err_msg {
+        bail!("SSO login failed: {err}");
+    }
+    token
+        .filter(|t| !t.is_empty())
+        .context("OIDC callback did not include a token")
+}
+
+fn url_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(10 + b - b'a'),
+        b'A'..=b'F' => Some(10 + b - b'A'),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_logs_query_and_stream_filters() {
+        let id = Uuid::nil();
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "logs",
+            &id.to_string(),
+            "--query",
+            "timeout",
+            "--stream",
+            "stderr",
+            "--limit",
+            "200",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Logs(args) => {
+                assert_eq!(args.attempt_id, id);
+                assert_eq!(args.query.as_deref(), Some("timeout"));
+                assert_eq!(args.stream.as_deref(), Some("stderr"));
+                assert_eq!(args.limit, 200);
+                assert!(!args.follow);
+            }
+            _ => panic!("expected Logs command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "logs",
+            &id.to_string(),
+            "-q",
+            "err",
+            "--follow",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Logs(args) => {
+                assert_eq!(args.query.as_deref(), Some("err"));
+                assert!(args.follow);
+            }
+            _ => panic!("expected Logs command"),
+        }
+    }
+
+    #[test]
+    fn parse_login_logout_whoami() {
+        let cli = Cli::try_parse_from([
+            "schedarctl",
+            "login",
+            "--no-browser",
+            "--timeout-secs",
+            "30",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Login(args) => {
+                assert!(args.no_browser);
+                assert_eq!(args.timeout_secs, 30);
+                assert!(args.id_token.is_none());
+            }
+            _ => panic!("expected Login command"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["schedarctl", "logout"])
+                .unwrap()
+                .command,
+            Commands::Logout
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["schedarctl", "whoami"])
+                .unwrap()
+                .command,
+            Commands::Whoami
+        ));
+    }
 }

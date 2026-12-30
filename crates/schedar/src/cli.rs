@@ -50,6 +50,96 @@ pub enum Commands {
     Worker(WorkerArgs),
     /// Run database schema migrations and ensure the default namespace exists.
     Migrate(MigrateArgs),
+    /// Re-encrypt stored secrets online to a new master key version.
+    RotateKey(RotateKeyArgs),
+}
+
+/// Optional OIDC / SSO authentication settings shared by `standalone` and `server`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct OidcArgs {
+    /// OIDC issuer URL (enables SSO when set, e.g. `https://keycloak.example.com/realms/schedar`).
+    #[arg(long, env = "SCHEDAR_OIDC_ISSUER")]
+    pub oidc_issuer: Option<String>,
+
+    /// OIDC client ID.
+    #[arg(long, env = "SCHEDAR_OIDC_CLIENT_ID")]
+    pub oidc_client_id: Option<String>,
+
+    /// Optional OIDC client secret (omit for public PKCE clients).
+    #[arg(long, env = "SCHEDAR_OIDC_CLIENT_SECRET")]
+    pub oidc_client_secret: Option<String>,
+
+    /// Optional explicit OIDC callback URL (defaults to `<request-origin>/api/v1/auth/oidc/callback`).
+    #[arg(long, env = "SCHEDAR_OIDC_REDIRECT_URL")]
+    pub oidc_redirect_url: Option<String>,
+
+    /// Space-separated OAuth2 scopes requested during SSO login.
+    #[arg(
+        long,
+        default_value = "openid profile email",
+        env = "SCHEDAR_OIDC_SCOPES"
+    )]
+    pub oidc_scopes: String,
+
+    /// Expected JWT audience (`aud`); defaults to `--oidc-client-id`.
+    #[arg(long, env = "SCHEDAR_OIDC_AUDIENCE")]
+    pub oidc_audience: Option<String>,
+
+    /// Display name shown on the Web UI SSO sign-in button.
+    #[arg(long, default_value = "SSO", env = "SCHEDAR_OIDC_PROVIDER_NAME")]
+    pub oidc_provider_name: String,
+
+    /// Optional override for OIDC authorization endpoint URL.
+    #[arg(long, env = "SCHEDAR_OIDC_AUTH_URL")]
+    pub oidc_auth_url: Option<String>,
+
+    /// Optional override for OIDC token endpoint URL.
+    #[arg(long, env = "SCHEDAR_OIDC_TOKEN_URL")]
+    pub oidc_token_url: Option<String>,
+
+    /// Optional override for OIDC userinfo endpoint URL.
+    #[arg(long, env = "SCHEDAR_OIDC_USERINFO_URL")]
+    pub oidc_userinfo_url: Option<String>,
+
+    /// Optional override for OIDC JWKS endpoint URL.
+    #[arg(long, env = "SCHEDAR_OIDC_JWKS_URL")]
+    pub oidc_jwks_url: Option<String>,
+
+    /// JWT claim used as the Schedar actor username.
+    #[arg(long, default_value = "email", env = "SCHEDAR_OIDC_USERNAME_CLAIM")]
+    pub oidc_username_claim: String,
+
+    /// Dotted JWT claim path used for role mapping (e.g. `groups` or `realm_access.roles`).
+    #[arg(long, default_value = "groups", env = "SCHEDAR_OIDC_ROLE_CLAIM")]
+    pub oidc_role_claim: String,
+
+    /// Role mappings formatted as `claim=role,claim2=role2` (e.g. `sre=admin,devs=operator`).
+    #[arg(long, env = "SCHEDAR_OIDC_ROLE_MAP")]
+    pub oidc_role_map: Option<String>,
+
+    /// Fallback role when no `oidc_role_map` entry matches (`viewer`, `operator`, or `admin`).
+    #[arg(long, env = "SCHEDAR_OIDC_DEFAULT_ROLE")]
+    pub oidc_default_role: Option<String>,
+
+    /// Dotted JWT claim path used for namespace scope mapping.
+    #[arg(long, default_value = "groups", env = "SCHEDAR_OIDC_NAMESPACE_CLAIM")]
+    pub oidc_namespace_claim: String,
+
+    /// Namespace mappings formatted as `claim=ns1|ns2,platform=*`.
+    #[arg(long, env = "SCHEDAR_OIDC_NAMESPACE_MAP")]
+    pub oidc_namespace_map: Option<String>,
+
+    /// Fallback comma-separated namespaces when no `oidc_namespace_map` entry matches.
+    #[arg(long, env = "SCHEDAR_OIDC_DEFAULT_NAMESPACES")]
+    pub oidc_default_namespaces: Option<String>,
+
+    /// Secret used to encrypt PKCE state and sign SSO session tokens across replicas.
+    #[arg(long, env = "SCHEDAR_OIDC_SESSION_SECRET")]
+    pub oidc_session_secret: Option<String>,
+
+    /// Lifetime of issued SSO session tokens in seconds.
+    #[arg(long, default_value_t = 28_800, env = "SCHEDAR_OIDC_SESSION_TTL_SECS")]
+    pub oidc_session_ttl_secs: i64,
 }
 
 #[derive(Debug, Args)]
@@ -133,6 +223,9 @@ pub struct StandaloneArgs {
     /// Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
     #[arg(long, default_value_t = 0, env = "SCHEDAR_RETENTION_DAYS")]
     pub retention_days: u32,
+
+    #[command(flatten)]
+    pub oidc: OidcArgs,
 }
 
 #[derive(Debug, Args)]
@@ -220,6 +313,9 @@ pub struct ServerArgs {
     /// Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
     #[arg(long, default_value_t = 0, env = "SCHEDAR_RETENTION_DAYS")]
     pub retention_days: u32,
+
+    #[command(flatten)]
+    pub oidc: OidcArgs,
 }
 
 #[derive(Debug, Args)]
@@ -282,6 +378,33 @@ pub struct MigrateArgs {
         env = "SCHEDAR_DATABASE_URL"
     )]
     pub database_url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct RotateKeyArgs {
+    /// Database connection URL (`sqlite:...` or `postgres://...`).
+    #[arg(
+        long,
+        default_value = DEFAULT_DATABASE_URL,
+        env = "SCHEDAR_DATABASE_URL"
+    )]
+    pub database_url: String,
+
+    /// Multi-version master key ring (e.g. `v2:<key2>,v1:<key1>`).
+    #[arg(long, env = "SCHEDAR_SECRET_MASTER_KEY")]
+    pub secret_master_key: String,
+
+    /// Target master key version to re-encrypt secrets to (defaults to highest version in ring).
+    #[arg(long)]
+    pub target_version: Option<i32>,
+
+    /// Maximum secrets scanned per batch.
+    #[arg(long, default_value_t = 100)]
+    pub batch_size: i64,
+
+    /// Verify decrypt + re-encrypt in memory without writing changes to the database.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 pub fn parse_tags(raw: Option<&str>) -> Vec<String> {
