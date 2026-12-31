@@ -31,6 +31,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         ),
         log_archive_after_secs: args.log_archive_after_secs,
         retention_days: args.retention_days,
+        #[cfg(feature = "worker")]
         embedded_worker: None,
     })
     .await

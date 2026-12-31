@@ -1,0 +1,83 @@
+# Unified runtime configuration for Schedar HA Docker Compose stack.
+# Mounted read-only at /etc/schedar/schedar.yml for migrate, server, and worker services.
+#
+# Placeholders of the form `${NAME:-default}` are expanded from container environment
+# variables at startup (mapped from `.env` in docker-compose.yml without colliding with
+# `SCHEDAR_*` CLI env overrides). Use `$$` for a literal `$`.
+
+log_level: info
+
+# Optional OTLP/HTTP trace export
+# telemetry:
+#   otlp_endpoint: http://otel-collector:4318
+#   otlp_service_name: schedar
+
+database:
+  url: postgres://${POSTGRES_USER:-schedar}:${POSTGRES_PASSWORD:-schedar}@postgres:5432/${POSTGRES_DB:-schedar}
+
+server:
+  http_addr: 0.0.0.0:8080
+  grpc_addr: 0.0.0.0:50051
+  # Shared bearer token authenticating worker gRPC connections.
+  worker_token: "${WORKER_TOKEN:-}"
+  # Days to retain terminal executions, alert deliveries, and audit logs (0 disables GC).
+  retention_days: 30
+
+  auth:
+    enabled: false
+    admin_token: "${ADMIN_TOKEN:-}"
+    # 32-byte key (64-char hex or base64), or multi-version ring `v2:<key2>,v1:<key1>`.
+    secret_master_key: "${SECRET_MASTER_KEY:-}"
+    # Optional OIDC / SSO configuration
+    # oidc:
+    #   issuer: https://keycloak.example.com/realms/schedar
+    #   client_id: schedar
+    #   client_secret: "${OIDC_CLIENT_SECRET:-}"
+    #   provider_name: SSO
+    #   username_claim: email
+    #   role_claim: groups
+    #   role_map:
+    #     schedar-admins: admin
+    #     schedar-operators: operator
+    #   default_role: viewer
+    #   namespace_claim: groups
+    #   namespace_map:
+    #     platform: "*"
+    #   session_secret: "${OIDC_SESSION_SECRET:-}"
+    #   session_ttl_secs: 28800
+
+  # Optional gRPC TLS / mTLS for worker connections
+  # grpc_tls:
+  #   cert: /etc/schedar/tls/server.crt
+  #   key: /etc/schedar/tls/server.key
+  #   client_ca: /etc/schedar/tls/ca.crt
+
+  # Optional cold log archiving (file:// or s3://)
+  # log_archive:
+  #   uri: s3://schedar-logs/archive
+  #   s3_endpoint: http://minio:9000
+  #   s3_region: us-east-1
+  #   s3_access_key: "${LOG_ARCHIVE_ACCESS_KEY:-}"
+  #   s3_secret_key: "${LOG_ARCHIVE_SECRET_KEY:-}"
+  #   after_secs: 3600
+
+worker:
+  # Direct gRPC endpoint of the control plane. For multi-server HA, point this
+  # at your own HTTP/2-capable load balancer (Nginx, Caddy, Traefik, cloud LB).
+  server: http://server:50051
+  group: default
+  tags:
+    - linux
+    - docker-compose
+  max_slots: 8
+  executors:
+    - shell
+    - http
+    - grpc
+  shutdown_grace_ms: 30000
+  # Omit `worker.token` to automatically reuse `server.worker_token` above.
+  # tls:
+  #   ca: /etc/schedar/tls/ca.crt
+  #   cert: /etc/schedar/tls/worker.crt
+  #   key: /etc/schedar/tls/worker.key
+  #   domain: schedar.internal

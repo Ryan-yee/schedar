@@ -1,0 +1,60 @@
+x-schedar-server: &schedar-server
+  image: ${SCHEDAR_SERVER_IMAGE:-schedar-server:local}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: server
+  volumes:
+    - ./schedar.sqlite.yml:/etc/schedar/schedar.yml:ro
+  # Mapped to non-`SCHEDAR_*` variable names so YAML settings in schedar.sqlite.yml
+  # are never shadowed by clap env-var overrides.
+  environment:
+    WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
+    ADMIN_TOKEN: ${SCHEDAR_ADMIN_TOKEN:-}
+    SECRET_MASTER_KEY: ${SCHEDAR_SECRET_MASTER_KEY:-}
+
+x-schedar-worker: &schedar-worker
+  image: ${SCHEDAR_WORKER_IMAGE:-schedar-worker:local}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: worker
+  volumes:
+    - ./schedar.sqlite.yml:/etc/schedar/schedar.yml:ro
+  environment:
+    WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
+
+services:
+  server:
+    <<: *schedar-server
+    restart: unless-stopped
+    command: ["--config", "/etc/schedar/schedar.yml"]
+    ports:
+      - "${SCHEDAR_HTTP_PORT:-8080}:8080"
+      - "${SCHEDAR_GRPC_PORT:-50051}:50051"
+    volumes:
+      - ./schedar.sqlite.yml:/etc/schedar/schedar.yml:ro
+      - schedar-data:/var/lib/schedar
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/readyz >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  worker-1:
+    <<: *schedar-worker
+    restart: unless-stopped
+    command:
+      [
+        "--config",
+        "/etc/schedar/schedar.yml",
+        "--worker-key",
+        "worker-01",
+      ]
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  schedar-data:

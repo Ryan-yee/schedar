@@ -1,0 +1,43 @@
+# Unified runtime configuration for Schedar SQLite Docker Compose stack.
+# Mounted read-only at /etc/schedar/schedar.yml for server and worker services.
+#
+# Placeholders of the form `${NAME:-default}` are expanded from container environment
+# variables at startup (mapped from `.env` in docker-compose.sqlite.yml without
+# colliding with `SCHEDAR_*` CLI env overrides). Use `$$` for a literal `$`.
+
+log_level: info
+
+database:
+  # Local SQLite database stored inside the persistent `schedar-data` volume.
+  # SQLite supports a single control-plane `server` process (multiple workers are fine).
+  url: sqlite:///var/lib/schedar/schedar.db?mode=rwc
+
+server:
+  http_addr: 0.0.0.0:8080
+  grpc_addr: 0.0.0.0:50051
+  scheduler_id: ctrl-01
+  advertise_addr: server:50051
+  # Shared bearer token authenticating worker gRPC connections.
+  worker_token: "${WORKER_TOKEN:-}"
+  # Days to retain terminal executions, alert deliveries, and audit logs (0 disables GC).
+  retention_days: 30
+
+  auth:
+    enabled: false
+    admin_token: "${ADMIN_TOKEN:-}"
+    # 32-byte key (64-char hex or base64), or multi-version ring `v2:<key2>,v1:<key1>`.
+    secret_master_key: "${SECRET_MASTER_KEY:-}"
+
+worker:
+  server: http://server:50051
+  group: default
+  tags:
+    - linux
+    - docker-compose
+  max_slots: 8
+  executors:
+    - shell
+    - http
+    - grpc
+  shutdown_grace_ms: 30000
+  # Omit `worker.token` to automatically reuse `server.worker_token` above.

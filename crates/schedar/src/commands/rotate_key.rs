@@ -5,7 +5,7 @@ use schedar_core::{secret_aad, EnvelopeCiphertext, MasterKeyRing, Role};
 use schedar_storage::{NewAuditLog, RotateSecretCiphertext, SecretStore};
 
 use super::connect_and_migrate;
-use crate::cli::RotateKeyArgs;
+use crate::cli::{normalize_optional_token, RotateKeyArgs};
 
 /// Summary returned after an online key-rotation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +126,10 @@ pub async fn rotate_secrets_in_storage(
 }
 
 pub async fn run(args: RotateKeyArgs) -> Result<()> {
-    let ring = MasterKeyRing::parse(&args.secret_master_key)
-        .context("invalid --secret-master-key ring")?;
+    let raw_key = normalize_optional_token(args.secret_master_key).context(
+        "--secret-master-key (or SCHEDAR_SECRET_MASTER_KEY / server.auth.secret_master_key in config) is required",
+    )?;
+    let ring = MasterKeyRing::parse(&raw_key).context("invalid --secret-master-key ring")?;
     let target_version = args.target_version.unwrap_or_else(|| ring.active_version());
     let (storage, _ns) = connect_and_migrate(&args.database_url).await?;
     let report = rotate_secrets_in_storage(

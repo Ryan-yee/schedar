@@ -65,6 +65,53 @@ All flags support equivalent environment variables (`SCHEDAR_DATABASE_URL`, `SCH
 
 ---
 
+## Configuration File (`--config`)
+
+All `schedar` subcommands (`standalone`, `server`, `worker`, `migrate`, `rotate-key`) accept a YAML (`.yml`/`.yaml`) or TOML (`.toml`) runtime configuration file via `--config <path>` / `-c <path>` or `SCHEDAR_CONFIG`.
+
+Effective precedence (highest to lowest):
+1. Explicit CLI flags (for example, `--http-addr 0.0.0.0:9090`)
+2. Explicit environment variables (`SCHEDAR_*`, `RUST_LOG`)
+3. Values from `--config` / `SCHEDAR_CONFIG`
+4. Built-in defaults
+
+Values in the config file support `${VAR}` and `${VAR:-default}` environment variable interpolation (use `$$` for a literal `$`). Empty expansions leave unset optional settings untouched so built-in defaults continue to apply. A single unified file can be shared across `migrate`, `server`, and `worker` (when `worker.token` is omitted, `worker` falls back to `server.worker_token`):
+
+```yaml
+log_level: info
+
+database:
+  url: postgres://${POSTGRES_USER:-schedar}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-schedar}
+
+server:
+  http_addr: 0.0.0.0:8080
+  grpc_addr: 0.0.0.0:50051
+  worker_token: "${WORKER_TOKEN:-}"
+  retention_days: 30
+  auth:
+    enabled: false
+    admin_token: "${ADMIN_TOKEN:-}"
+    secret_master_key: "${SECRET_MASTER_KEY:-}"
+
+worker:
+  server: http://server:50051
+  group: default
+  tags: [linux, batch]
+  max_slots: 8
+  executors: [shell, http, grpc]
+  shutdown_grace_ms: 30000
+```
+
+Start roles with per-node identity overrides:
+
+```bash
+schedar --config /etc/schedar/schedar.yml migrate
+schedar --config /etc/schedar/schedar.yml server --scheduler-id ctrl-01 --advertise-addr 10.0.0.10:50051
+schedar --config /etc/schedar/schedar.yml worker --worker-key worker-01
+```
+
+---
+
 ## Security & Governance
 
 ### Envelope-Encrypted Secrets
@@ -99,12 +146,25 @@ schedar worker \
 
 ## Docker
 
-The repository includes a multi-stage [`Dockerfile`](../Dockerfile) that builds the Vite UI, compiles `schedar` and `schedarctl` in release mode, and runs as a non-root `schedar` user (`uid 10001`).
+The repository includes a multi-target [`Dockerfile`](../Dockerfile) producing three role-trimmed images running as non-root user `schedar` (`uid 10001`):
 
-Build and run standalone with a persistent volume:
+| Image | `--target` | Binary | Contents |
+| --- | --- | --- | --- |
+| `ghcr.io/ryan-yee/schedar` | `standalone` (default) | `schedar` + `schedarctl` | Control plane + embedded UI + embedded worker + `migrate`/`rotate-key` |
+| `ghcr.io/ryan-yee/schedar-server` | `server` | `schedar-server` + `schedarctl` | Control plane + embedded UI + `migrate`/`rotate-key` (no worker executors) |
+| `ghcr.io/ryan-yee/schedar-worker` | `worker` | `schedar-worker` | Worker agent only (no UI, DB drivers, HTTP server, or `curl`) |
+
+Build locally:
 
 ```bash
 docker build -t schedar:local .
+docker build --target server -t schedar-server:local .
+docker build --target worker -t schedar-worker:local .
+```
+
+Run standalone with a persistent volume:
+
+```bash
 docker run --rm \
   -p 8080:8080 \
   -p 50051:50051 \
@@ -112,11 +172,17 @@ docker run --rm \
   schedar:local
 ```
 
-Override the container command for `migrate`, `server`, or `worker` roles as needed:
+Run dedicated `server`, `migrate`, or `worker` images:
 
 ```bash
-docker run --rm schedar:local migrate \
+docker run --rm schedar-server:local migrate \
   --database-url "postgres://user:pass@db.internal:5432/schedar"
+
+docker run -d -p 8080:8080 -p 50051:50051 schedar-server:local \
+  --config /etc/schedar/schedar.yml
+
+docker run -d schedar-worker:local \
+  --config /etc/schedar/schedar.yml --worker-key worker-01
 ```
 
 ---
@@ -126,9 +192,36 @@ docker run --rm schedar:local migrate \
 Official manifests and observability assets live under [`../deploy`](../deploy/README.md):
 
 - **Kubernetes Helm Chart**: [`../deploy/helm/schedar`](../deploy/helm/schedar) — `migrate` Job or InitContainer, multi-replica `server` Deployment, `worker` Deployment, Ingress, HPA, PDB, TLS/mTLS mounts, and Prometheus `ServiceMonitor`.
-- **Docker Compose (HA)**: [`../deploy/compose`](../deploy/compose) — PostgreSQL 16, two stateless servers behind Nginx (HTTP/SSE + gRPC HTTP/2), two workers, and an optional `--profile monitoring` stack (Prometheus).
+- **Docker Compose**: [`../deploy/compose`](../deploy/compose/README.md) — PostgreSQL and SQLite Compose stacks driven by YAML configs with no bundled load balancer or monitoring container.
 - **Linux `systemd`**: [`../deploy/systemd`](../deploy/systemd) — hardened unit files and environment templates for `standalone`, `server`, and `worker`.
 - **Benchmark Suite**: [`../benches`](../benches/README.md) — `schedar-bench` for measuring Cron/DST math, storage throughput, DAG expansion/fan-in/`dynamic_map` cascades, and end-to-end gRPC dispatch latency.
+
+---
+
+## Docker Compose
+
+Two Compose stacks live under [`deploy/compose/`](../deploy/compose/README.md) with no bundled load balancer or monitoring container:
+
+- **PostgreSQL** (`docker-compose.yml` + `schedar.yml`): `postgres` 16, one-shot `migrate`, `server`, `worker-1`, and `worker-2`.
+- **SQLite** (`docker-compose.sqlite.yml` + `schedar.sqlite.yml`): single `server` (auto-migrates into the `schedar-data` volume) and `worker-1`.
+
+```bash
+cp deploy/compose/.env.example deploy/compose/.env
+
+# PostgreSQL stack
+docker compose -f deploy/compose/docker-compose.yml up -d
+
+# Or SQLite stack
+docker compose -f deploy/compose/docker-compose.sqlite.yml up -d
+```
+
+Edit [`deploy/compose/schedar.yml`](../deploy/compose/schedar.yml) (or [`deploy/compose/schedar.sqlite.yml`](../deploy/compose/schedar.sqlite.yml)) for runtime settings and `deploy/compose/.env` for ports, image tag, and secrets. Each `server` exposes `/metrics` for external scrapers such as Prometheus or VictoriaMetrics.
+
+### Multi-Server HA & Load Balancers
+
+PostgreSQL supports multiple `schedar server` replicas behind any load balancer you prefer (Nginx, Caddy, Traefik, HAProxy, or a cloud LB):
+- **HTTP (`8080`)**: Disable proxy buffering and use a long read timeout (for example, `3600s`) on SSE log stream routes (`/api/v1/attempts/:id/logs/stream`).
+- **gRPC (`50051`)**: Enable HTTP/2 and long read/send timeouts (for example, `3600s`) for bidirectional worker streams, and point `worker.server` at the LB endpoint.
 
 ---
 

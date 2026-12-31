@@ -165,7 +165,7 @@ pub fn spawn_tls_incoming(
     ReceiverStream::new(rx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "worker"))]
 mod tests {
     use std::process::Command;
 

@@ -161,7 +161,11 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin schedar --bin schedarctl
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p schedar --bin schedar
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features --features server -p schedar --bin schedar-server
+          cargo build --release --locked --target ${{ matrix.target }} --no-default-features --features worker -p schedar --bin schedar-worker
+          cargo build --release --locked --target ${{ matrix.target }} -p schedar-cli --bin schedarctl
 
       - name: Package archive and checksum
         env:
@@ -171,7 +175,12 @@ jobs:
           set -euo pipefail
           STAGE="schedar-${TAG}-${TARGET}"
           mkdir -p "$STAGE" dist-release
-          cp "target/${TARGET}/release/schedar" "target/${TARGET}/release/schedarctl" "$STAGE/"
+          cp \
+            "target/${TARGET}/release/schedar" \
+            "target/${TARGET}/release/schedar-server" \
+            "target/${TARGET}/release/schedar-worker" \
+            "target/${TARGET}/release/schedarctl" \
+            "$STAGE/"
           cp README.md LICENSE CHANGELOG.md "$STAGE/"
           tar -czf "dist-release/${STAGE}.tar.gz" "$STAGE"
           cd dist-release
@@ -220,9 +229,19 @@ jobs:
           files: dist-release/*
 
   docker:
-    name: Publish Container Image (GHCR)
+    name: Publish Container Images (${{ matrix.image }})
     needs: [verify-tag, build-ui]
     if: needs.verify-tag.outputs.is_tag_push == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: schedar
+            target: standalone
+          - image: schedar-server
+            target: server
+          - image: schedar-worker
+            target: worker
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -242,7 +261,7 @@ jobs:
         name: Extract Docker metadata
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -252,12 +271,13 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
 
   publish-rust-sdk:
     name: Publish Rust SDK (crates.io)

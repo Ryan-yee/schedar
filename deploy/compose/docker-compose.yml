@@ -1,37 +1,31 @@
-name: schedar-ha
+x-schedar-server: &schedar-server
+  image: ${SCHEDAR_SERVER_IMAGE:-schedar-server:local}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: server
+  volumes:
+    - ./schedar.yml:/etc/schedar/schedar.yml:ro
+  # Mapped to non-`SCHEDAR_*` variable names so YAML settings in schedar.yml are
+  # never shadowed by clap env-var overrides.
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-schedar}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-schedar}
+    POSTGRES_DB: ${POSTGRES_DB:-schedar}
+    WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
+    ADMIN_TOKEN: ${SCHEDAR_ADMIN_TOKEN:-}
+    SECRET_MASTER_KEY: ${SCHEDAR_SECRET_MASTER_KEY:-}
 
-x-server-common: &server-common
-  image: ${SCHEDAR_IMAGE:-ghcr.io/ryan-yee/schedar:0.3.1}
-  restart: unless-stopped
-  depends_on:
-    schedar-migrate:
-      condition: service_completed_successfully
-  environment: &server-env
-    RUST_LOG: ${RUST_LOG:-info}
-    SCHEDAR_DATABASE_URL: postgres://${POSTGRES_USER:-schedar}:${POSTGRES_PASSWORD:-schedar}@postgres:5432/${POSTGRES_DB:-schedar}
-    SCHEDAR_AUTH_ENABLED: ${SCHEDAR_AUTH_ENABLED:-false}
-    SCHEDAR_ADMIN_TOKEN: ${SCHEDAR_ADMIN_TOKEN:-}
-    SCHEDAR_WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
-    SCHEDAR_SECRET_MASTER_KEY: ${SCHEDAR_SECRET_MASTER_KEY:-}
-    SCHEDAR_RETENTION_DAYS: ${SCHEDAR_RETENTION_DAYS:-0}
-    SCHEDAR_OTLP_ENDPOINT: ${SCHEDAR_OTLP_ENDPOINT:-}
-    SCHEDAR_OTLP_SERVICE_NAME: ${SCHEDAR_OTLP_SERVICE_NAME:-schedar}
-
-x-worker-common: &worker-common
-  image: ${SCHEDAR_IMAGE:-ghcr.io/ryan-yee/schedar:0.3.1}
-  restart: unless-stopped
-  depends_on:
-    - nginx
-  command: ["worker"]
-  environment: &worker-env
-    RUST_LOG: ${RUST_LOG:-info}
-    SCHEDAR_SERVER: http://nginx:50051
-    SCHEDAR_WORKER_GROUP: ${SCHEDAR_WORKER_GROUP:-default}
-    SCHEDAR_WORKER_TAGS: ${SCHEDAR_WORKER_TAGS:-linux,docker}
-    SCHEDAR_MAX_SLOTS: ${SCHEDAR_MAX_SLOTS:-8}
-    SCHEDAR_WORKER_EXECUTORS: ${SCHEDAR_WORKER_EXECUTORS:-shell,http,grpc}
-    SCHEDAR_SHUTDOWN_GRACE_MS: ${SCHEDAR_SHUTDOWN_GRACE_MS:-30000}
-    SCHEDAR_WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
+x-schedar-worker: &schedar-worker
+  image: ${SCHEDAR_WORKER_IMAGE:-schedar-worker:local}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: worker
+  volumes:
+    - ./schedar.yml:/etc/schedar/schedar.yml:ro
+  environment:
+    WORKER_TOKEN: ${SCHEDAR_WORKER_TOKEN:-change-me-worker-token}
 
 services:
   postgres:
@@ -44,75 +38,77 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-schedar} -d ${POSTGRES_DB:-schedar}"]
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-schedar} -d ${POSTGRES_DB:-schedar}",
+        ]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  schedar-migrate:
-    image: ${SCHEDAR_IMAGE:-ghcr.io/ryan-yee/schedar:0.3.1}
+  migrate:
+    <<: *schedar-server
     restart: "no"
+    command: ["--config", "/etc/schedar/schedar.yml", "migrate"]
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["migrate"]
-    environment:
-      RUST_LOG: ${RUST_LOG:-info}
-      SCHEDAR_DATABASE_URL: postgres://${POSTGRES_USER:-schedar}:${POSTGRES_PASSWORD:-schedar}@postgres:5432/${POSTGRES_DB:-schedar}
 
-  schedar-server-1:
-    <<: *server-common
-    command: ["server", "--http-addr", "0.0.0.0:8080", "--grpc-addr", "0.0.0.0:50051"]
-    environment:
-      <<: *server-env
-      SCHEDAR_SCHEDULER_ID: ctrl-01
-      SCHEDAR_ADVERTISE_ADDR: schedar-server-1:50051
-
-  schedar-server-2:
-    <<: *server-common
-    command: ["server", "--http-addr", "0.0.0.0:8080", "--grpc-addr", "0.0.0.0:50051"]
-    environment:
-      <<: *server-env
-      SCHEDAR_SCHEDULER_ID: ctrl-02
-      SCHEDAR_ADVERTISE_ADDR: schedar-server-2:50051
-
-  nginx:
-    image: nginx:1.27-alpine
+  server:
+    <<: *schedar-server
     restart: unless-stopped
-    depends_on:
-      - schedar-server-1
-      - schedar-server-2
     ports:
       - "${SCHEDAR_HTTP_PORT:-8080}:8080"
       - "${SCHEDAR_GRPC_PORT:-50051}:50051"
-    volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
-
-  schedar-worker-1:
-    <<: *worker-common
-    environment:
-      <<: *worker-env
-      SCHEDAR_WORKER_KEY: worker-01
-
-  schedar-worker-2:
-    <<: *worker-common
-    environment:
-      <<: *worker-env
-      SCHEDAR_WORKER_KEY: worker-02
-
-  prometheus:
-    image: prom/prometheus:v2.54.1
-    profiles: ["monitoring"]
-    restart: unless-stopped
+    command:
+      [
+        "--config",
+        "/etc/schedar/schedar.yml",
+        "--scheduler-id",
+        "ctrl-01",
+        "--advertise-addr",
+        "server:50051",
+      ]
     depends_on:
-      - schedar-server-1
-      - schedar-server-2
-    ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/readyz >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  worker-1:
+    <<: *schedar-worker
+    restart: unless-stopped
+    command:
+      [
+        "--config",
+        "/etc/schedar/schedar.yml",
+        "--worker-key",
+        "worker-01",
+      ]
+    depends_on:
+      server:
+        condition: service_healthy
+
+  worker-2:
+    <<: *schedar-worker
+    restart: unless-stopped
+    command:
+      [
+        "--config",
+        "/etc/schedar/schedar.yml",
+        "--worker-key",
+        "worker-02",
+      ]
+    depends_on:
+      server:
+        condition: service_healthy
 
 volumes:
   postgres-data:
-  prometheus-data:

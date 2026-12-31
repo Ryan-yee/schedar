@@ -5,7 +5,7 @@ This directory contains production-ready deployment manifests and observability 
 | Directory | Purpose |
 | --- | --- |
 | [`./helm/schedar`](./helm/schedar) | Official Helm chart (`migrate` Job/InitContainer, HA `server` Deployment, `worker` Deployment, Ingress, HPA, PDB, Prometheus `ServiceMonitor`). |
-| [`./compose`](./compose) | High-availability Docker Compose stack (PostgreSQL 16, two stateless servers, Nginx HTTP/SSE/gRPC LB, two workers, optional Prometheus profile). |
+| [`./compose`](./compose) | Docker Compose stacks driven by YAML configs (PostgreSQL and SQLite variants, using the split `schedar-server` / `schedar-worker` images with no bundled LB or monitoring container). |
 | [`./systemd`](./systemd) | Hardened `systemd` unit files and environment templates for bare-metal / VM Linux deployments (`standalone`, `server`, `worker`). |
 
 ---
@@ -25,13 +25,14 @@ helm upgrade --install schedar ./deploy/helm/schedar \
   --set auth.secretMasterKey="$(openssl rand -hex 32)"
 ```
 
-### Docker Compose (HA + optional monitoring)
+### Docker Compose (PostgreSQL or SQLite)
 
 ```bash
 cp deploy/compose/.env.example deploy/compose/.env
+# PostgreSQL stack:
 docker compose -f deploy/compose/docker-compose.yml up -d
-# With Prometheus:
-docker compose -f deploy/compose/docker-compose.yml --profile monitoring up -d
+# Or lightweight SQLite stack:
+docker compose -f deploy/compose/docker-compose.sqlite.yml up -d
 ```
 
 ### Linux (`systemd`)

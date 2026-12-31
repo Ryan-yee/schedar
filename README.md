@@ -90,9 +90,16 @@ All `schedarctl` commands accept `--json` for machine-readable output and respec
 
 ### 4. Docker
 
+Three role-trimmed images are built from the multi-target [Dockerfile](./Dockerfile): `schedar` (default standalone), `schedar-server` (control plane + UI + `migrate`/`rotate-key`), and `schedar-worker` (worker agent only, without UI or DB drivers).
+
 ```bash
+# All-in-one standalone
 docker build -t schedar:local .
 docker run --rm -p 8080:8080 -p 50051:50051 -v schedar-data:/var/lib/schedar schedar:local
+
+# Split server & worker images
+docker build --target server -t schedar-server:local .
+docker build --target worker -t schedar-worker:local .
 ```
 
 ---

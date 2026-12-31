@@ -4,36 +4,69 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["server", "worker"]
+server = [
+    "dep:schedar-api",
+    "dep:schedar-scheduler",
+    "dep:schedar-storage",
+    "dep:async-trait",
+    "dep:axum",
+    "dep:futures",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:tokio-rustls",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:uuid",
+]
+worker = ["dep:schedar-worker"]
+
+[[bin]]
+name = "schedar"
+path = "src/main.rs"
+required-features = ["server", "worker"]
+
+[[bin]]
+name = "schedar-server"
+path = "src/bin/schedar-server.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "schedar-worker"
+path = "src/bin/schedar-worker.rs"
+required-features = ["worker"]
+
 [dependencies]
-schedar-api = { workspace = true }
-schedar-cli = { workspace = true }
 schedar-core = { workspace = true }
-schedar-proto = { workspace = true }
-schedar-scheduler = { workspace = true }
-schedar-storage = { workspace = true }
-schedar-worker = { workspace = true }
+schedar-api = { workspace = true, optional = true }
+schedar-scheduler = { workspace = true, optional = true }
+schedar-storage = { workspace = true, optional = true }
+schedar-worker = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
-async-trait = { workspace = true }
-axum = { workspace = true }
+async-trait = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
 clap = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 hex = { workspace = true }
 metrics = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yml = { workspace = true }
 tokio = { workspace = true }
-tokio-rustls = { workspace = true }
-tokio-stream = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
 tokio-util = { workspace = true }
-tonic = { workspace = true }
+toml = { workspace = true }
+tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64 = { workspace = true }

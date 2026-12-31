@@ -62,6 +62,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy (feature-isolated binaries)
+        run: |
+          cargo clippy --locked --no-default-features --features server -p schedar --bin schedar-server -- -D warnings
+          cargo clippy --locked --no-default-features --features worker -p schedar --bin schedar-worker -- -D warnings
+
       - name: Run tests
         run: cargo test --workspace --locked
 

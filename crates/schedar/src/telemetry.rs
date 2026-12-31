@@ -12,8 +12,35 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
+
+/// Initializes the global `tracing` subscriber with optional OTLP/HTTP trace export.
+pub fn init_tracing(log_level: &str, otlp_endpoint: Option<String>, otlp_service_name: String) {
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(log_level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt_layer = tracing_subscriber::fmt::layer().with_target(true);
+
+    if let Some(ep) = otlp_endpoint.filter(|s| !s.trim().is_empty()) {
+        let otlp_layer = OtlpTraceLayer::spawn(OtlpConfig {
+            endpoint: ep,
+            service_name: otlp_service_name,
+        });
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .with(otlp_layer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .try_init();
+    }
+}
 
 const CHANNEL_CAPACITY: usize = 4096;
 const FLUSH_BATCH_SIZE: usize = 64;

@@ -1,9 +1,10 @@
 //! `clap` CLI definitions and argument parsing helpers for `schedar`.
 
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::{bail, Context as _, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use schedar_core::ExecutorType;
 
 pub const DEFAULT_DATABASE_URL: &str = "sqlite://./schedar.db?mode=rwc";
@@ -11,14 +12,13 @@ pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
 pub const DEFAULT_GRPC_ADDR: &str = "127.0.0.1:50051";
 pub const DEFAULT_GRPC_URL: &str = "http://127.0.0.1:50051";
 
-/// Schedar distributed job and DAG scheduler.
-#[derive(Debug, Parser)]
-#[command(
-    name = "schedar",
-    version,
-    about = "Schedar distributed job and DAG scheduler"
-)]
-pub struct Cli {
+/// Global options shared by `schedar`, `schedar-server`, and `schedar-worker`.
+#[derive(Debug, Clone, Args)]
+pub struct GlobalArgs {
+    /// Path to a YAML or TOML configuration file (CLI flags and env vars take precedence).
+    #[arg(short = 'c', long, global = true, env = "SCHEDAR_CONFIG")]
+    pub config: Option<PathBuf>,
+
     /// Tracing log level filter (overridden by RUST_LOG when set).
     #[arg(long, global = true, default_value = "info", env = "RUST_LOG")]
     pub log_level: String,
@@ -35,9 +35,125 @@ pub struct Cli {
         env = "SCHEDAR_OTLP_SERVICE_NAME"
     )]
     pub otlp_service_name: String,
+}
+
+/// Schedar distributed job and DAG scheduler.
+#[derive(Debug, Parser)]
+#[command(
+    name = "schedar",
+    version,
+    about = "Schedar distributed job and DAG scheduler"
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// Dedicated `schedar-server` binary CLI (runs control plane by default, plus `migrate`/`rotate-key`).
+#[derive(Debug, Parser)]
+#[command(
+    name = "schedar-server",
+    version,
+    about = "Schedar control-plane server (HTTP/UI + gRPC + scheduler)"
+)]
+pub struct ServerBinCli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    #[command(flatten)]
+    pub server: ServerArgs,
+
+    #[command(subcommand)]
+    pub command: Option<ServerBinCommands>,
+}
+
+impl ServerBinCli {
+    pub fn parse_with_matches() -> (Self, ArgMatches) {
+        let matches = Self::command().get_matches();
+        let cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        (cli, matches)
+    }
+
+    #[cfg(test)]
+    pub fn try_parse_with_matches<I, T>(
+        itr: I,
+    ) -> std::result::Result<(Self, ArgMatches), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(itr)?;
+        let cli = Self::from_arg_matches(&matches)?;
+        Ok((cli, matches))
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerBinCommands {
+    /// Run database schema migrations and ensure the default namespace exists.
+    Migrate(MigrateArgs),
+    /// Re-encrypt stored secrets online to a new master key version.
+    RotateKey(RotateKeyArgs),
+}
+
+/// Dedicated `schedar-worker` binary CLI (worker agent only).
+#[derive(Debug, Parser)]
+#[command(
+    name = "schedar-worker",
+    version,
+    about = "Schedar remote worker agent"
+)]
+pub struct WorkerBinCli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    #[command(flatten)]
+    pub worker: WorkerArgs,
+}
+
+impl WorkerBinCli {
+    pub fn parse_with_matches() -> (Self, ArgMatches) {
+        let matches = Self::command().get_matches();
+        let cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        (cli, matches)
+    }
+
+    #[cfg(test)]
+    pub fn try_parse_with_matches<I, T>(
+        itr: I,
+    ) -> std::result::Result<(Self, ArgMatches), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(itr)?;
+        let cli = Self::from_arg_matches(&matches)?;
+        Ok((cli, matches))
+    }
+}
+
+impl Cli {
+    pub fn parse_with_matches() -> (Self, ArgMatches) {
+        let matches = Self::command().get_matches();
+        let cli = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        (cli, matches)
+    }
+
+    #[cfg(test)]
+    pub fn try_parse_with_matches<I, T>(
+        itr: I,
+    ) -> std::result::Result<(Self, ArgMatches), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(itr)?;
+        let cli = Self::from_arg_matches(&matches)?;
+        Ok((cli, matches))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -392,7 +508,7 @@ pub struct RotateKeyArgs {
 
     /// Multi-version master key ring (e.g. `v2:<key2>,v1:<key1>`).
     #[arg(long, env = "SCHEDAR_SECRET_MASTER_KEY")]
-    pub secret_master_key: String,
+    pub secret_master_key: Option<String>,
 
     /// Target master key version to re-encrypt secrets to (defaults to highest version in ring).
     #[arg(long)]
@@ -449,7 +565,7 @@ mod tests {
     #[test]
     fn parse_standalone_defaults_and_overrides() {
         let cli = Cli::try_parse_from(["schedar", "standalone"]).unwrap();
-        assert_eq!(cli.log_level, "info");
+        assert_eq!(cli.global.log_level, "info");
         match cli.command {
             Commands::Standalone(args) => {
                 assert_eq!(args.database_url, DEFAULT_DATABASE_URL);
@@ -487,7 +603,7 @@ mod tests {
             "8",
         ])
         .unwrap();
-        assert_eq!(cli.log_level, "debug");
+        assert_eq!(cli.global.log_level, "debug");
         match cli.command {
             Commands::Standalone(args) => {
                 assert_eq!(args.database_url, "sqlite::memory:");
