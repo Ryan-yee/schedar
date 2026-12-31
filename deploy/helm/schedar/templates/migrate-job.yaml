@@ -34,8 +34,8 @@ spec:
         fsGroup: 10001
       containers:
         - name: migrate
-          image: {{ include "schedar.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "schedar.serverImage" . | quote }}
+          imagePullPolicy: {{ include "schedar.serverImagePullPolicy" . }}
           args:
             - migrate
           securityContext:

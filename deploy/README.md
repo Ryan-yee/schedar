@@ -1,6 +1,6 @@
 # Schedar Deployment Manifests
 
-This directory contains production-ready deployment manifests and observability templates for **Schedar** (`v0.3.1`).
+This directory contains production-ready deployment manifests and observability templates for **Schedar** (`v0.4.0`).
 
 | Directory | Purpose |
 | --- | --- |

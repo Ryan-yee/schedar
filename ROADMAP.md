@@ -2,9 +2,9 @@
 
 This document outlines the direction and planned milestones for **Schedar**.
 
-> Current release: **`v0.3.1`**
+> Current release: **`v0.4.0`**
 >
-> Items beyond `v0.3.x` are directional and subject to reprioritization based on production usage and community feedback.
+> Items beyond `v0.4.x` are directional and subject to reprioritization based on production usage and community feedback.
 
 ---
 
@@ -31,38 +31,16 @@ Full release notes are maintained in [`CHANGELOG.md`](./CHANGELOG.md).
   - DAG workflow engine with immutable `workflow_versions`, UI-invariant SHA-256 checksums, conditional fan-in edges, `skipped` cascades, and declarative `dynamic_map` (ForEach) sliding concurrency windows.
   - Execution rerun (`from_failed`/`from_nodes` with output reuse), DST-aware batch backfills, persisted `TaskProgress`, HMAC-SHA256 inbound webhook triggers, cross-workflow terminal event triggers, online worker drain/resume, and `--retention-days` history GC.
   - Interactive SVG DAG editor, live execution topology drawer, task progress bars, `Backfills`/`Triggers` views, and 6 official Worker SDKs (Rust, Go, Python, Java, C++, C#) verified by a unified conformance suite (see [Multi-Language SDKs](./docs/sdks.md)).
+- [x] **`v0.4.0` — Production Readiness, Multi-Tenant Governance & GitOps**
+  - Sticky-less cross-node SSE log streaming via PostgreSQL `LISTEN/NOTIFY` with DB tail fallback, additional Prometheus metrics (`schedar_dispatch_latency_seconds`, `schedar_executions_total`, `schedar_task_attempts_total`), log keyword search, and Web UI retention policy visibility.
+  - Namespace-scoped RBAC, SSO / OIDC integration for the Web UI and `schedarctl`, and multi-version secret master key ring with online `rotate-key`.
+  - GitOps declarative YAML/TOML resource schemas and `schedarctl apply -f` / `diff` / `export` workflow, plus unified YAML/TOML runtime configuration (`--config` / `SCHEDAR_CONFIG`).
+  - Official deployment manifests under `deploy/` (Helm Chart, PostgreSQL & SQLite Docker Compose stacks, hardened `systemd` units), role-trimmed binaries and Docker images (`schedar`, `schedar-server`, `schedar-worker`), and the `benches/` (`schedar-bench`) benchmark suite.
+  - Decomposed `Storage` domain sub-traits and modularized oversized `dag`, workflow storage, and UI components.
 
 ---
 
-## `v0.4` — Production Readiness, Multi-Tenant Governance & GitOps *(Next)*
-
-The focus of `v0.4` shifts from expanding core primitives to making Schedar operationally rock-solid for multi-team production deployments.
-
-### Stateless HA & Cloud-Native Delivery
-- [ ] **Sticky-less cross-node SSE log streaming**: Broadcast live log chunks across control-plane replicas via PostgreSQL `LISTEN/NOTIFY` (with DB tail fallback) so any `schedar server` behind a load balancer can stream active attempts.
-- [ ] **Official deployment manifests under `deploy/`**:
-  - Helm Chart supporting `migrate` Job/InitContainer, multi-replica `server`, independent `worker` Deployment, HPA/PDB, and Prometheus `ServiceMonitor`.
-  - Production Docker Compose setup (PostgreSQL + multiple servers + workers) and `systemd` unit files.
-  - Pre-built Grafana dashboard JSON covering scheduling lag, dispatch latency, worker saturation, and alert deliveries.
-- [ ] **Benchmark suite (`benches/`)**: Reproducible benchmarks for trigger lag, dispatch latency, and large DAG expansion throughput on both SQLite and PostgreSQL.
-- [ ] **Observability completeness**: Add remaining Prometheus metrics (`schedar_dispatch_latency_seconds`, `schedar_executions_total`, `schedar_task_attempts_total`), log keyword search, and retention policy visibility in the Web UI.
-
-### Multi-Tenant Security & Governance
-- [ ] **Namespace-scoped RBAC**: Bind API keys and principals to specific namespaces so `viewer`, `operator`, and `admin` roles are isolated per team/project.
-- [ ] **SSO / OIDC integration**: Connect the Web UI and `schedarctl` to enterprise identity providers (Keycloak, Okta, GitHub, Feishu, etc.) with claim-to-role and namespace mapping.
-- [ ] **Secret master key rotation**: Support multi-version master keys for decryption and online re-encryption via `schedar rotate-key`.
-
-### GitOps & Declarative Configuration
-- [x] **Declarative resource schemas**: Define Jobs, Workflows, Alert Channels, and Triggers in version-controlled YAML/TOML manifests.
-- [x] **Declarative CLI workflow**: Add `schedarctl apply -f`, `schedarctl diff`, and `schedarctl export` to enable Git-reviewed CI/CD management.
-
-### Architecture & Codebase Modularity
-- [x] **Decompose the `Storage` trait**: Split `Storage` into domain-focused sub-traits (`NamespaceStore`, `JobStore`, `WorkflowStore`, `ExecutionStore`, `WorkerStore`, `SecretStore`, `AlertStore`, `BackfillStore`) following the Interface Segregation Principle.
-- [x] **Modularize oversized source files**: Break up large files (`crates/schedar-storage/src/sqlite/workflows.rs`, `crates/schedar-storage/src/postgres/workflows.rs`, `crates/schedar-core/src/dag.rs`, `ui/src/components/DagEditor.tsx`, and `ui/src/components/JobModal.tsx`) into cohesive submodules to lower contributor friction.
-
----
-
-## `v0.5` — Advanced Orchestration & Ecosystem
+## `v0.5` — Advanced Orchestration & Ecosystem *(Next)*
 
 ### Smarter Dispatch & Concurrency Controls
 - [ ] **Worker load-balancing strategies**: Support least-loaded, round-robin, and resource-aware placement instead of filling candidate workers sequentially.

@@ -60,10 +60,31 @@ Create the name of the service account to use.
 {{- end }}
 
 {{/*
-Resolve the container image reference.
+Resolve the control-plane server image reference (also used by migrate).
 */}}
-{{- define "schedar.image" -}}
-{{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- define "schedar.serverImage" -}}
+{{- printf "%s:%s" .Values.server.image.repository (.Values.server.image.tag | default .Values.image.tag | default .Chart.AppVersion) }}
+{{- end }}
+
+{{/*
+Resolve the control-plane server image pull policy.
+*/}}
+{{- define "schedar.serverImagePullPolicy" -}}
+{{- .Values.server.image.pullPolicy | default .Values.image.pullPolicy }}
+{{- end }}
+
+{{/*
+Resolve the worker agent image reference.
+*/}}
+{{- define "schedar.workerImage" -}}
+{{- printf "%s:%s" .Values.worker.image.repository (.Values.worker.image.tag | default .Values.image.tag | default .Chart.AppVersion) }}
+{{- end }}
+
+{{/*
+Resolve the worker agent image pull policy.
+*/}}
+{{- define "schedar.workerImagePullPolicy" -}}
+{{- .Values.worker.image.pullPolicy | default .Values.image.pullPolicy }}
 {{- end }}
 
 {{/*

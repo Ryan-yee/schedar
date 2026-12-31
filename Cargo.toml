@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -24,14 +24,14 @@ homepage = "https://schedar.dev"
 
 [workspace.dependencies]
 # Internal workspace crates
-schedar-core = { version = "0.3.1", path = "crates/schedar-core" }
-schedar-proto = { version = "0.3.1", path = "crates/schedar-proto" }
-schedar-storage = { version = "0.3.1", path = "crates/schedar-storage" }
-schedar-scheduler = { version = "0.3.1", path = "crates/schedar-scheduler" }
-schedar-api = { version = "0.3.1", path = "crates/schedar-api" }
-schedar-worker = { version = "0.3.1", path = "crates/schedar-worker" }
-schedar-sdk = { version = "0.3.1", path = "crates/schedar-sdk" }
-schedar-cli = { version = "0.3.1", path = "crates/schedar-cli" }
+schedar-core = { version = "0.4.0", path = "crates/schedar-core" }
+schedar-proto = { version = "0.4.0", path = "crates/schedar-proto" }
+schedar-storage = { version = "0.4.0", path = "crates/schedar-storage" }
+schedar-scheduler = { version = "0.4.0", path = "crates/schedar-scheduler" }
+schedar-api = { version = "0.4.0", path = "crates/schedar-api" }
+schedar-worker = { version = "0.4.0", path = "crates/schedar-worker" }
+schedar-sdk = { version = "0.4.0", path = "crates/schedar-sdk" }
+schedar-cli = { version = "0.4.0", path = "crates/schedar-cli" }
 
 # Async runtime & utilities
 tokio = { version = "1", features = ["full"] }

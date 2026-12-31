@@ -16,11 +16,11 @@ Schedar provides **6 official worker SDKs** built on the same persistent bidirec
 | Language | Package / Module | Install Command |
 | :--- | :--- | :--- |
 | Rust | `schedar-sdk` (crates.io) | `cargo add schedar-sdk` |
-| Go | `schedar.dev/sdk/go` (vanity import) | `go get schedar.dev/sdk/go@v0.3.1` |
+| Go | `schedar.dev/sdk/go` (vanity import) | `go get schedar.dev/sdk/go@v0.4.0` |
 | Python | `schedar-sdk` (PyPI) | `pip install schedar-sdk` |
-| Java | `dev.schedar:schedar-sdk` (Maven Central) | `implementation("dev.schedar:schedar-sdk:0.3.1")` |
-| C++ | `schedar_sdk` (CMake `FetchContent`) | `GIT_REPOSITORY https://github.com/Ryan-yee/schedar.git`, `GIT_TAG v0.3.1`, `SOURCE_SUBDIR sdks/cpp` |
-| C# / .NET | `Schedar.Sdk` (NuGet) | `dotnet add package Schedar.Sdk --version 0.3.1` |
+| Java | `dev.schedar:schedar-sdk` (Maven Central) | `implementation("dev.schedar:schedar-sdk:0.4.0")` |
+| C++ | `schedar_sdk` (CMake `FetchContent`) | `GIT_REPOSITORY https://github.com/Ryan-yee/schedar.git`, `GIT_TAG v0.4.0`, `SOURCE_SUBDIR sdks/cpp` |
+| C# / .NET | `Schedar.Sdk` (NuGet) | `dotnet add package Schedar.Sdk --version 0.4.0` |
 
 > The Go vanity import endpoint (`schedar.dev/sdk/go`) is powered by the Cloudflare Worker in [`deploy/cloudflare-vanity`](../deploy/cloudflare-vanity) and uses subdirectory-prefixed Git tags (`sdks/go/vX.Y.Z`).
 

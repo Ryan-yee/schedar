@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "schedar-sdk"
-version = "0.3.1"
+version = "0.4.0"
 description = "Lightweight Python worker SDK for executing Schedar SDK tasks"
 readme = "README.md"
 requires-python = ">=3.9"

@@ -24,7 +24,7 @@ public sealed class SchedarTlsOptions
 public sealed class SchedarWorkerOptions
 {
     public const string ProtocolVersion = "1.0";
-    public const string SdkVersion = "0.3.1";
+    public const string SdkVersion = "0.4.0";
     public const string DefaultWorkerGroup = "default";
     public const int DefaultMaxSlots = 8;
     public const int DefaultMaxLogBytesPerAttempt = 10 * 1024 * 1024;

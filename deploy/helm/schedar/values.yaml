@@ -2,7 +2,7 @@
 # This is a YAML-formatted file.
 
 image:
-  repository: ghcr.io/ryan-yee/schedar
+  # Shared defaults for `server.image` and `worker.image`.
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
@@ -58,6 +58,11 @@ migrate:
   resources: {}
 
 server:
+  image:
+    repository: ghcr.io/ryan-yee/schedar-server
+    # Optional overrides; fall back to top-level `image.tag` / `image.pullPolicy`.
+    tag: ""
+    pullPolicy: ""
   replicaCount: 2
   logLevel: info
   # Days to retain terminal executions, alert deliveries, and audit logs (`0` disables GC).
@@ -117,6 +122,11 @@ server:
 
 worker:
   enabled: true
+  image:
+    repository: ghcr.io/ryan-yee/schedar-worker
+    # Optional overrides; fall back to top-level `image.tag` / `image.pullPolicy`.
+    tag: ""
+    pullPolicy: ""
   replicaCount: 2
   group: default
   # Comma-separated routing tags (e.g. "linux,general").

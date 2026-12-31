@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Stateless HA & observability**:
+  - Added sticky-less cross-node SSE log streaming via PostgreSQL `LISTEN/NOTIFY` with DB tail fallback so any control-plane replica can stream live attempt logs.
+  - Added Prometheus metrics `schedar_dispatch_latency_seconds`, `schedar_executions_total`, and `schedar_task_attempts_total`, log keyword search (DB + cold archive with ANSI stripping), and retention policy visibility in the Web UI.
+- **Multi-tenant security & governance**:
+  - Added namespace-scoped RBAC (`migrations/*/0005_v04_multitenant_rbac.sql`) isolating `viewer`, `operator`, and `admin` principals across namespaces.
+  - Added enterprise OIDC / SSO authentication (`crates/schedar-api/src/oidc.rs`, Web UI SSO sign-in, and `schedarctl login` / `logout` / `whoami`) with claim-to-role and namespace mapping.
+  - Added multi-version `MasterKeyRing` envelope encryption and online secret re-encryption via `rotate-key` (`--dry-run` and audit logging).
+- **GitOps & runtime configuration**:
+  - Added declarative YAML/TOML/JSON resource manifests (`examples/gitops/`) and `schedarctl apply -f`, `diff`, and `export` workflows.
+  - Added unified YAML/TOML runtime configuration file support (`--config` / `-c` / `SCHEDAR_CONFIG`) with `${VAR}` / `${VAR:-default}` interpolation and `CLI > env > config > default` precedence across all roles.
+- **Cloud-native delivery & benchmarking**:
+  - Split `schedar` into three role-trimmed binaries and multi-target Docker images (`schedar`, `schedar-server`, `schedar-worker`) with Cargo feature isolation (`server` / `worker`).
+  - Added deployment manifests under `deploy/` (Helm Chart, PostgreSQL & SQLite Docker Compose stacks, and hardened `systemd` units).
+  - Added reproducible benchmark suite `benches/` (`schedar-bench`) covering Cron/DST math, storage throughput, DAG expansion, and end-to-end gRPC dispatch latency.
+
+### Changed
+- Decomposed the monolithic `Storage` trait into domain-focused sub-traits (`NamespaceStore`, `JobStore`, `WorkflowStore`, `ExecutionStore`, `WorkerStore`, `SecretStore`, `AlertStore`, `BackfillStore`).
+- Modularized `crates/schedar-core/src/dag`, SQLite/PostgreSQL workflow storage modules, and `DagEditor` / `JobModal` UI components.
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

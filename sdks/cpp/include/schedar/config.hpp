@@ -10,7 +10,7 @@
 namespace schedar {
 
 inline constexpr const char *kProtocolVersion = "1.0";
-inline constexpr const char *kSdkVersion = "0.3.1";
+inline constexpr const char *kSdkVersion = "0.4.0";
 inline constexpr const char *kDefaultWorkerGroup = "default";
 inline constexpr int kDefaultMaxSlots = 8;
 inline constexpr std::size_t kDefaultMaxLogBytesPerAttempt = 10 * 1024 * 1024;

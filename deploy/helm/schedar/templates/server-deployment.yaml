@@ -37,8 +37,8 @@ spec:
       {{- if and .Values.migrate.enabled (eq .Values.migrate.mode "initContainer") }}
       initContainers:
         - name: migrate
-          image: {{ include "schedar.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "schedar.serverImage" . | quote }}
+          imagePullPolicy: {{ include "schedar.serverImagePullPolicy" . }}
           args:
             - migrate
           securityContext:
@@ -61,10 +61,9 @@ spec:
       {{- end }}
       containers:
         - name: server
-          image: {{ include "schedar.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "schedar.serverImage" . | quote }}
+          imagePullPolicy: {{ include "schedar.serverImagePullPolicy" . }}
           args:
-            - server
             - --http-addr
             - 0.0.0.0:{{ .Values.server.service.httpPort }}
             - --grpc-addr

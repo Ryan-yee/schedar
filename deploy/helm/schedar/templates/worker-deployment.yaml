@@ -37,10 +37,8 @@ spec:
         fsGroup: 10001
       containers:
         - name: worker
-          image: {{ include "schedar.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - worker
+          image: {{ include "schedar.workerImage" . | quote }}
+          imagePullPolicy: {{ include "schedar.workerImagePullPolicy" . }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

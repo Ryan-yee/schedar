@@ -2,8 +2,8 @@ apiVersion: v2
 name: schedar
 description: Open-source distributed job and DAG scheduler written in Rust
 type: application
-version: 0.3.1
-appVersion: "0.3.1"
+version: 0.4.0
+appVersion: "0.4.0"
 home: https://schedar.dev
 sources:
   - https://github.com/Ryan-yee/schedar
